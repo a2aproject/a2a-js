@@ -786,13 +786,11 @@ export class DefaultRequestHandler implements A2ARequestHandler {
               );
               return;
             }
-            if (isTask(finalResult)) {
-              const taskResult = structuredClone(finalResult);
-              this._applyHistoryLengthSemantics(taskResult, historyLengthConfig ?? {});
-              resolve(taskResult);
-              return;
-            }
-            resolve(finalResult);
+            resolve(
+              isTask(finalResult)
+                ? this._copyTaskWithHistoryLength(finalResult, historyLengthConfig ?? {})
+                : finalResult
+            );
           })
           .catch(reject);
       });
@@ -928,8 +926,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     if (!task) {
       throw new TaskNotFoundError(`Task not found: ${params.id}`);
     }
-    this._applyHistoryLengthSemantics(task, params);
-    return task;
+    return this._copyTaskWithHistoryLength(task, params);
   }
 
   async listTasks(
@@ -956,10 +953,11 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     this._validateTimelineLength(params.timelineLength);
 
     const response = await this.taskStore.list({ ...params, pageSize }, context);
-    for (const task of response.tasks) {
-      this._applyHistoryLengthSemantics(task, params);
-    }
-    return response;
+    if (params.historyLength === undefined && params.timelineLength === undefined) return response;
+    return {
+      ...response,
+      tasks: response.tasks.map((task) => this._copyTaskWithHistoryLength(task, params)),
+    };
   }
 
   async cancelTask(params: CancelTaskRequest, context: ServerCallContext): Promise<Task> {
@@ -1391,6 +1389,19 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     if (timelineLength !== undefined && (!Number.isInteger(timelineLength) || timelineLength < 0)) {
       throw new RequestMalformedError('timelineLength must be a non-negative integer');
     }
+  }
+
+  /** Applies response history and timeline limits without modifying a store-owned task. */
+  private _copyTaskWithHistoryLength(
+    task: Task,
+    params: { historyLength?: number; timelineLength?: number }
+  ): Task {
+    if (params.historyLength === undefined && params.timelineLength === undefined) return task;
+    // Only history and timeline are changed. Keep metadata and extension values intact and
+    // avoid requiring every custom value to be compatible with structuredClone.
+    const response = { ...task };
+    this._applyHistoryLengthSemantics(response, params);
+    return response;
   }
 
   /**
