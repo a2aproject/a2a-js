@@ -135,7 +135,9 @@ describe('Push Notification Integration Tests', () => {
     mockAgentExecutor = new MockAgentExecutor();
     const executionEventBusManager = new DefaultExecutionEventBusManager();
     pushNotificationStore = new InMemoryPushNotificationStore();
-    pushNotificationSender = new DefaultPushNotificationSender(pushNotificationStore);
+    pushNotificationSender = new DefaultPushNotificationSender(pushNotificationStore, {
+      webhookValidation: { allowPrivateNetworks: true },
+    });
     pushNotificationSenderSpy = vi.spyOn(pushNotificationSender, 'send');
     defaultContext = new ServerCallContext();
 
@@ -145,7 +147,10 @@ describe('Push Notification Integration Tests', () => {
       mockAgentExecutor,
       executionEventBusManager,
       pushNotificationStore,
-      pushNotificationSender
+      pushNotificationSender,
+      undefined,
+      undefined,
+      { webhookValidation: { allowPrivateNetworks: true } }
     );
   });
 
@@ -323,14 +328,19 @@ describe('Push Notification Integration Tests', () => {
 
     it('forwards the full Task to a v0.3 webhook as a bare v0.3 Task body via the legacy-aware sender', async () => {
       const v03Store = new InMemoryPushNotificationStore();
-      const v03Sender = createLegacyAwarePushNotificationSender(v03Store);
+      const v03Sender = createLegacyAwarePushNotificationSender(v03Store, {
+        webhookValidation: { allowPrivateNetworks: true },
+      });
       const v03Handler = new DefaultRequestHandler(
         testAgentCard,
         new InMemoryTaskStore(),
         mockAgentExecutor,
         new DefaultExecutionEventBusManager(),
         v03Store,
-        v03Sender
+        v03Sender,
+        undefined,
+        undefined,
+        { webhookValidation: { allowPrivateNetworks: true } }
       );
       const v03SenderSpy = vi.spyOn(v03Sender, 'send') as unknown as PushNotificationSenderSpy;
 
@@ -381,14 +391,19 @@ describe('Push Notification Integration Tests', () => {
 
     it('forwards the full Task to a v0.3 webhook as a bare v0.3 Task body via the legacy-aware sender when streaming', async () => {
       const v03Store = new InMemoryPushNotificationStore();
-      const v03Sender = createLegacyAwarePushNotificationSender(v03Store);
+      const v03Sender = createLegacyAwarePushNotificationSender(v03Store, {
+        webhookValidation: { allowPrivateNetworks: true },
+      });
       const v03Handler = new DefaultRequestHandler(
         testAgentCard,
         new InMemoryTaskStore(),
         mockAgentExecutor,
         new DefaultExecutionEventBusManager(),
         v03Store,
-        v03Sender
+        v03Sender,
+        undefined,
+        undefined,
+        { webhookValidation: { allowPrivateNetworks: true } }
       );
       const v03SenderSpy = vi.spyOn(v03Sender, 'send') as unknown as PushNotificationSenderSpy;
 
@@ -705,6 +720,7 @@ describe('Push Notification Integration Tests', () => {
         pushNotificationStore,
         {
           tokenHeaderName: 'X-Custom-Auth-Token',
+          webhookValidation: { allowPrivateNetworks: true },
         }
       );
       const customSenderSpy = vi.spyOn(customPushNotificationSender, 'send');
@@ -715,7 +731,10 @@ describe('Push Notification Integration Tests', () => {
         mockAgentExecutor,
         new DefaultExecutionEventBusManager(),
         pushNotificationStore,
-        customPushNotificationSender
+        customPushNotificationSender,
+        undefined,
+        undefined,
+        { webhookValidation: { allowPrivateNetworks: true } }
       );
 
       const pushConfig: TaskPushNotificationConfig = {
@@ -887,6 +906,7 @@ describe('Push Notification Integration Tests', () => {
         pushNotificationStore,
         {
           tokenHeaderName: 'X-Custom-Token',
+          webhookValidation: { allowPrivateNetworks: true },
         }
       );
       const customSenderSpy = vi.spyOn(customPushNotificationSender, 'send');
@@ -897,7 +917,10 @@ describe('Push Notification Integration Tests', () => {
         mockAgentExecutor,
         new DefaultExecutionEventBusManager(),
         pushNotificationStore,
-        customPushNotificationSender
+        customPushNotificationSender,
+        undefined,
+        undefined,
+        { webhookValidation: { allowPrivateNetworks: true } }
       );
 
       const pushConfig1: TaskPushNotificationConfig = {
