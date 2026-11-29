@@ -953,7 +953,7 @@ async function main() {
     undefined,
     agentCard,
     undefined,
-    { validateInputModes: true }
+    { validateInputModes: true, webhookValidation: { allowPrivateNetworks: true } }
   );
 
   const app = express();

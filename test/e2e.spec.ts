@@ -119,7 +119,13 @@ describe('Client E2E tests', () => {
         const requestHandler = new DefaultRequestHandler(
           agentCard,
           new InMemoryTaskStore(),
-          agentExecutor
+          agentExecutor,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          { webhookValidation: { allowPrivateNetworks: true } }
         );
 
         app = express();
