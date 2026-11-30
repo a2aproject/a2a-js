@@ -103,11 +103,46 @@ function sameStatus(left: TaskStatus | undefined, right: TaskStatus | undefined)
   return JSON.stringify(TaskStatus.toJSON(left)) === JSON.stringify(TaskStatus.toJSON(right));
 }
 
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map(stableStringify).join(',')}]`;
+  }
+  const record = value as Record<string, unknown>;
+  const entries = Object.keys(record)
+    .sort()
+    .map((key) => `${JSON.stringify(key)}:${stableStringify(record[key])}`);
+  return `{${entries.join(',')}}`;
+}
+
+function stripEmptyMetadata(record: Record<string, unknown>): void {
+  const metadata = record.metadata;
+  if (
+    metadata &&
+    typeof metadata === 'object' &&
+    !Array.isArray(metadata) &&
+    Object.keys(metadata).length === 0
+  ) {
+    delete record.metadata;
+  }
+}
+
 function artifactContentKey(artifact: Artifact): string {
   const json = Artifact.toJSON(artifact) as Record<string, unknown>;
   delete json.startGeneration;
   delete json.endGeneration;
-  return JSON.stringify(json);
+  delete json.role;
+  stripEmptyMetadata(json);
+  if (Array.isArray(json.parts)) {
+    for (const part of json.parts) {
+      if (part && typeof part === 'object') {
+        stripEmptyMetadata(part as Record<string, unknown>);
+      }
+    }
+  }
+  return stableStringify(json);
 }
 
 /** Returns a shallow copy of `event` with `generation` set; messages are returned as is. */
@@ -194,9 +229,9 @@ export class ResultManager {
     if (report?.event) {
       return report.event;
     }
-    // An unchanged Task snapshot echo skips saving but still carries the persisted generation.
+    // An unchanged Task snapshot echo skips saving but still returns the persisted Task snapshot.
     return event.kind === 'task' && this.currentTask
-      ? withGeneration(event, this.currentTask.generation)
+      ? AgentEvent.task(structuredClone(this.currentTask))
       : event;
   }
 
@@ -377,7 +412,10 @@ export class ResultManager {
     }
 
     this.currentTask = mergedTask;
-    await this.saveCurrentTask(AgentEvent.task(taskEvent), persisted?.status?.state);
+    await this.saveCurrentTask(
+      AgentEvent.task(structuredClone(mergedTask)),
+      persisted?.status?.state
+    );
   }
 
   /**
@@ -476,11 +514,14 @@ export class ResultManager {
     );
     const endGeneration = artifactEvent.lastChunk ? generation : undefined;
     let startGeneration = generation;
+    let resolvedRole = artifact.role;
     if (existingArtifactIndex !== -1) {
+      const existingArtifact = task.artifacts[existingArtifactIndex];
+      startGeneration = existingArtifact.startGeneration || generation;
+      resolvedRole = artifact.role || existingArtifact.role;
       if (artifactEvent.append) {
         // Clone incoming parts/metadata so the persisted artifact owns
         // its own deep copies.
-        const existingArtifact = task.artifacts[existingArtifactIndex];
         existingArtifact.parts = [
           ...(existingArtifact.parts || []),
           ...structuredClone(artifact.parts || []),
@@ -492,14 +533,15 @@ export class ResultManager {
             ...existingArtifact.metadata,
             ...structuredClone(artifact.metadata),
           };
-        startGeneration = existingArtifact.startGeneration ?? generation;
         stampArtifactGeneration(existingArtifact, startGeneration, endGeneration);
       } else {
-        task.artifacts[existingArtifactIndex] = stampArtifactGeneration(
+        const replaced = stampArtifactGeneration(
           structuredClone(artifact),
-          generation,
+          startGeneration,
           endGeneration
         );
+        if (resolvedRole) replaced.role = resolvedRole;
+        task.artifacts[existingArtifactIndex] = replaced;
       }
     } else {
       task.artifacts.push(
@@ -522,6 +564,7 @@ export class ResultManager {
       startGeneration,
       endGeneration
     );
+    if (resolvedRole) stampedArtifact.role = resolvedRole;
 
     this.currentTask = task;
     await this.saveCurrentTask(
@@ -541,16 +584,8 @@ export class ResultManager {
     incoming: Artifact[] | undefined,
     nextGeneration: () => number
   ): Artifact[] {
-    if (!persisted || persisted.length === 0) {
-      return incoming
-        ? incoming.map((art) => {
-            const generation = nextGeneration();
-            return stampArtifactGeneration(structuredClone(art), generation, generation);
-          })
-        : [];
-    }
     if (!incoming || incoming.length === 0) {
-      return structuredClone(persisted);
+      return persisted ? structuredClone(persisted) : [];
     }
 
     const incomingById = new Map<string, Artifact>();
@@ -558,24 +593,26 @@ export class ResultManager {
       incomingById.set(art.artifactId, art);
     }
 
-    const merged: Artifact[] = persisted.map((art) => {
+    const merged: Artifact[] = (persisted ?? []).map((art) => {
       const replacement = incomingById.get(art.artifactId);
+      incomingById.delete(art.artifactId);
       if (!replacement || artifactContentKey(replacement) === artifactContentKey(art)) {
         return structuredClone(art);
       }
       const generation = nextGeneration();
-      return stampArtifactGeneration(
+      const updated = stampArtifactGeneration(
         structuredClone(replacement),
-        art.startGeneration ?? generation,
+        art.startGeneration || generation,
         generation
       );
-    });
-    const seenIds = new Set(persisted.map((art) => art.artifactId));
-    for (const art of incoming) {
-      if (!seenIds.has(art.artifactId)) {
-        const generation = nextGeneration();
-        merged.push(stampArtifactGeneration(structuredClone(art), generation, generation));
+      if (!updated.role && art.role) {
+        updated.role = art.role;
       }
+      return updated;
+    });
+    for (const art of incomingById.values()) {
+      const generation = nextGeneration();
+      merged.push(stampArtifactGeneration(structuredClone(art), generation, generation));
     }
     return merged;
   }

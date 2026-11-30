@@ -140,6 +140,18 @@ describe('tasks', () => {
           generation: 4,
         })
       ).not.toHaveProperty('generation');
+      const compatArtifactUpdate = toCompatTaskArtifactUpdateEvent({
+        taskId: 't1',
+        contextId: 'ctx',
+        artifact: core.artifacts[0],
+        append: false,
+        lastChunk: true,
+        metadata: undefined,
+        generation: 4,
+      });
+      expect(compatArtifactUpdate).not.toHaveProperty('generation');
+      expect(compatArtifactUpdate.artifact).not.toHaveProperty('startGeneration');
+      expect(compatArtifactUpdate.artifact).not.toHaveProperty('endGeneration');
     });
 
     it('coerces missing arrays to empty going to core', () => {
