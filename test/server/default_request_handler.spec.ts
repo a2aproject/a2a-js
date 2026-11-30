@@ -1846,6 +1846,64 @@ describe('DefaultRequestHandler as A2ARequestHandler', () => {
 
   describe('history limits on shared task store references', () => {
     it.each([undefined, 0, 1])(
+      'getTask and listTasks preserve shared timeline for timelineLength=%s',
+      async (timelineLength) => {
+        const shared = createTestTask('shared-timeline');
+        shared.timeline = ['t1', 't2'].map((id, index) => ({
+          entry: { $case: 'message' as const, value: createTestMessage(id, id) },
+          generation: index + 1,
+        }));
+        const page = { tasks: [shared], totalSize: 1, pageSize: 1, nextPageToken: '' };
+        const store: TaskStore = {
+          async save() {},
+          async load() {
+            return shared;
+          },
+          async list() {
+            return page;
+          },
+        };
+        const customHandler = new DefaultRequestHandler(
+          testAgentCard,
+          store,
+          mockAgentExecutor,
+          executionEventBusManager
+        );
+        const getResult = await customHandler.getTask(
+          { id: shared.id, tenant: '', timelineLength },
+          serverCallContext
+        );
+        const listResult = await customHandler.listTasks(
+          {
+            tenant: '',
+            timelineLength,
+            contextId: '',
+            status: undefined,
+            pageToken: '',
+            statusTimestampAfter: undefined,
+          },
+          serverCallContext
+        );
+        for (const result of [getResult, listResult.tasks[0]]) {
+          if (timelineLength === 0) {
+            expect(result.timeline).toBeUndefined();
+          } else {
+            expect(result.timeline).toEqual(
+              timelineLength === 1 ? shared.timeline.slice(-1) : shared.timeline
+            );
+          }
+        }
+        expect(shared.timeline).toHaveLength(2);
+        expect(page.tasks[0].timeline).toHaveLength(2);
+        const subsequent = await customHandler.getTask(
+          { id: shared.id, tenant: '' },
+          serverCallContext
+        );
+        expect(subsequent.timeline).toHaveLength(2);
+      }
+    );
+
+    it.each([undefined, 0, 1])(
       'getTask preserves stored history for historyLength=%s',
       async (historyLength) => {
         const shared = createTestTask('shared-get', [
