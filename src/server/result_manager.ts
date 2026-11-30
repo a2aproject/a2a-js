@@ -191,7 +191,13 @@ export class ResultManager {
     if (report && this.plugins?.hasTaskHooks) {
       await this.plugins.onTaskEvent(report);
     }
-    return report?.event ?? event;
+    if (report?.event) {
+      return report.event;
+    }
+    // An unchanged Task snapshot echo skips saving but still carries the persisted generation.
+    return event.kind === 'task' && this.currentTask
+      ? withGeneration(event, this.currentTask.generation)
+      : event;
   }
 
   private async applyEvent(event: AgentExecutionEvent): Promise<void> {
@@ -278,29 +284,33 @@ export class ResultManager {
     // Deep-clone the incoming Task so further executor mutations can't
     // leak into our state.
     const mergedTask: Task = structuredClone(taskEvent);
-    const hasPersisted = Boolean(persistedTask && persistedTask.id === taskEvent.id);
+    const persisted = persistedTask?.id === taskEvent.id ? persistedTask : undefined;
     // The server owns `generation` and `timeline`; start from persisted state.
-    mergedTask.generation = hasPersisted ? persistedTask!.generation : undefined;
+    mergedTask.generation = persisted?.generation;
 
-    if (hasPersisted) {
+    if (persisted) {
       // Preserve persisted history when the incoming event omits it. If
       // the incoming event carries its own history, treat it as
       // authoritative (the executor is responsible for what's persisted).
-      if ((!mergedTask.history || mergedTask.history.length === 0) && persistedTask!.history) {
-        mergedTask.history = structuredClone(persistedTask!.history);
+      if ((!mergedTask.history || mergedTask.history.length === 0) && persisted.history) {
+        mergedTask.history = structuredClone(persisted.history);
       }
 
-      // Merge metadata; incoming wins for key collisions.
-      if (persistedTask!.metadata || taskEvent.metadata) {
+      // Merge metadata; incoming wins for key collisions. Leave `undefined` when
+      // persisted has no metadata and incoming only carries an empty `{}` placeholder.
+      if (persisted.metadata || Object.keys(taskEvent.metadata ?? {}).length > 0) {
         mergedTask.metadata = {
-          ...structuredClone(persistedTask!.metadata ?? {}),
+          ...structuredClone(persisted.metadata ?? {}),
           ...structuredClone(taskEvent.metadata ?? {}),
         };
+      } else {
+        mergedTask.metadata = undefined;
       }
     }
 
-    const timeline: TimelineEntry[] =
-      hasPersisted && persistedTask!.timeline ? structuredClone(persistedTask!.timeline) : [];
+    const timeline: TimelineEntry[] = persisted?.timeline
+      ? structuredClone(persisted.timeline)
+      : [];
 
     // Ensure the latest user message is in history and timeline. Clone again so the
     // same reference can't be shared between arrays and `latestUserMessage`.
@@ -325,30 +335,23 @@ export class ResultManager {
 
     // Merge artifacts after the user message so new/updated artifacts interleave
     // between client input and the task's resulting status (§3.2.8).
-    mergedTask.artifacts = this.mergeArtifacts(
-      hasPersisted ? persistedTask!.artifacts : undefined,
-      taskEvent.artifacts,
-      () => {
-        mutated = true;
-        return advanceGeneration(mergedTask);
-      }
-    );
+    mergedTask.artifacts = this.mergeArtifacts(persisted?.artifacts, taskEvent.artifacts, () => {
+      mutated = true;
+      return advanceGeneration(mergedTask);
+    });
 
     // Omit bare SUBMITTED on creation when the user message already holds generation 1,
     // so every timeline entry has a unique generation (§3.2.8). On existing tasks, only
-    // record a changed status (or backfill a pre-timeline task), not an unchanged echo.
-    const isBareSubmitted =
-      mergedTask.status?.state === TaskState.TASK_STATE_SUBMITTED && !mergedTask.status.message;
-    const shouldRecordStatus = Boolean(
-      mergedTask.status &&
-      (hasPersisted
-        ? !persistedTask!.timeline?.length || !sameStatus(mergedTask.status, persistedTask!.status)
-        : !userMessageAdded || !isBareSubmitted)
-    );
-    if (shouldRecordStatus) {
+    // record a changed status, never an unchanged snapshot echo.
+    const status = mergedTask.status;
+    const isBareSubmitted = status?.state === TaskState.TASK_STATE_SUBMITTED && !status.message;
+    const shouldRecordStatus = persisted
+      ? !sameStatus(status, persisted.status)
+      : !userMessageAdded || !isBareSubmitted;
+    if (status && shouldRecordStatus) {
       const generation = advanceGeneration(mergedTask);
       timeline.push({
-        entry: { $case: 'status', value: structuredClone(mergedTask.status!) },
+        entry: { $case: 'status', value: structuredClone(status) },
         generation,
       });
       mutated = true;
@@ -359,22 +362,22 @@ export class ResultManager {
       delete mergedTask.timeline;
     }
 
-    // Advance generation for non-timeline mutations (e.g. new artifacts or metadata)
-    // and ensure new tasks start at 1, without advancing on an unchanged snapshot echo (§3.2.7).
+    // Advance generation for non-timeline mutations (e.g. metadata) and ensure new tasks
+    // start at 1; skip saving on an unchanged snapshot echo (§3.2.7).
     if (!mutated) {
       const isUnchangedEcho =
-        hasPersisted &&
-        JSON.stringify(Task.toJSON(mergedTask)) === JSON.stringify(Task.toJSON(persistedTask!));
-      if (!isUnchangedEcho) {
-        advanceGeneration(mergedTask);
+        persisted !== undefined &&
+        JSON.stringify(Task.toJSON({ ...mergedTask, timeline: undefined })) ===
+          JSON.stringify(Task.toJSON({ ...persisted, timeline: undefined }));
+      if (isUnchangedEcho) {
+        this.currentTask = mergedTask;
+        return;
       }
+      advanceGeneration(mergedTask);
     }
 
     this.currentTask = mergedTask;
-    await this.saveCurrentTask(
-      AgentEvent.task(taskEvent),
-      hasPersisted ? persistedTask!.status?.state : undefined
-    );
+    await this.saveCurrentTask(AgentEvent.task(taskEvent), persisted?.status?.state);
   }
 
   /**

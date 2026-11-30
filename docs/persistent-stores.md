@@ -4,7 +4,7 @@ The in-memory stores, `InMemoryTaskStore` (which you pass to `DefaultRequestHand
 
 For persistent production deployments, `@a2a-js/sdk/server/database` provides database-backed implementations powered by [Kysely](https://kysely.dev/):
 
-- **`DatabaseTaskStore`** — stores task snapshots, status updates, message histories, and artifacts.
+- **`DatabaseTaskStore`** — stores task snapshots, status updates, message histories, timelines, and artifacts.
 - **`DatabasePushNotificationStore`** — stores client-registered webhook URLs, notification tokens, and webhook authentication credentials. See [Security and Data Retention](#security-and-data-retention).
 
 Both stores work with:
@@ -121,6 +121,8 @@ Choose the resolver before you store data. Changing it later changes the owner c
 The SDK ships an `a2a-db` CLI that creates and updates the store tables. Once `@a2a-js/sdk` is installed, run it with `npx a2a-db`; `npx a2a-db --help` prints the full usage.
 
 Run `a2a-db upgrade` before deploying a new SDK version: `DatabaseTaskStore` reads the columns the latest migration creates, so it fails against a table that is behind. For example, `0002_add_task_generation` adds `generation` (tasks stored before it start counting at 1 on their next change), and `0003_add_task_timeline` adds `timeline` (tasks stored before it read `timeline` as unset until new entries are appended).
+
+Every `TaskStatusUpdateEvent` appends an entry to `Task.timeline`, even progress updates with no message. Because each save rewrites the full task row and each push notification clones the current task, publishing high-frequency progress updates grows the stored row and per-event work with the number of updates. Keep progress updates coarse, and stream incremental output as chunked `TaskArtifactUpdateEvent`s instead (artifact updates do not append to `timeline`).
 
 ### Commands
 
