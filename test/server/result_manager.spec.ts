@@ -1075,7 +1075,7 @@ describe('ResultManager generation', () => {
 
   it('continues from the stored generation on a later task event', async () => {
     await store.save(createTask('task-1', 'ctx-1', { generation: 4 }), context);
-    const task = createTask('task-1', 'ctx-1');
+    const task = createTask('task-1', 'ctx-1', { status: working });
 
     const stamped = await new ResultManager(store, context).processEvent(AgentEvent.task(task));
 
@@ -1163,7 +1163,7 @@ describe('ResultManager generation', () => {
     ]);
   });
 
-  it('does not advance generation or duplicate status when Turn 2 echoes the persisted Task snapshot', async () => {
+  it('skips saving unchanged follow-up Task echoes and advances on non-timeline Task mutations', async () => {
     const inputRequired: TaskStatus = {
       state: TaskState.TASK_STATE_INPUT_REQUIRED,
       message: createMessage('agent-q', 'clarify?', Role.ROLE_AGENT),
@@ -1174,6 +1174,7 @@ describe('ResultManager generation', () => {
       generation: 3,
       status: inputRequired,
       history: [turn2UserMessage],
+      metadata: undefined,
       timeline: [
         { entry: { $case: 'status', value: inputRequired }, generation: 2 },
         { entry: { $case: 'message', value: turn2UserMessage }, generation: 3 },
@@ -1181,10 +1182,20 @@ describe('ResultManager generation', () => {
     });
     await store.save(persisted, context);
 
+    const saveSpy = vi.spyOn(store, 'save');
     const rmTurn2 = new ResultManager(store, context);
     rmTurn2.setContext(turn2UserMessage);
-    const echoed = await rmTurn2.processEvent(AgentEvent.task(structuredClone(persisted)));
+    // Echo omits timeline, carries empty `{}` metadata and bogus executor generation 99.
+    const echoed = await rmTurn2.processEvent(
+      AgentEvent.task({
+        ...structuredClone(persisted),
+        generation: 99,
+        timeline: undefined,
+        metadata: {},
+      })
+    );
 
+    expect(saveSpy).not.toHaveBeenCalled();
     expect(echoed.kind === 'task' ? echoed.data.generation : undefined).toBe(3);
     const afterEcho = (await store.load('task-echo', context))!;
     expect(afterEcho.generation).toBe(3);
@@ -1192,6 +1203,19 @@ describe('ResultManager generation', () => {
       ['status', 2],
       ['message', 3],
     ]);
+
+    // A non-timeline Task mutation (new metadata, unchanged status) still advances generation.
+    const updated = await rmTurn2.processEvent(
+      AgentEvent.task({
+        ...structuredClone(persisted),
+        metadata: { revised: true },
+      })
+    );
+    expect(saveSpy).toHaveBeenCalledTimes(1);
+    expect(updated.kind === 'task' ? updated.data.generation : undefined).toBe(4);
+    expect(
+      (await store.load('task-echo', context))!.timeline?.map((entry) => entry.generation)
+    ).toEqual([2, 3]);
   });
 });
 
