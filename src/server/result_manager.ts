@@ -85,14 +85,10 @@ export function advanceGeneration(task: Task): number {
 function stampArtifactGeneration(
   artifact: Artifact,
   startGeneration: number,
-  endGeneration?: number
+  endGeneration: number
 ): Artifact {
   artifact.startGeneration = startGeneration;
-  if (endGeneration !== undefined) {
-    artifact.endGeneration = endGeneration;
-  } else {
-    delete artifact.endGeneration;
-  }
+  artifact.endGeneration = endGeneration;
   return artifact;
 }
 
@@ -104,17 +100,16 @@ function sameStatus(left: TaskStatus | undefined, right: TaskStatus | undefined)
 }
 
 function stableStringify(value: unknown): string {
-  if (value === null || typeof value !== 'object') {
-    return JSON.stringify(value);
-  }
-  if (Array.isArray(value)) {
-    return `[${value.map(stableStringify).join(',')}]`;
-  }
-  const record = value as Record<string, unknown>;
-  const entries = Object.keys(record)
-    .sort()
-    .map((key) => `${JSON.stringify(key)}:${stableStringify(record[key])}`);
-  return `{${entries.join(',')}}`;
+  return JSON.stringify(value, (_key, entryValue: unknown) => {
+    if (entryValue && typeof entryValue === 'object' && !Array.isArray(entryValue)) {
+      const sorted: Record<string, unknown> = {};
+      for (const propKey of Object.keys(entryValue).sort()) {
+        sorted[propKey] = (entryValue as Record<string, unknown>)[propKey];
+      }
+      return sorted;
+    }
+    return entryValue;
+  });
 }
 
 function stripEmptyMetadata(record: Record<string, unknown>): void {
@@ -123,7 +118,7 @@ function stripEmptyMetadata(record: Record<string, unknown>): void {
     metadata &&
     typeof metadata === 'object' &&
     !Array.isArray(metadata) &&
-    Object.keys(metadata).length === 0
+    Object.values(metadata).every((entryValue) => entryValue === undefined)
   ) {
     delete record.metadata;
   }
@@ -133,7 +128,6 @@ function artifactContentKey(artifact: Artifact): string {
   const json = Artifact.toJSON(artifact) as Record<string, unknown>;
   delete json.startGeneration;
   delete json.endGeneration;
-  delete json.role;
   stripEmptyMetadata(json);
   if (Array.isArray(json.parts)) {
     for (const part of json.parts) {
@@ -512,13 +506,13 @@ export class ResultManager {
     const existingArtifactIndex = task.artifacts.findIndex(
       (art) => art.artifactId === artifact.artifactId
     );
-    const endGeneration = artifactEvent.lastChunk ? generation : undefined;
     let startGeneration = generation;
     let resolvedRole = artifact.role;
     if (existingArtifactIndex !== -1) {
       const existingArtifact = task.artifacts[existingArtifactIndex];
       startGeneration = existingArtifact.startGeneration || generation;
-      resolvedRole = artifact.role || existingArtifact.role;
+      // Original creator role wins once set (§3.2.1); incoming fills in if unset.
+      resolvedRole = existingArtifact.role || artifact.role;
       if (artifactEvent.append) {
         // Clone incoming parts/metadata so the persisted artifact owns
         // its own deep copies.
@@ -533,19 +527,20 @@ export class ResultManager {
             ...existingArtifact.metadata,
             ...structuredClone(artifact.metadata),
           };
-        stampArtifactGeneration(existingArtifact, startGeneration, endGeneration);
+        if (resolvedRole) existingArtifact.role = resolvedRole;
+        stampArtifactGeneration(existingArtifact, startGeneration, generation);
       } else {
         const replaced = stampArtifactGeneration(
           structuredClone(artifact),
           startGeneration,
-          endGeneration
+          generation
         );
         if (resolvedRole) replaced.role = resolvedRole;
         task.artifacts[existingArtifactIndex] = replaced;
       }
     } else {
       task.artifacts.push(
-        stampArtifactGeneration(structuredClone(artifact), generation, endGeneration)
+        stampArtifactGeneration(structuredClone(artifact), generation, generation)
       );
     }
 
@@ -562,7 +557,7 @@ export class ResultManager {
     const stampedArtifact = stampArtifactGeneration(
       structuredClone(artifact),
       startGeneration,
-      endGeneration
+      generation
     );
     if (resolvedRole) stampedArtifact.role = resolvedRole;
 
@@ -596,19 +591,20 @@ export class ResultManager {
     const merged: Artifact[] = (persisted ?? []).map((art) => {
       const replacement = incomingById.get(art.artifactId);
       incomingById.delete(art.artifactId);
-      if (!replacement || artifactContentKey(replacement) === artifactContentKey(art)) {
+      if (!replacement) {
+        return structuredClone(art);
+      }
+      const resolvedRole = art.role || replacement.role;
+      const candidate = resolvedRole ? { ...replacement, role: resolvedRole } : replacement;
+      if (artifactContentKey(candidate) === artifactContentKey(art)) {
         return structuredClone(art);
       }
       const generation = nextGeneration();
-      const updated = stampArtifactGeneration(
-        structuredClone(replacement),
+      return stampArtifactGeneration(
+        structuredClone(candidate),
         art.startGeneration || generation,
         generation
       );
-      if (!updated.role && art.role) {
-        updated.role = art.role;
-      }
-      return updated;
     });
     for (const art of incomingById.values()) {
       const generation = nextGeneration();
