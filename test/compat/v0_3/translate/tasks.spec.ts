@@ -96,6 +96,39 @@ describe('tasks', () => {
       expect(compat.metadata).toBeUndefined();
     });
 
+    it('drops v1.1 generation and timeline going to compat', () => {
+      const core: V1Task = {
+        id: 't1',
+        contextId: 'ctx',
+        status: { state: TaskState.TASK_STATE_WORKING, message: undefined, timestamp: '' },
+        artifacts: [],
+        history: [],
+        timeline: [
+          {
+            entry: {
+              $case: 'status',
+              value: { state: TaskState.TASK_STATE_WORKING, message: undefined, timestamp: '' },
+            },
+            generation: 1,
+          },
+        ],
+        metadata: undefined,
+        generation: 4,
+      };
+      const compat = toCompatTask(core);
+      expect(compat).not.toHaveProperty('generation');
+      expect(compat).not.toHaveProperty('timeline');
+      expect(
+        toCompatTaskStatusUpdateEvent({
+          taskId: 't1',
+          contextId: 'ctx',
+          status: core.status,
+          metadata: undefined,
+          generation: 4,
+        })
+      ).not.toHaveProperty('generation');
+    });
+
     it('coerces missing arrays to empty going to core', () => {
       const compat: legacy.Task = {
         kind: 'task',

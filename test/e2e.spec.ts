@@ -337,7 +337,24 @@ describe('Client E2E tests', () => {
             actual.push(message);
           }
 
-          expect(removeUndefinedFields(actual)).to.deep.equal(removeUndefinedFields(expected));
+          expect(removeUndefinedFields(actual)).to.deep.equal(
+            // Each persisted event carries the task's generation after it, and the
+            // opening task carries the timeline entries recorded on creation.
+            removeUndefinedFields(
+              expected.map((event: any, index: number) => {
+                const value = { ...event.payload.value, generation: index + 1 };
+                if (event.payload.$case === 'task') {
+                  value.timeline = [
+                    {
+                      entry: { $case: 'message', value: createTestMessage('1', 'test') },
+                      generation: 1,
+                    },
+                  ];
+                }
+                return { payload: { ...event.payload, value } };
+              })
+            )
+          );
         });
 
         it('should fallback to non-streaming sendMessage if agent does not support streaming', async () => {
