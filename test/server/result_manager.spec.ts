@@ -6,12 +6,15 @@ import {
   Role,
   Task,
   TaskState,
+  TaskStatus,
   TaskStatusUpdateEvent,
+  TaskArtifactUpdateEvent,
 } from '../../src/types/pb/a2a.js';
 import { ServerCallContext } from '../../src/server/context.js';
 import { ResultManager } from '../../src/server/result_manager.js';
 import { InMemoryTaskStore } from '../../src/server/store.js';
 import { AgentEvent } from '../../src/server/events/execution_event_bus.js';
+import { sequential, type TaskEventInfo } from '../../src/plugins/index.js';
 
 function createMessage(messageId: string, text: string, role: Role = Role.ROLE_USER): Message {
   return {
@@ -1012,5 +1015,311 @@ describe('concurrent ResultManagers on the same taskId', () => {
       expect(stored!.status?.state).toBe(TaskState.TASK_STATE_COMPLETED);
       expect(stored!.history?.map((m) => m.messageId)).toContain('final-1');
     });
+  });
+});
+
+describe('ResultManager generation', () => {
+  let store: InMemoryTaskStore;
+  const context = new ServerCallContext();
+  const working: TaskStatus = {
+    state: TaskState.TASK_STATE_WORKING,
+    message: undefined,
+    timestamp: undefined,
+  };
+
+  beforeEach(() => {
+    store = new InMemoryTaskStore();
+  });
+
+  it('starts at 1 and returns a stamped copy per persisted event without mutating input', async () => {
+    const rm = new ResultManager(store, context);
+    // An executor-supplied generation is overwritten on the returned copy: the server owns it.
+    const task = createTask('task-1', 'ctx-1', { generation: 99 });
+    const statusUpdate: TaskStatusUpdateEvent = {
+      taskId: 'task-1',
+      contextId: 'ctx-1',
+      status: working,
+      metadata: {},
+    };
+    const artifactUpdate: TaskArtifactUpdateEvent = {
+      taskId: 'task-1',
+      contextId: 'ctx-1',
+      artifact: createArtifact('a-1', 'x'),
+      append: false,
+      lastChunk: true,
+      metadata: {},
+    };
+
+    const publishedTask = AgentEvent.task(task);
+    const publishedStatus = AgentEvent.statusUpdate(statusUpdate);
+    const publishedArtifact = AgentEvent.artifactUpdate(artifactUpdate);
+
+    const stampedTask = await rm.processEvent(publishedTask);
+    const stampedStatus = await rm.processEvent(publishedStatus);
+    const stampedArtifact = await rm.processEvent(publishedArtifact);
+
+    expect(
+      [stampedTask, stampedStatus, stampedArtifact].map((event) =>
+        event.kind === 'message' ? undefined : event.data.generation
+      )
+    ).toEqual([1, 2, 3]);
+    // Both the wrappers and their payloads shared on the bus must stay untouched.
+    expect(publishedTask.data).toBe(task);
+    expect(publishedStatus.data).toBe(statusUpdate);
+    expect(publishedArtifact.data).toBe(artifactUpdate);
+    expect(task.generation).toBe(99);
+    expect(statusUpdate.generation).toBeUndefined();
+    expect(artifactUpdate.generation).toBeUndefined();
+    expect((await store.load('task-1', context))!.generation).toBe(3);
+  });
+
+  it('continues from the stored generation on a later task event', async () => {
+    await store.save(createTask('task-1', 'ctx-1', { generation: 4 }), context);
+    const task = createTask('task-1', 'ctx-1', { status: working });
+
+    const stamped = await new ResultManager(store, context).processEvent(AgentEvent.task(task));
+
+    expect(stamped.kind === 'task' ? stamped.data.generation : undefined).toBe(5);
+    expect(task.generation).toBeUndefined();
+  });
+
+  it('does not advance for a status update ignored for a terminal task', async () => {
+    await store.save(
+      createTask('task-1', 'ctx-1', {
+        status: { state: TaskState.TASK_STATE_COMPLETED, message: undefined, timestamp: undefined },
+        generation: 2,
+      }),
+      context
+    );
+    const statusUpdate: TaskStatusUpdateEvent = {
+      taskId: 'task-1',
+      contextId: 'ctx-1',
+      status: working,
+      metadata: {},
+    };
+    const published = AgentEvent.statusUpdate(statusUpdate);
+
+    const returned = await new ResultManager(store, context).processEvent(published);
+
+    expect(returned).toBe(published);
+    expect(statusUpdate.generation).toBeUndefined();
+    expect((await store.load('task-1', context))!.generation).toBe(2);
+  });
+
+  it('records timeline entries in generation order and leaves gaps for artifact updates (§3.2.8)', async () => {
+    const rm = new ResultManager(store, context);
+    rm.setContext(createMessage('user-1', 'start'));
+    const statusEvent = (state: TaskState) =>
+      AgentEvent.statusUpdate({
+        taskId: 'task-tl',
+        contextId: 'ctx-1',
+        status: { state, message: undefined, timestamp: undefined },
+        metadata: {},
+      });
+
+    await rm.processEvent(AgentEvent.task(createTask('task-tl', 'ctx-1')));
+    await rm.processEvent(statusEvent(TaskState.TASK_STATE_WORKING));
+    await rm.processEvent(
+      AgentEvent.artifactUpdate({
+        taskId: 'task-tl',
+        contextId: 'ctx-1',
+        artifact: createArtifact('art-1', 'chunk'),
+        append: false,
+        lastChunk: true,
+        metadata: {},
+      })
+    );
+    await rm.processEvent(statusEvent(TaskState.TASK_STATE_COMPLETED));
+    // Ignored late update to terminal task must not append to timeline.
+    await rm.processEvent(statusEvent(TaskState.TASK_STATE_WORKING));
+
+    const finalTask = (await store.load('task-tl', context))!;
+    expect(finalTask.generation).toBe(4);
+    expect(finalTask.timeline?.map((entry) => [entry.entry?.$case, entry.generation])).toEqual([
+      ['message', 1],
+      ['status', 2],
+      ['status', 4],
+    ]);
+
+    // A task created directly in a non-bare status gets unique generations for both entries.
+    const rmImmediate = new ResultManager(store, context);
+    rmImmediate.setContext(createMessage('user-imm', 'quick'));
+    await rmImmediate.processEvent(
+      AgentEvent.task(
+        createTask('task-imm', 'ctx-1', {
+          status: {
+            state: TaskState.TASK_STATE_COMPLETED,
+            message: createMessage('agent-imm', 'done', Role.ROLE_AGENT),
+            timestamp: undefined,
+          },
+        })
+      )
+    );
+    const immediateTask = (await store.load('task-imm', context))!;
+    expect(immediateTask.generation).toBe(2);
+    expect(immediateTask.timeline?.map((entry) => [entry.entry?.$case, entry.generation])).toEqual([
+      ['message', 1],
+      ['status', 2],
+    ]);
+  });
+
+  it('skips saving unchanged follow-up Task echoes and advances on non-timeline Task mutations', async () => {
+    const inputRequired: TaskStatus = {
+      state: TaskState.TASK_STATE_INPUT_REQUIRED,
+      message: createMessage('agent-q', 'clarify?', Role.ROLE_AGENT),
+      timestamp: undefined,
+    };
+    const turn2UserMessage = createMessage('user-2', 'turn 2');
+    const persisted = createTask('task-echo', 'ctx-1', {
+      generation: 3,
+      status: inputRequired,
+      history: [turn2UserMessage],
+      metadata: undefined,
+      timeline: [
+        { entry: { $case: 'status', value: inputRequired }, generation: 2 },
+        { entry: { $case: 'message', value: turn2UserMessage }, generation: 3 },
+      ],
+    });
+    await store.save(persisted, context);
+
+    const saveSpy = vi.spyOn(store, 'save');
+    const rmTurn2 = new ResultManager(store, context);
+    rmTurn2.setContext(turn2UserMessage);
+    // Echo omits timeline, carries empty `{}` metadata and bogus executor generation 99.
+    const echoed = await rmTurn2.processEvent(
+      AgentEvent.task({
+        ...structuredClone(persisted),
+        generation: 99,
+        timeline: undefined,
+        metadata: {},
+      })
+    );
+
+    expect(saveSpy).not.toHaveBeenCalled();
+    expect(echoed.kind === 'task' ? echoed.data.generation : undefined).toBe(3);
+    const afterEcho = (await store.load('task-echo', context))!;
+    expect(afterEcho.generation).toBe(3);
+    expect(afterEcho.timeline?.map((entry) => [entry.entry?.$case, entry.generation])).toEqual([
+      ['status', 2],
+      ['message', 3],
+    ]);
+
+    // A non-timeline Task mutation (new metadata, unchanged status) still advances generation.
+    const updated = await rmTurn2.processEvent(
+      AgentEvent.task({
+        ...structuredClone(persisted),
+        metadata: { revised: true },
+      })
+    );
+    expect(saveSpy).toHaveBeenCalledTimes(1);
+    expect(updated.kind === 'task' ? updated.data.generation : undefined).toBe(4);
+    expect(
+      (await store.load('task-echo', context))!.timeline?.map((entry) => entry.generation)
+    ).toEqual([2, 3]);
+  });
+});
+
+describe('ResultManager task plugin hooks', () => {
+  const context = new ServerCallContext();
+  let store: InMemoryTaskStore;
+  let infos: TaskEventInfo[];
+  let manager: ResultManager;
+
+  function statusUpdate(taskId: string, state: TaskState) {
+    return AgentEvent.statusUpdate({
+      taskId,
+      contextId: 'c1',
+      status: { state, message: undefined, timestamp: undefined },
+      metadata: {},
+    });
+  }
+
+  beforeEach(() => {
+    store = new InMemoryTaskStore();
+    infos = [];
+    manager = new ResultManager(
+      store,
+      context,
+      sequential({ name: 'recorder', onTaskEvent: (info) => void infos.push(info) })
+    );
+  });
+
+  it('reports each write with the state persisted before it', async () => {
+    const created = AgentEvent.task(createTask('t1', 'c1'));
+    await manager.processEvent(created);
+    await manager.processEvent(statusUpdate('t1', TaskState.TASK_STATE_WORKING));
+    await manager.processEvent(
+      AgentEvent.artifactUpdate({
+        taskId: 't1',
+        contextId: 'c1',
+        artifact: createArtifact('a1', 'hello'),
+        append: false,
+        lastChunk: true,
+        metadata: {},
+      })
+    );
+    await manager.processEvent(
+      AgentEvent.task(
+        createTask('t1', 'c1', {
+          status: {
+            state: TaskState.TASK_STATE_COMPLETED,
+            message: undefined,
+            timestamp: undefined,
+          },
+        })
+      )
+    );
+
+    expect(infos.map((i) => [i.event?.kind, i.fromState, i.toState])).toEqual([
+      ['task', undefined, TaskState.TASK_STATE_SUBMITTED],
+      ['statusUpdate', TaskState.TASK_STATE_SUBMITTED, TaskState.TASK_STATE_WORKING],
+      ['artifactUpdate', TaskState.TASK_STATE_WORKING, TaskState.TASK_STATE_WORKING],
+      ['task', TaskState.TASK_STATE_WORKING, TaskState.TASK_STATE_COMPLETED],
+    ]);
+    expect(infos[0]).toMatchObject({ taskId: 't1', event: created, context });
+    expect(infos.at(-1)!.task).toEqual(await store.load('t1', context));
+  });
+
+  it('does not report writes that were skipped or failed', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await manager.processEvent(AgentEvent.task(createTask('t1', 'c1')));
+    await manager.processEvent(statusUpdate('t1', TaskState.TASK_STATE_COMPLETED));
+    infos = [];
+
+    // Terminal task, unknown task, and message events don't write.
+    await manager.processEvent(statusUpdate('t1', TaskState.TASK_STATE_WORKING));
+    await manager.processEvent(statusUpdate('unknown', TaskState.TASK_STATE_WORKING));
+    await manager.processEvent(AgentEvent.message(createMessage('m1', 'hi', Role.ROLE_AGENT)));
+    vi.spyOn(store, 'save').mockRejectedValue(new Error('disk full'));
+    await expect(manager.processEvent(AgentEvent.task(createTask('t2', 'c1')))).rejects.toThrow(
+      'disk full'
+    );
+
+    expect(infos).toEqual([]);
+  });
+
+  it('lets a hook write to the same task without deadlocking', { timeout: 1000 }, async () => {
+    // E.g. a policy plugin that cancels the task it was told about.
+    const hookManager = new ResultManager(
+      store,
+      context,
+      sequential({
+        name: 'canceller',
+        onTaskEvent: async (info) => {
+          infos.push(info);
+          if (info.toState === TaskState.TASK_STATE_SUBMITTED) {
+            await hookManager.processEvent(statusUpdate('t1', TaskState.TASK_STATE_CANCELED));
+          }
+        },
+      })
+    );
+
+    await hookManager.processEvent(AgentEvent.task(createTask('t1', 'c1')));
+
+    expect(infos.map((i) => [i.fromState, i.toState])).toEqual([
+      [undefined, TaskState.TASK_STATE_SUBMITTED],
+      [TaskState.TASK_STATE_SUBMITTED, TaskState.TASK_STATE_CANCELED],
+    ]);
+    expect((await store.load('t1', context))?.status?.state).toBe(TaskState.TASK_STATE_CANCELED);
   });
 });

@@ -10,6 +10,7 @@ import type { AgentExecutor } from '../../../src/server/agent_execution/agent_ex
 import type { ServerCallContext } from '../../../src/server/context.js';
 import { Role, TaskState, type AgentCard, type Task } from '../../../src/types/pb/a2a.js';
 import { DEFAULT_PAGE_SIZE } from '../../../src/constants.js';
+import { RequestMalformedError } from '../../../src/errors/index.js';
 
 import { makeArtifact, makeContext, makeListRequest, makeMessage, makeTask } from './builders.js';
 import type { StoreHarness } from './store_harness.js';
@@ -49,16 +50,48 @@ export function describeDatabaseTaskStoreBehavior(harness: StoreHarness): void {
 
   describe('save() and load()', () => {
     it('round-trips a fully populated task', async () => {
+      const message = makeMessage();
       const task = makeTask({
         artifacts: [makeArtifact()],
-        history: [makeMessage()],
+        history: [message],
+        timeline: [
+          { entry: { $case: 'message', value: message }, generation: 1 },
+          {
+            entry: {
+              $case: 'status',
+              value: {
+                state: TaskState.TASK_STATE_WORKING,
+                message: undefined,
+                timestamp: '2026-01-01T00:00:00.000Z',
+              },
+            },
+            generation: 2,
+          },
+        ],
         metadata: { note: 'kept' },
+        generation: 7,
       });
       const context = makeContext({ tenant: 'acme', user: 'alice' });
 
       await store.save(task, context);
 
       expect(await store.load('task-1', context)).toEqual(task);
+    });
+
+    // A row written before the v1.1 columns existed, or by a pre-v1.1 store.
+    it('reads null generation and timeline as unset', async () => {
+      await store.save(
+        makeTask({
+          generation: 3,
+          timeline: [{ entry: { $case: 'message', value: makeMessage() }, generation: 1 }],
+        }),
+        makeContext()
+      );
+      await execute(`update ${TABLE} set generation = null, timeline = null`);
+
+      const loaded = await store.load('task-1', makeContext());
+      expect(loaded?.generation).toBeUndefined();
+      expect(loaded?.timeline).toBeUndefined();
     });
 
     it('returns undefined for a task that is not there', async () => {
@@ -291,6 +324,20 @@ export function describeDatabaseTaskStoreBehavior(harness: StoreHarness): void {
 
       const [limited] = (await store.list(makeListRequest({ historyLength: 1 }), context)).tasks;
       expect(limited.history).toEqual([first, second]);
+    });
+
+    it('drops timeline for a non-positive timelineLength and keeps it otherwise', async () => {
+      const entry = { entry: { $case: 'message' as const, value: makeMessage() }, generation: 1 };
+      await store.save(makeTask({ timeline: [entry] }), context);
+
+      const [unset] = (await store.list(makeListRequest(), context)).tasks;
+      expect(unset.timeline).toEqual([entry]);
+
+      const [zero] = (await store.list(makeListRequest({ timelineLength: 0 }), context)).tasks;
+      expect(zero.timeline).toBeUndefined();
+
+      const [limited] = (await store.list(makeListRequest({ timelineLength: 1 }), context)).tasks;
+      expect(limited.timeline).toEqual([entry]);
     });
 
     it('returns an empty page for no matches and for a page size of zero', async () => {
@@ -611,6 +658,48 @@ export function describeDatabaseTaskStoreBehavior(harness: StoreHarness): void {
 
       const fetched = await handler.getTask({ id: result.id, tenant: 'acme' }, context);
       expect(fetched).toEqual(stored);
+    });
+
+    it('rejects a client contextId longer than the context_id column before saving anything', async () => {
+      const context = makeContext({ tenant: 'acme', user: 'alice' });
+      const contextId = 'c'.repeat(37);
+      let executed = false;
+      const executor: AgentExecutor = {
+        async execute(ctx, bus) {
+          executed = true;
+          bus.publish(AgentEvent.task(makeTask({ id: ctx.taskId, contextId: ctx.contextId })));
+          bus.publish(
+            AgentEvent.statusUpdate({
+              taskId: ctx.taskId,
+              contextId: ctx.contextId,
+              status: {
+                state: TaskState.TASK_STATE_COMPLETED,
+                message: undefined,
+                timestamp: undefined,
+              },
+              metadata: undefined,
+            })
+          );
+        },
+        async cancelTask() {},
+      };
+
+      const handler = new DefaultRequestHandler(agentCard, store, executor);
+      await expect(
+        handler.sendMessage(
+          {
+            tenant: 'acme',
+            message: makeMessage({ messageId: 'msg-long-ctx', taskId: '', contextId }),
+            configuration: undefined,
+            metadata: undefined,
+          },
+          context
+        )
+      ).rejects.toThrow(RequestMalformedError);
+
+      expect(executed).toBe(false);
+      const page = await store.list(makeListRequest({ tenant: 'acme', contextId }), context);
+      expect(page.tasks).toEqual([]);
     });
   });
 }

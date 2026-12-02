@@ -44,7 +44,7 @@ import {
   ExecutionEventBus,
 } from '../events/execution_event_bus.js';
 import { ExecutionEventQueue } from '../events/execution_event_queue.js';
-import { ResultManager } from '../result_manager.js';
+import { ResultManager, advanceGeneration, withTaskWriteLock } from '../result_manager.js';
 import { TaskStore } from '../store.js';
 import { A2ARequestHandler } from './a2a_request_handler.js';
 import {
@@ -65,6 +65,10 @@ import {
 } from '../utils.js';
 import { AgentCardSignatureGenerator } from '../../signature.js';
 import { extractErrorMessage } from '../../errors/index.js';
+import { SequentialPluginManager } from '../../plugins/manager.js';
+import type { A2APlugin, PluginManager } from '../../plugins/types.js';
+import { applyServerPlugins } from './server_plugin_hooks.js';
+import { withExecutionPlugins } from '../agent_execution/plugin_agent_executor.js';
 
 export interface DefaultRequestHandlerOptions {
   /**
@@ -91,7 +95,18 @@ export interface DefaultRequestHandlerOptions {
    * traffic an existing agent accepts today.
    */
   validateInputModes?: boolean;
+
+  /**
+   * Plugins whose server hooks run around every request handled by this
+   * handler, and whose execution hooks run around every agent execution, in
+   * the given order. See `@a2a-js/sdk/plugins`.
+   */
+  plugins?: A2APlugin[];
 }
+
+// The database stores declare context_id and config_id as varchar(36). Ids the
+// client chooses are checked against it here, so every store accepts the same ids.
+const MAX_CLIENT_ID_LENGTH = 36;
 
 /**
  * Default implementation of the A2A request handler.
@@ -113,6 +128,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
   private readonly agentCardSignatureGenerator?: AgentCardSignatureGenerator;
   private readonly keepBusAliveStates: Set<TaskState>;
   private readonly validateInputModes: boolean;
+  private readonly plugins: PluginManager;
   private readonly activeDrains = new WeakMap<ExecutionEventBus, ActivePersistenceDrain>();
 
   constructor(
@@ -126,9 +142,10 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     agentCardSignatureGenerator?: AgentCardSignatureGenerator,
     options: DefaultRequestHandlerOptions = {}
   ) {
+    this.plugins = new SequentialPluginManager(...(options.plugins ?? []));
     this.agentCard = agentCard;
     this.taskStore = taskStore;
-    this.agentExecutor = agentExecutor;
+    this.agentExecutor = withExecutionPlugins(agentExecutor, this.plugins);
     this.eventBusManager = eventBusManager;
     this.extendedAgentCardProvider = extendedAgentCardProvider;
     this.agentCardSignatureGenerator = agentCardSignatureGenerator;
@@ -138,8 +155,11 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     if (agentCard.capabilities?.pushNotifications) {
       this.pushNotificationStore = pushNotificationStore || new InMemoryPushNotificationStore();
       this.pushNotificationSender =
-        pushNotificationSender || new DefaultPushNotificationSender(this.pushNotificationStore);
+        pushNotificationSender ||
+        new DefaultPushNotificationSender(this.pushNotificationStore, { plugins: options.plugins });
     }
+
+    applyServerPlugins(this, this.plugins, agentCard);
   }
 
   async getAgentCard(): Promise<AgentCard> {
@@ -197,6 +217,13 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     if (!incomingMessage) {
       throw new RequestMalformedError('request.message is required.');
     }
+    this._requireStorableId(incomingMessage.contextId, 'message.contextId');
+    if (this.agentCard.capabilities?.pushNotifications) {
+      this._requireStorableId(
+        request.configuration?.taskPushNotificationConfig?.id,
+        'taskPushNotificationConfig.id'
+      );
+    }
     let task: Task | undefined;
     let referenceTasks: Task[] | undefined;
 
@@ -217,29 +244,53 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     }
 
     if (incomingMessage.taskId) {
-      this._requireValidTaskId(incomingMessage.taskId);
-      task = await this.taskStore.load(incomingMessage.taskId, context);
-      if (!task) {
-        throw new TaskNotFoundError(`Task not found: ${incomingMessage.taskId}`);
+      const followUpTaskId = incomingMessage.taskId;
+      this._requireValidTaskId(followUpTaskId);
+      // Under the task write lock, so the appended message's generation can't
+      // collide with one assigned by a drain still running on this task.
+      task = await withTaskWriteLock(context, followUpTaskId, async () => {
+        const loaded = await this.taskStore.load(followUpTaskId, context);
+        if (!loaded) {
+          throw new TaskNotFoundError(`Task not found: ${followUpTaskId}`);
+        }
+        if (
+          loaded.status?.state !== undefined &&
+          TERMINAL_STATE_LIST.includes(loaded.status.state)
+        ) {
+          // UnsupportedOperationError is what the TCK expects for terminal tasks.
+          throw new UnsupportedOperationError(
+            `Task ${loaded.id} is in a terminal state (${loaded.status!.state}) and cannot be modified.`
+          );
+        }
+        if (
+          incomingMessage.contextId &&
+          loaded.contextId &&
+          incomingMessage.contextId !== loaded.contextId
+        ) {
+          throw new RequestMalformedError(
+            `contextId mismatch: message contextId '${incomingMessage.contextId}' ` +
+              `does not match task '${loaded.id}' contextId '${loaded.contextId}'`
+          );
+        }
+        loaded.history = [...(loaded.history || []), incomingMessage];
+        const generation = advanceGeneration(loaded);
+        loaded.timeline = [
+          ...(loaded.timeline ?? []),
+          { entry: { $case: 'message', value: structuredClone(incomingMessage) }, generation },
+        ];
+        await this.taskStore.save(loaded, context);
+        return loaded;
+      });
+      if (this.plugins.hasTaskHooks) {
+        const state = task.status?.state ?? TaskState.TASK_STATE_UNSPECIFIED;
+        await this.plugins.onTaskEvent({
+          taskId: task.id,
+          fromState: state,
+          toState: state,
+          task,
+          context,
+        });
       }
-      if (task.status?.state !== undefined && TERMINAL_STATE_LIST.includes(task.status.state)) {
-        // UnsupportedOperationError is what the TCK expects for terminal tasks.
-        throw new UnsupportedOperationError(
-          `Task ${task.id} is in a terminal state (${task.status!.state}) and cannot be modified.`
-        );
-      }
-      if (
-        incomingMessage.contextId &&
-        task.contextId &&
-        incomingMessage.contextId !== task.contextId
-      ) {
-        throw new RequestMalformedError(
-          `contextId mismatch: message contextId '${incomingMessage.contextId}' ` +
-            `does not match task '${task.id}' contextId '${task.contextId}'`
-        );
-      }
-      task.history = [...(task.history || []), incomingMessage];
-      await this.taskStore.save(task, context);
     }
     const taskId = incomingMessage.taskId || crypto.randomUUID();
     const referenceTaskIds =
@@ -351,8 +402,8 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     let firstResultSent = false;
     let authRequiredSnapshotSent = false;
     try {
-      for await (const event of eventQueue.events()) {
-        await resultManager.processEvent(event);
+      for await (const published of eventQueue.events()) {
+        const event = await resultManager.processEvent(published);
 
         try {
           const streamResponse = this._mapEventToStreamResponse(event, resultManager);
@@ -366,19 +417,9 @@ export class DefaultRequestHandler implements A2ARequestHandler {
         }
 
         if (options?.firstResultResolver && !firstResultSent) {
-          let firstResult: Message | Task | undefined;
-          if (event.kind === 'message') {
-            firstResult = event.data;
-          } else if (event.kind === 'task') {
-            firstResult = event.data;
-          } else {
-            const finalResult = resultManager.getFinalResult();
-            if (finalResult && ('messageId' in finalResult || 'id' in finalResult)) {
-              firstResult = finalResult;
-            }
-          }
+          const firstResult = resultManager.getFinalResult();
           if (firstResult) {
-            options.firstResultResolver(firstResult);
+            options.firstResultResolver(structuredClone(firstResult));
             firstResultSent = true;
           }
         }
@@ -680,10 +721,11 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     if (!incomingMessage?.messageId) {
       throw new RequestMalformedError('message.messageId is required.');
     }
+    this._validateTimelineLength(params.configuration?.timelineLength);
 
     // Default to blocking behavior if 'returnImmediately' is not explicitly true.
     const isBlocking = params.configuration?.returnImmediately !== true;
-    const resultManager = new ResultManager(this.taskStore, context);
+    const resultManager = new ResultManager(this.taskStore, context, this.plugins);
     resultManager.setContext(incomingMessage);
 
     const requestContext = await this._createRequestContext(params, context);
@@ -745,7 +787,10 @@ export class DefaultRequestHandler implements A2ARequestHandler {
               return;
             }
             if (isTask(finalResult)) {
-              this._applyHistoryLengthSemantics(finalResult, historyLengthConfig ?? {});
+              const taskResult = structuredClone(finalResult);
+              this._applyHistoryLengthSemantics(taskResult, historyLengthConfig ?? {});
+              resolve(taskResult);
+              return;
             }
             resolve(finalResult);
           })
@@ -783,8 +828,9 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     if (!incomingMessage?.messageId) {
       throw new RequestMalformedError('message.messageId is required for streaming.');
     }
+    this._validateTimelineLength(params.configuration?.timelineLength);
 
-    const resultManager = new ResultManager(this.taskStore, context);
+    const resultManager = new ResultManager(this.taskStore, context, this.plugins);
     resultManager.setContext(incomingMessage);
 
     const requestContext = await this._createRequestContext(params, context);
@@ -811,10 +857,10 @@ export class DefaultRequestHandler implements A2ARequestHandler {
       let streamPattern = StreamPattern.UNDETERMINED;
       let firstEventDelivered = false;
       try {
-        for await (const event of eventQueue.events()) {
-          streamPattern = this._advanceStreamPattern(event, streamPattern);
+        for await (const published of eventQueue.events()) {
+          streamPattern = this._advanceStreamPattern(published, streamPattern);
 
-          await resultManager.processEvent(event);
+          const event = await resultManager.processEvent(published);
 
           const streamResponse = this._mapEventToStreamResponse(event, resultManager);
           if (streamResponse.payload?.$case === 'task') {
@@ -877,6 +923,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
   async getTask(params: GetTaskRequest, context: ServerCallContext): Promise<Task> {
     const taskId = params.id;
     this._requireValidTaskId(taskId);
+    this._validateTimelineLength(params.timelineLength);
     const task = await this.taskStore.load(taskId, context);
     if (!task) {
       throw new TaskNotFoundError(`Task not found: ${params.id}`);
@@ -906,6 +953,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     if (params.statusTimestampAfter && isNaN(Date.parse(params.statusTimestampAfter))) {
       throw new RequestMalformedError('statusTimestampAfter must be a valid ISO 8601 date string');
     }
+    this._validateTimelineLength(params.timelineLength);
 
     const response = await this.taskStore.list({ ...params, pageSize }, context);
     for (const task of response.tasks) {
@@ -962,7 +1010,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
         let fallbackQueue: ExecutionEventQueue | undefined;
         if (!activeDrain) {
           fallbackQueue = new ExecutionEventQueue(eventBus);
-          const fallbackResultManager = new ResultManager(this.taskStore, context);
+          const fallbackResultManager = new ResultManager(this.taskStore, context, this.plugins);
           activeDrain = this._registerActiveDrain(eventBus, (recordError) =>
             this._processEvents(taskId, fallbackResultManager, fallbackQueue!, context, {
               onProcessingError: recordError,
@@ -1002,7 +1050,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
         extensions: [],
         referenceTaskIds: [],
       };
-      await new ResultManager(this.taskStore, context).processEvent(
+      await new ResultManager(this.taskStore, context, this.plugins).processEvent(
         AgentEvent.statusUpdate({
           taskId: task.id,
           contextId: task.contextId,
@@ -1035,6 +1083,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     }
     const taskId = params.taskId;
     this._requireValidTaskId(taskId);
+    this._requireStorableId(params.id, 'id');
     const task = await this.taskStore.load(taskId, context);
     if (!task) {
       throw new TaskNotFoundError(`Task not found: ${taskId}`);
@@ -1330,18 +1379,42 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     }
   }
 
+  private _requireStorableId(id: string | undefined, field: string): void {
+    if (id && id.length > MAX_CLIENT_ID_LENGTH) {
+      throw new RequestMalformedError(
+        `${field} must be at most ${MAX_CLIENT_ID_LENGTH} characters, got ${id.length}`
+      );
+    }
+  }
+
+  private _validateTimelineLength(timelineLength: number | undefined): void {
+    if (timelineLength !== undefined && (!Number.isInteger(timelineLength) || timelineLength < 0)) {
+      throw new RequestMalformedError('timelineLength must be a non-negative integer');
+    }
+  }
+
   /**
-   * Applies `historyLength` semantics:
-   * - undefined: return all history
-   * - 0: omit history
-   * - N > 0: return at most N most recent messages
+   * Applies `historyLength` and `timelineLength` semantics (§3.2.4):
+   * - undefined: return all entries
+   * - 0: omit the corresponding field
+   * - N > 0: return at most N most recent entries
    */
-  private _applyHistoryLengthSemantics(task: Task, params: { historyLength?: number }): void {
+  private _applyHistoryLengthSemantics(
+    task: Task,
+    params: { historyLength?: number; timelineLength?: number }
+  ): void {
     if (params.historyLength !== undefined) {
       if (params.historyLength <= 0) {
         task.history = [];
       } else {
         task.history = (task.history ?? []).slice(-params.historyLength);
+      }
+    }
+    if (params.timelineLength !== undefined) {
+      if (params.timelineLength <= 0) {
+        delete task.timeline;
+      } else if (task.timeline !== undefined) {
+        task.timeline = task.timeline.slice(-params.timelineLength);
       }
     }
   }
