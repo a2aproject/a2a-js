@@ -1262,14 +1262,14 @@ describe('ResultManager generation', () => {
     expect(chunk1.artifact?.startGeneration).toBe(99);
     expect(chunk1.artifact?.endGeneration).toBe(99);
 
+    // Intermediate chunk advances endGeneration and keeps the original creator role.
     const stamped2 = await rm.processEvent(
       AgentEvent.artifactUpdate({
         taskId: 'task-art',
         contextId: 'ctx-1',
-        // Conflicting role on append keeps the original creator role on both event and store.
         artifact: { ...createArtifact('art-1', 'part2'), role: Role.ROLE_AGENT },
         append: true,
-        lastChunk: true,
+        lastChunk: false,
         metadata: {},
       })
     );
@@ -1284,32 +1284,14 @@ describe('ResultManager generation', () => {
     );
     expect((await store.load('task-art', context))!.artifacts?.[0].role).toBe(Role.ROLE_USER);
 
-    // Every chunk advances endGeneration to the current generation regardless of lastChunk.
-    const stamped3 = await rm.processEvent(
-      AgentEvent.artifactUpdate({
-        taskId: 'task-art',
-        contextId: 'ctx-1',
-        artifact: createArtifact('art-1', 'part3'),
-        append: true,
-        lastChunk: false,
-        metadata: {},
-      })
-    );
-    expect(
-      stamped3.kind === 'artifactUpdate' ? stamped3.data.artifact?.endGeneration : undefined
-    ).toBe(4);
-    const persisted = (await store.load('task-art', context))!;
-    expect(persisted.artifacts?.[0].startGeneration).toBe(2);
-    expect(persisted.artifacts?.[0].endGeneration).toBe(4);
-
-    // Non-append replacement on an existing artifactId preserves startGeneration and role (§3.2.8).
+    // Non-append replacement on an in-progress artifact preserves startGeneration and role (§3.2.8).
     const stampedReplace = await rm.processEvent(
       AgentEvent.artifactUpdate({
         taskId: 'task-art',
         contextId: 'ctx-1',
         artifact: createArtifact('art-1', 'full rewrite'),
         append: false,
-        lastChunk: true,
+        lastChunk: false,
         metadata: {},
       })
     );
@@ -1322,10 +1304,34 @@ describe('ResultManager generation', () => {
       stampedReplace.kind === 'artifactUpdate'
         ? stampedReplace.data.artifact?.endGeneration
         : undefined
-    ).toBe(5);
+    ).toBe(4);
     expect(
       stampedReplace.kind === 'artifactUpdate' ? stampedReplace.data.artifact?.role : undefined
     ).toBe(Role.ROLE_USER);
+
+    // Final chunk (`lastChunk: true`) fixes endGeneration on both emitted event and store.
+    const stampedFinal = await rm.processEvent(
+      AgentEvent.artifactUpdate({
+        taskId: 'task-art',
+        contextId: 'ctx-1',
+        artifact: createArtifact('art-1', 'closing'),
+        append: true,
+        lastChunk: true,
+        metadata: {},
+      })
+    );
+    expect(
+      stampedFinal.kind === 'artifactUpdate'
+        ? stampedFinal.data.artifact?.startGeneration
+        : undefined
+    ).toBe(2);
+    expect(
+      stampedFinal.kind === 'artifactUpdate' ? stampedFinal.data.artifact?.endGeneration : undefined
+    ).toBe(5);
+    const persisted = (await store.load('task-art', context))!;
+    expect(persisted.artifacts?.[0].startGeneration).toBe(2);
+    expect(persisted.artifacts?.[0].endGeneration).toBe(5);
+    expect(persisted.artifacts?.[0].role).toBe(Role.ROLE_USER);
 
     // Proto3 default `startGeneration: 0` is treated as unset, not preserved as 0,
     // and appending a role onto an unattributed artifact persists on both event and store.
