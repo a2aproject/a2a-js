@@ -72,7 +72,7 @@ export function agentCardHandler(options: AgentCardHandlerOptions): RequestHandl
   router.get('/', async (req: Request, res: Response) => {
     try {
       const agentCard = await provider();
-      const body = JSON.stringify(agentCard);
+      const body = JSON.stringify(AgentCard.toJSON(agentCard));
       const etag = computeETag(body);
 
       res.setHeader('ETag', etag);

@@ -2,6 +2,7 @@ import { describe, it, assert } from 'vitest';
 import express from 'express';
 import request from 'supertest';
 import { agentCardHandler } from '../../../src/server/express/index.js';
+import { DefaultAgentCardResolver } from '../../../src/client/index.js';
 import { AgentCard } from '../../../src/index.js';
 
 const testAgentCard: AgentCard = {
@@ -30,12 +31,12 @@ const testAgentCard: AgentCard = {
   },
 };
 
-function createApp(options?: { maxAge?: number }) {
+function createApp(options?: { maxAge?: number }, card: AgentCard = testAgentCard) {
   const app = express();
   app.use(
     '/.well-known/agent-card.json',
     agentCardHandler({
-      agentCardProvider: async () => testAgentCard,
+      agentCardProvider: async () => card,
       cache: options,
     })
   );
@@ -48,6 +49,128 @@ describe('agentCardHandler', () => {
     const response = await request(app).get('/.well-known/agent-card.json').expect(200);
 
     assert.equal(response.body.name, 'Test Agent');
+  });
+
+  it('should serialize securitySchemes and nested OAuthFlows in A2A 1.0 ProtoJSON format', async () => {
+    const securedCard: AgentCard = {
+      ...testAgentCard,
+      securitySchemes: {
+        bearerAuth: {
+          scheme: {
+            $case: 'httpAuthSecurityScheme',
+            value: {
+              scheme: 'Bearer',
+              bearerFormat: 'opaque',
+              description: '',
+            },
+          },
+        },
+        apiKeyAuth: {
+          scheme: {
+            $case: 'apiKeySecurityScheme',
+            value: {
+              description: 'API key header',
+              location: 'header',
+              name: 'X-API-Key',
+            },
+          },
+        },
+        oauth2Auth: {
+          scheme: {
+            $case: 'oauth2SecurityScheme',
+            value: {
+              description: 'OAuth2 flow',
+              flows: {
+                flow: {
+                  $case: 'clientCredentials',
+                  value: {
+                    tokenUrl: 'https://auth.example.com/token',
+                    refreshUrl: '',
+                    scopes: { read: 'Read access' },
+                  },
+                },
+              },
+              oauth2MetadataUrl: 'https://auth.example.com/.well-known/oauth-authorization-server',
+            },
+          },
+        },
+        oidcAuth: {
+          scheme: {
+            $case: 'openIdConnectSecurityScheme',
+            value: {
+              description: 'OIDC',
+              openIdConnectUrl: 'https://auth.example.com/.well-known/openid-configuration',
+            },
+          },
+        },
+        mtlsAuth: {
+          scheme: {
+            $case: 'mtlsSecurityScheme',
+            value: {
+              description: 'Mutual TLS',
+            },
+          },
+        },
+      },
+      securityRequirements: [{ schemes: { bearerAuth: { list: [] } } }],
+    };
+
+    const app = createApp(undefined, securedCard);
+    const response = await request(app).get('/.well-known/agent-card.json').expect(200);
+
+    assert.deepEqual(response.body.securitySchemes, {
+      bearerAuth: {
+        httpAuthSecurityScheme: {
+          scheme: 'Bearer',
+          bearerFormat: 'opaque',
+        },
+      },
+      apiKeyAuth: {
+        apiKeySecurityScheme: {
+          description: 'API key header',
+          location: 'header',
+          name: 'X-API-Key',
+        },
+      },
+      oauth2Auth: {
+        oauth2SecurityScheme: {
+          description: 'OAuth2 flow',
+          flows: {
+            clientCredentials: {
+              tokenUrl: 'https://auth.example.com/token',
+              scopes: { read: 'Read access' },
+            },
+          },
+          oauth2MetadataUrl: 'https://auth.example.com/.well-known/oauth-authorization-server',
+        },
+      },
+      oidcAuth: {
+        openIdConnectSecurityScheme: {
+          description: 'OIDC',
+          openIdConnectUrl: 'https://auth.example.com/.well-known/openid-configuration',
+        },
+      },
+      mtlsAuth: {
+        mtlsSecurityScheme: {
+          description: 'Mutual TLS',
+        },
+      },
+    });
+    assert.isUndefined(response.body.securitySchemes.bearerAuth.scheme);
+    assert.isUndefined(response.body.securitySchemes.oauth2Auth.oauth2SecurityScheme.flows.flow);
+
+    const parsed = AgentCard.fromJSON(response.body);
+    assert.deepEqual(parsed.securitySchemes, securedCard.securitySchemes);
+
+    const resolver = new DefaultAgentCardResolver({
+      fetchImpl: async () =>
+        new Response(JSON.stringify(response.body), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+    });
+    const resolved = await resolver.resolve('http://localhost:8080');
+    assert.deepEqual(resolved.securitySchemes, securedCard.securitySchemes);
   });
 
   describe('caching headers (§8.6)', () => {
