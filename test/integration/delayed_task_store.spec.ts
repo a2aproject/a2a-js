@@ -1,12 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { DefaultRequestHandler } from '../../src/server/index.js';
+import { DefaultRequestHandler, TaskStore } from '../../src/server/index.js';
 import { AgentEvent, ExecutionEventBus } from '../../src/server/events/execution_event_bus.js';
 import { DefaultExecutionEventBusManager } from '../../src/server/events/execution_event_bus_manager.js';
 import { ServerCallContext } from '../../src/server/context.js';
 import { RequestContext } from '../../src/server/agent_execution/request_context.js';
 import { AgentExecutor } from '../../src/server/agent_execution/agent_executor.js';
-import { Role, Task, TaskState } from '../../src/types/pb/a2a.js';
+import type { A2APlugin } from '../../src/plugins/index.js';
+import {
+  Role,
+  StreamResponse,
+  Task,
+  TaskState,
+  TaskStatusUpdateEvent,
+} from '../../src/types/pb/a2a.js';
 import { DeferredSettleBusManager, DelayingTaskStore, waitFor } from './support/delaying.js';
 import { agentCard, drain, lastState, makeParams } from './support/fixtures.js';
 
@@ -223,6 +230,235 @@ describe('delayed task store', () => {
     );
     expect(texts).toContain('first');
     expect(texts).toContain('second');
+  });
+
+  const makeTaskEvent = (taskId: string, contextId: string) =>
+    AgentEvent.task({
+      id: taskId,
+      contextId,
+      status: { state: TaskState.TASK_STATE_SUBMITTED, message: undefined, timestamp: undefined },
+      artifacts: [],
+      history: [],
+      metadata: {},
+    });
+
+  const makeStatusEvent = (taskId: string, contextId: string, state: TaskState) =>
+    AgentEvent.statusUpdate({
+      taskId,
+      contextId,
+      status: { state, message: undefined, timestamp: undefined },
+      metadata: {},
+    });
+
+  const makeDeferred = () => {
+    let resolve!: () => void;
+    const promise = new Promise<void>((resolvePromise) => {
+      resolve = resolvePromise;
+    });
+    return { promise, resolve };
+  };
+
+  it('resubscribe during an in-flight slow-store save does not re-emit events already reflected in the opening snapshot', async () => {
+    const workingWritten = makeDeferred();
+    const saveGate = makeDeferred();
+    const executorGate = makeDeferred();
+
+    const gatedStore: TaskStore = {
+      load: (taskId, context) => taskStore.load(taskId, context),
+      list: (params, context) => taskStore.list(params, context),
+      async save(task, context) {
+        await taskStore.save(task, context);
+        if (task.status?.state === TaskState.TASK_STATE_WORKING) {
+          workingWritten.resolve();
+          await saveGate.promise;
+        }
+      },
+    };
+
+    let observedTaskId = '';
+    const executor: AgentExecutor = {
+      async execute(requestContext, bus) {
+        observedTaskId = requestContext.taskId;
+        bus.publish(makeTaskEvent(requestContext.taskId, requestContext.contextId));
+        bus.publish(
+          makeStatusEvent(
+            requestContext.taskId,
+            requestContext.contextId,
+            TaskState.TASK_STATE_WORKING
+          )
+        );
+        await executorGate.promise;
+        bus.publish(
+          makeStatusEvent(
+            requestContext.taskId,
+            requestContext.contextId,
+            TaskState.TASK_STATE_COMPLETED
+          )
+        );
+      },
+      async cancelTask() {},
+    };
+
+    const handler = new DefaultRequestHandler(agentCard, gatedStore, executor, busManager);
+    const sending = handler.sendMessage(makeParams('delayed-resub-handoff'), serverContext);
+
+    await workingWritten.promise;
+
+    // Subscribe while WORKING (gen=2) is written to the store but before fan-out runs.
+    const iterator = handler
+      .resubscribe({ id: observedTaskId, tenant: '' }, serverContext)
+      [Symbol.asyncIterator]();
+    const openingFrame = await iterator.next();
+    expect(openingFrame.done).toBe(false);
+    const openingTask = (openingFrame.value as StreamResponse).payload as {
+      $case: 'task';
+      value: Task;
+    };
+    expect(openingTask.value.status?.state).toBe(TaskState.TASK_STATE_WORKING);
+    expect(openingTask.value.generation).toBe(2);
+
+    saveGate.resolve();
+    executorGate.resolve();
+
+    const liveFrames: StreamResponse[] = [];
+    for await (const streamEvent of { [Symbol.asyncIterator]: () => iterator }) {
+      liveFrames.push(streamEvent);
+    }
+    await sending;
+
+    // Buffered WORKING (gen=2) must be skipped; only COMPLETED (gen=3) is emitted.
+    expect(liveFrames).toHaveLength(1);
+    const completedUpdate = (
+      liveFrames[0].payload as { $case: 'statusUpdate'; value: TaskStatusUpdateEvent }
+    ).value;
+    expect(completedUpdate.status?.state).toBe(TaskState.TASK_STATE_COMPLETED);
+    expect(completedUpdate.generation).toBe(3);
+  });
+
+  it('retiring INPUT_REQUIRED save coordinates cleanly with concurrent cancelTask', async () => {
+    const inputRequiredSaving = makeDeferred();
+    const saveGate = makeDeferred();
+
+    const gatedStore: TaskStore = {
+      load: (taskId, context) => taskStore.load(taskId, context),
+      list: (params, context) => taskStore.list(params, context),
+      async save(task, context) {
+        if (task.status?.state === TaskState.TASK_STATE_INPUT_REQUIRED) {
+          inputRequiredSaving.resolve();
+          await saveGate.promise;
+        }
+        await taskStore.save(task, context);
+      },
+    };
+
+    let cancelTaskId = '';
+    const executor: AgentExecutor = {
+      async execute(requestContext, bus) {
+        cancelTaskId = requestContext.taskId;
+        bus.publish(makeTaskEvent(requestContext.taskId, requestContext.contextId));
+        bus.publish(
+          makeStatusEvent(
+            requestContext.taskId,
+            requestContext.contextId,
+            TaskState.TASK_STATE_INPUT_REQUIRED
+          )
+        );
+      },
+      async cancelTask(taskId, bus) {
+        bus.publish(makeStatusEvent(taskId, `ctx-${taskId}`, TaskState.TASK_STATE_CANCELED));
+      },
+    };
+
+    const handler = new DefaultRequestHandler(agentCard, gatedStore, executor, busManager);
+    const turnOnePromise = handler.sendMessage(makeParams('retiring-cancel-1'), serverContext);
+
+    await inputRequiredSaving.promise;
+    const cancelPromise = handler.cancelTask(
+      { id: cancelTaskId, tenant: '', metadata: {} },
+      serverContext
+    );
+    saveGate.resolve();
+
+    const [turnOneResult, canceledResult] = await Promise.all([turnOnePromise, cancelPromise]);
+    expect((turnOneResult as Task).status?.state).toBe(TaskState.TASK_STATE_INPUT_REQUIRED);
+    expect(canceledResult.status?.state).toBe(TaskState.TASK_STATE_CANCELED);
+    expect(canceledResult.generation).toBe(3);
+  });
+
+  it('follow-up sendMessage arriving while an earlier WORKING hook pauses after INPUT_REQUIRED is published does not lose Turn 2 events', async () => {
+    const workingHookEntered = makeDeferred();
+    const hookGate = makeDeferred();
+
+    const slowHookPlugin: A2APlugin = {
+      name: 'working-hook-pause',
+      async onTaskEvent(info) {
+        if (
+          info.fromState === TaskState.TASK_STATE_SUBMITTED &&
+          info.toState === TaskState.TASK_STATE_WORKING
+        ) {
+          workingHookEntered.resolve();
+          await hookGate.promise;
+        }
+      },
+    };
+
+    let followUpTurn = 0;
+    let followUpTaskId = '';
+    let followUpContextId = '';
+    const executor: AgentExecutor = {
+      async execute(requestContext, bus) {
+        followUpTurn += 1;
+        if (followUpTurn === 1) {
+          followUpTaskId = requestContext.taskId;
+          followUpContextId = requestContext.contextId;
+          bus.publish(makeTaskEvent(followUpTaskId, followUpContextId));
+          bus.publish(
+            makeStatusEvent(followUpTaskId, followUpContextId, TaskState.TASK_STATE_WORKING)
+          );
+          // Published before the drain dequeues it; drain must retire on publish so Turn 2 gets a fresh drain.
+          bus.publish(
+            makeStatusEvent(followUpTaskId, followUpContextId, TaskState.TASK_STATE_INPUT_REQUIRED)
+          );
+          return;
+        }
+        bus.publish(
+          makeStatusEvent(
+            requestContext.taskId,
+            requestContext.contextId,
+            TaskState.TASK_STATE_COMPLETED
+          )
+        );
+      },
+      async cancelTask() {},
+    };
+
+    const handler = new DefaultRequestHandler(
+      agentCard,
+      taskStore,
+      executor,
+      new DefaultExecutionEventBusManager(),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { plugins: [slowHookPlugin] }
+    );
+
+    const firstTurnPromise = handler.sendMessage(makeParams('retiring-followup-1'), serverContext);
+    await workingHookEntered.promise;
+
+    const followUpParams = makeParams('retiring-followup-2', 'follow up');
+    followUpParams.message!.taskId = followUpTaskId;
+    followUpParams.message!.contextId = followUpContextId;
+    const secondTurnResult = (await handler.sendMessage(followUpParams, serverContext)) as Task;
+
+    expect(secondTurnResult.status?.state).toBe(TaskState.TASK_STATE_COMPLETED);
+
+    hookGate.resolve();
+    await firstTurnPromise;
+
+    const stored = await taskStore.load(followUpTaskId, serverContext);
+    expect(stored?.status?.state).toBe(TaskState.TASK_STATE_COMPLETED);
   });
 
   describe('combined with a delayed event bus', () => {

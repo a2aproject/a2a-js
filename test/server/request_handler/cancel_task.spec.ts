@@ -21,6 +21,10 @@ import {
   TaskState,
 } from '../../../src/types/pb/a2a.js';
 import { DefaultExecutionEventBusManager } from '../../../src/server/events/execution_event_bus_manager.js';
+import type {
+  EventListener,
+  FinishedListener,
+} from '../../../src/server/events/execution_event_bus.js';
 import { ServerCallContext } from '../../../src/server/context.js';
 import { MockAgentExecutor } from '../mocks/agent-executor.mock.js';
 import { MockPushNotificationSender } from '../mocks/push_notification_sender.mock.js';
@@ -110,6 +114,82 @@ describe('DefaultRequestHandler.cancelTask idempotency (§3.3.1)', () => {
     expect(result.status?.state).toBe(TaskState.TASK_STATE_CANCELED);
     // Idempotency is a no-op — the executor must not be re-signaled.
     expect(mockExecutor.cancelTask).not.toHaveBeenCalled();
+  });
+
+  it('detaches fallback drain listener when agentExecutor.cancelTask throws on an idle kept-alive bus', async () => {
+    const taskId = 'task-idle-cancel-throw';
+    await taskStore.save(makeTask(taskId, TaskState.TASK_STATE_INPUT_REQUIRED), serverContext);
+    const bus = eventBusManager.createOrGetByTaskId(taskId, serverContext);
+    const activeEventListeners = new Set<EventListener>();
+    const realOn = bus.on.bind(bus);
+    const realOff = bus.off.bind(bus);
+    const trackOn = (
+      eventName: 'event' | 'finished',
+      listener: EventListener | FinishedListener
+    ) => {
+      if (eventName === 'event') {
+        activeEventListeners.add(listener as EventListener);
+        return realOn('event', listener as EventListener);
+      }
+      return realOn('finished', listener as FinishedListener);
+    };
+    const trackOff = (
+      eventName: 'event' | 'finished',
+      listener: EventListener | FinishedListener
+    ) => {
+      if (eventName === 'event') {
+        activeEventListeners.delete(listener as EventListener);
+        return realOff('event', listener as EventListener);
+      }
+      return realOff('finished', listener as FinishedListener);
+    };
+    vi.spyOn(bus, 'on').mockImplementation(
+      trackOn as (eventName: 'finished', listener: FinishedListener) => typeof bus
+    );
+    vi.spyOn(bus, 'off').mockImplementation(
+      trackOff as (eventName: 'finished', listener: FinishedListener) => typeof bus
+    );
+
+    mockExecutor.cancelTask.mockRejectedValueOnce(new Error('executor cancel failed'));
+    await expect(handler.cancelTask(cancelReq(taskId), serverContext)).rejects.toThrow(
+      'executor cancel failed'
+    );
+    expect(activeEventListeners.size).toBe(0);
+
+    // When a passive resubscribe observer is open on the idle bus, a failed
+    // cancelTask releases execution ownership while keeping the observer's drain alive.
+    const resubscribeIterator = handler
+      .resubscribe({ id: taskId, tenant: '' }, serverContext)
+      [Symbol.asyncIterator]();
+    const openingFrame = await resubscribeIterator.next();
+    expect(openingFrame.done).toBe(false);
+    const listenerCountWhileSubscribed = activeEventListeners.size;
+    expect(listenerCountWhileSubscribed).toBeGreaterThan(0);
+
+    mockExecutor.cancelTask.mockRejectedValueOnce(new Error('executor cancel failed again'));
+    await expect(handler.cancelTask(cancelReq(taskId), serverContext)).rejects.toThrow(
+      'executor cancel failed again'
+    );
+    expect(activeEventListeners.size).toBe(listenerCountWhileSubscribed);
+
+    bus.publish(
+      AgentEvent.statusUpdate({
+        taskId,
+        contextId: `ctx-${taskId}`,
+        status: {
+          state: TaskState.TASK_STATE_COMPLETED,
+          message: undefined,
+          timestamp: undefined,
+        },
+        metadata: {},
+      })
+    );
+
+    const completedFrame = await resubscribeIterator.next();
+    expect(completedFrame.done).toBe(false);
+    expect((completedFrame.value as StreamResponse).payload?.$case).toBe('statusUpdate');
+    await resubscribeIterator.return(undefined);
+    expect(activeEventListeners.size).toBe(0);
   });
 });
 
