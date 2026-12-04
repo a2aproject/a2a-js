@@ -16,8 +16,10 @@ import {
   Message,
   Role,
   Task,
+  TaskArtifactUpdateEvent,
   TaskPushNotificationConfig,
   TaskState,
+  TaskStatusUpdateEvent,
   StreamResponse,
 } from '../src/index.js';
 import {
@@ -415,6 +417,129 @@ describe('Client E2E tests', () => {
                 value: responseMessage,
               },
             })
+          );
+        });
+      });
+
+      describe('resubscribeTask', () => {
+        it('streams server-stamped generation on SubscribeToTask across transports', async () => {
+          let releasePostSubscribe!: () => void;
+          const postSubscribeGate = new Promise<void>((resolve) => {
+            releasePostSubscribe = resolve;
+          });
+
+          agentExecutor.execute = async (
+            requestContext: RequestContext,
+            eventBus: ExecutionEventBus
+          ) => {
+            eventBus.publish(
+              AgentEvent.task({
+                id: requestContext.taskId,
+                contextId: requestContext.contextId,
+                status: {
+                  state: TaskState.TASK_STATE_WORKING,
+                  timestamp: undefined,
+                  message: undefined,
+                },
+                artifacts: [],
+                history: [],
+                metadata: {},
+              })
+            );
+            await postSubscribeGate;
+            eventBus.publish(
+              AgentEvent.artifactUpdate({
+                taskId: requestContext.taskId,
+                contextId: requestContext.contextId,
+                artifact: {
+                  artifactId: 'e2e-artifact',
+                  name: 'Output',
+                  description: '',
+                  parts: [
+                    {
+                      content: { $case: 'text', value: 'e2e payload' },
+                      mediaType: 'text/plain',
+                      filename: '',
+                      metadata: undefined,
+                    },
+                  ],
+                  metadata: {},
+                  extensions: [],
+                },
+                append: false,
+                lastChunk: true,
+                metadata: {},
+              })
+            );
+            eventBus.publish(
+              AgentEvent.statusUpdate({
+                taskId: requestContext.taskId,
+                contextId: requestContext.contextId,
+                status: {
+                  state: TaskState.TASK_STATE_COMPLETED,
+                  timestamp: undefined,
+                  message: undefined,
+                },
+                metadata: {},
+              })
+            );
+          };
+
+          const client = await clientFactory.createFromAgentCard(agentCard);
+          const sendStream = client.sendMessageStream({
+            tenant: '',
+            message: createTestMessage('msg-resub-e2e', 'start'),
+            configuration: undefined,
+            metadata: {},
+          });
+          const openingSendFrame = await sendStream.next();
+          expect(openingSendFrame.done).to.equal(false);
+          const openingSendPayload = (openingSendFrame.value as StreamResponse).payload as {
+            $case: 'task';
+            value: Task;
+          };
+          expect(openingSendPayload.$case).to.equal('task');
+          const taskId = openingSendPayload.value.id;
+
+          const resubscribeStream = client.resubscribeTask({ id: taskId, tenant: '' });
+          const openingResubFrame = await resubscribeStream.next();
+          expect(openingResubFrame.done).to.equal(false);
+          const openingResubPayload = (openingResubFrame.value as StreamResponse).payload as {
+            $case: 'task';
+            value: Task;
+          };
+          expect(openingResubPayload.$case).to.equal('task');
+          expect(openingResubPayload.value.id).to.equal(taskId);
+          expect(openingResubPayload.value.generation).to.be.greaterThanOrEqual(1);
+
+          releasePostSubscribe();
+
+          const liveFrames: StreamResponse[] = [];
+          for await (const streamEvent of resubscribeStream) {
+            liveFrames.push(streamEvent);
+          }
+          for await (const remainingSendEvent of sendStream) {
+            void remainingSendEvent;
+          }
+
+          expect(liveFrames).to.have.lengthOf(2);
+          const artifactPayload = liveFrames[0].payload as {
+            $case: 'artifactUpdate';
+            value: TaskArtifactUpdateEvent;
+          };
+          expect(artifactPayload.$case).to.equal('artifactUpdate');
+          expect(artifactPayload.value.generation).to.equal(
+            openingResubPayload.value.generation! + 1
+          );
+
+          const statusPayload = liveFrames[1].payload as {
+            $case: 'statusUpdate';
+            value: TaskStatusUpdateEvent;
+          };
+          expect(statusPayload.$case).to.equal('statusUpdate');
+          expect(statusPayload.value.status?.state).to.equal(TaskState.TASK_STATE_COMPLETED);
+          expect(statusPayload.value.generation).to.equal(
+            openingResubPayload.value.generation! + 2
           );
         });
       });
