@@ -249,9 +249,7 @@ describe('DefaultRequestHandler.resubscribe (§3.1.6)', () => {
     const realSave = taskStore.save.bind(taskStore);
     vi.spyOn(taskStore, 'save').mockImplementation(async (task, context) => {
       await realSave(task, context);
-      if (task.generation === 1) {
-        initialTaskPersisted();
-      }
+      initialTaskPersisted();
     });
 
     mockExecutor.execute.mockImplementation(async (requestContext, bus) => {
@@ -329,7 +327,8 @@ describe('DefaultRequestHandler.resubscribe (§3.1.6)', () => {
       value: Task;
     };
     expect(openingTask.$case).toBe('task');
-    expect(openingTask.value.generation).toBe(1);
+    // User message = 1, inline art-1 = 2 (bare SUBMITTED is not recorded on creation).
+    expect(openingTask.value.generation).toBe(2);
 
     // 1. Unchanged Task echo must be suppressed by lastEmittedGeneration (S-3).
     liveBus.publish(
@@ -347,7 +346,7 @@ describe('DefaultRequestHandler.resubscribe (§3.1.6)', () => {
       })
     );
 
-    // 2. Executor-supplied generation (99) must be overwritten by server-stamped generation (2).
+    // 2. Executor-supplied generation (99) must be overwritten by server-stamped generation (3).
     liveBus.publish(
       AgentEvent.statusUpdate({
         taskId,
@@ -362,7 +361,7 @@ describe('DefaultRequestHandler.resubscribe (§3.1.6)', () => {
       })
     );
 
-    // 3. Artifact update with undefined generation receives server-stamped generation (3).
+    // 3. Artifact update with undefined generation receives server-stamped generation (4).
     liveBus.publish(
       AgentEvent.artifactUpdate({
         taskId,
@@ -388,7 +387,7 @@ describe('DefaultRequestHandler.resubscribe (§3.1.6)', () => {
       })
     );
 
-    // 4. Minimal live Task event yields the full merged Task snapshot (generation 4).
+    // 4. Minimal live Task event yields the full merged Task snapshot (generation 5).
     liveBus.publish(
       AgentEvent.task({
         id: taskId,
@@ -404,7 +403,7 @@ describe('DefaultRequestHandler.resubscribe (§3.1.6)', () => {
       })
     );
 
-    // 5. Terminal status update receives generation (5) and closes resubscribe.
+    // 5. Terminal status update receives generation (6) and closes resubscribe.
     liveBus.publish(
       AgentEvent.statusUpdate({
         taskId,
@@ -436,26 +435,26 @@ describe('DefaultRequestHandler.resubscribe (§3.1.6)', () => {
     const statusWorking = (
       liveFrames[0].payload as { $case: 'statusUpdate'; value: TaskStatusUpdateEvent }
     ).value;
-    expect(statusWorking.generation).toBe(2);
+    expect(statusWorking.generation).toBe(3);
 
     const artifactFrame = (
       liveFrames[1].payload as { $case: 'artifactUpdate'; value: TaskArtifactUpdateEvent }
     ).value;
-    expect(artifactFrame.generation).toBe(3);
+    expect(artifactFrame.generation).toBe(4);
 
     const mergedTaskFrame = (liveFrames[2].payload as { $case: 'task'; value: Task }).value;
-    expect(mergedTaskFrame.generation).toBe(4);
+    expect(mergedTaskFrame.generation).toBe(5);
     expect(mergedTaskFrame.history).toHaveLength(1);
     expect(mergedTaskFrame.artifacts?.map((artifact) => artifact.artifactId)).toEqual([
       'art-1',
       'art-2',
     ]);
     expect(mergedTaskFrame.metadata).toEqual({ seed: 'yes', extra: 'yes' });
-    expect(mergedTaskFrame.timeline?.map((entry) => entry.generation)).toEqual([1, 2]);
+    expect(mergedTaskFrame.timeline?.map((entry) => entry.generation)).toEqual([1, 3]);
 
     const statusCompleted = (
       liveFrames[3].payload as { $case: 'statusUpdate'; value: TaskStatusUpdateEvent }
     ).value;
-    expect(statusCompleted.generation).toBe(5);
+    expect(statusCompleted.generation).toBe(6);
   });
 });
