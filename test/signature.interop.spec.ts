@@ -1,14 +1,15 @@
-import { readFileSync } from 'node:fs';
 import type { JWK } from 'jose';
 import { describe, expect, it } from 'vitest';
 import { canonicalizeAgentCard, verifyAgentCardSignature } from '../src/signature.js';
 import { AgentCard } from '../src/index.js';
+import vectors from './fixtures/signing_interop_vectors.json' with { type: 'json' };
 
 /**
  * Cross-SDK Agent Card signature vectors (A2A specification section 8.4), the same file a2a-python and
  * a2a-dotnet test against: one card signed by a2a-python, @a2a-js/sdk, a2a-go and an independent reference
  * signer, and the same card edited after signing. The test key is published, and its private half is derived
- * from the phrase in the file.
+ * from the phrase in the file. The file is imported rather than read from disk, so the vectors run under
+ * workerd too (npm run test:edge).
  */
 interface InteropVectors {
   test_key: { kid: string; jwk: JWK };
@@ -20,9 +21,7 @@ interface InteropVectors {
   }[];
 }
 
-const corpus = JSON.parse(
-  readFileSync(new URL('./fixtures/signing_interop_vectors.json', import.meta.url), 'utf8')
-) as InteropVectors;
+const corpus = vectors as unknown as InteropVectors;
 
 const verify = verifyAgentCardSignature(async (kid) => {
   if (kid !== corpus.test_key.kid) {
