@@ -51,7 +51,7 @@ export interface DrainMembership {
   leave(): void;
   /** Withdraws a join that published nothing, such as a cancel the executor refused. */
   abandon(): void;
-  /** Resolves when the drain stops; rejects with the first event that failed to save. */
+  /** Resolves when the drain stops; rejects if one of this request's events failed to save. */
   wait(): Promise<void>;
 }
 
@@ -131,7 +131,7 @@ export class DrainRegistry {
         scope.callerAttached = false;
       },
       abandon: () => joinedDrain.abandonScope(scope),
-      wait: () => joinedDrain.wait(),
+      wait: () => joinedDrain.wait(scope),
     };
   }
 
@@ -256,6 +256,7 @@ interface ExecutionScope {
   readonly resultManager: ResultManager;
   readonly pushConfig?: SendMessageConfiguration;
   callerAttached: boolean;
+  error?: { cause: unknown };
 }
 
 function isIgnoredUpdate(published: AgentExecutionEvent, stamped: AgentExecutionEvent): boolean {
@@ -291,7 +292,6 @@ class BusPersistenceDrain {
   private busFinished = false;
   private retired = false;
   private wasAbandoned = false;
-  private firstError?: { error: unknown };
   private wakeRun?: () => void;
 
   constructor(
@@ -366,10 +366,10 @@ class BusPersistenceDrain {
     }
   }
 
-  async wait(): Promise<void> {
+  async wait(scope: ExecutionScope): Promise<void> {
     await this.settled;
-    if (this.firstError) {
-      throw this.firstError.error;
+    if (scope.error) {
+      throw scope.error.cause;
     }
   }
 
@@ -395,10 +395,6 @@ class BusPersistenceDrain {
           continue;
         }
         const scope = this.scopeFor(index);
-        if (isStreamStopEvent(event) && this.lastJoinIndex <= index) {
-          // Nothing published after this event belongs to a request still waiting.
-          this.retire();
-        }
 
         let stampedEvent: AgentExecutionEvent;
         try {
@@ -426,6 +422,10 @@ class BusPersistenceDrain {
         this.fanOut(item);
         if (pushPayload) {
           await this.push(scope, pushPayload);
+        }
+        // Decided after saving, so a request that joined meanwhile lands on this drain.
+        if (isStreamStopEvent(event) && this.lastJoinIndex <= index) {
+          break;
         }
       }
     } finally {
@@ -511,7 +511,7 @@ class BusPersistenceDrain {
     processingError: unknown
   ): Promise<void> {
     console.error(`Event processing loop failed for task ${this.taskId}:`, processingError);
-    this.firstError ??= { error: processingError };
+    scope.error ??= { cause: processingError };
     // Decide first: a subscriber leaves its scope when it receives the error.
     const unattended = !scope.callerAttached;
     for (const [subscriber, firstIndex] of [...this.subscribers]) {

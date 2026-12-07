@@ -122,7 +122,9 @@ With several plugins:
 - `after*` hooks run in reverse order.
 - `on*` hooks run in registration order.
 
-Hooks are awaited, so a slow hook slows the call it runs in. Errors thrown by
+Hooks are awaited, so a slow hook slows the call it runs in. Events for one
+task are saved in the order they were published, so a slow `onTaskEvent` hook
+also delays later requests on the same task. Errors thrown by
 `after*` and `on*` hooks are logged with `console.error` and ignored, so an
 observing plugin can't break a call.
 
@@ -156,8 +158,9 @@ For streams (`SendStreamingMessage`, `SubscribeToTask`):
 `onExecutionEvent` reports only events the agent publishes, with that
 execution's `RequestContext`. `onTaskEvent` runs after the task's write lock is
 released, so a hook may write to the task through the `TaskStore`. Don't await
-`DefaultRequestHandler.cancelTask` for the same task from `onTaskEvent`: it
-waits for the event processing that the hook is part of, so neither finishes.
+`DefaultRequestHandler.cancelTask`, `sendMessage` or `sendMessageStream` for the
+same task from `onTaskEvent`: each waits for the event processing that the hook
+is part of, so neither finishes.
 
 ## Passing data between hooks
 
