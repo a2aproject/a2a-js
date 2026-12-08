@@ -557,9 +557,11 @@ describe('DefaultRequestHandler.resubscribe (§3.1.6)', () => {
 
       const resubscribe = handler.resubscribe({ id: ids.taskId, tenant: '' }, serverContext);
       await resubscribe.next();
+      // Attach before the save fails, so the rejection always has a handler.
+      const sendFails = expect(sending).rejects.toThrow('store unavailable');
       release();
       const frames = await collect(resubscribe);
-      await expect(sending).rejects.toThrow('store unavailable');
+      await sendFails;
 
       expect(
         frames.map((frame) => (frame.payload!.value as TaskStatusUpdateEvent).status?.state)
