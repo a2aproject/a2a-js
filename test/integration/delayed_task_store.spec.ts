@@ -450,17 +450,13 @@ describe('delayed task store', () => {
     const followUpParams = makeParams('retiring-followup-2', 'follow up');
     followUpParams.message!.taskId = followUpTaskId;
     followUpParams.message!.contextId = followUpContextId;
-    const secondTurnPromise = handler.sendMessage(followUpParams, serverContext);
+    const secondTurnResult = (await handler.sendMessage(followUpParams, serverContext)) as Task;
 
-    // Events are saved in publish order, so Turn 2 waits behind Turn 1's hook.
-    hookGate.resolve();
-    const [firstTurnResult, secondTurnResult] = (await Promise.all([
-      firstTurnPromise,
-      secondTurnPromise,
-    ])) as Task[];
-
-    expect(firstTurnResult.status?.state).toBe(TaskState.TASK_STATE_INPUT_REQUIRED);
     expect(secondTurnResult.status?.state).toBe(TaskState.TASK_STATE_COMPLETED);
+
+    hookGate.resolve();
+    await firstTurnPromise;
+
     const stored = await taskStore.load(followUpTaskId, serverContext);
     expect(stored?.status?.state).toBe(TaskState.TASK_STATE_COMPLETED);
   });

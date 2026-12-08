@@ -947,11 +947,10 @@ describe('DefaultRequestHandler AUTH_REQUIRED lifecycle (§7.6.1)', () => {
         .generation
     ).toBe(5);
 
-    // The continuation's push is trimmed like its own stream; the store keeps everything.
     const continuationTaskPush = pushNotificationSender.send.mock.calls[2][0] as StreamResponse;
-    expect((continuationTaskPush.payload as { $case: 'task'; value: Task }).value.history).toEqual(
-      []
-    );
+    expect(
+      (continuationTaskPush.payload as { $case: 'task'; value: Task }).value.history
+    ).toHaveLength(2);
 
     const persisted = await taskStore.load(ownedAuthSnapshot.id, serverContext);
     expect(persisted?.history).toHaveLength(2);

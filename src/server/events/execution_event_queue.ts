@@ -1,5 +1,5 @@
 import { ExecutionEventBus, AgentExecutionEvent } from './execution_event_bus.js';
-import { isStreamStopEvent } from '../utils.js';
+import { INPUT_REQUIRED_STATE_LIST, TERMINAL_STATE_LIST } from '../utils.js';
 
 /**
  * An async queue that subscribes to an ExecutionEventBus for events
@@ -44,7 +44,13 @@ export class ExecutionEventQueue {
       if (this.eventQueue.length > 0) {
         const event = this.eventQueue.shift()!;
         yield event;
-        if (isStreamStopEvent(event)) {
+        if (
+          event.kind === 'message' ||
+          (event.kind === 'statusUpdate' &&
+            event.data.status &&
+            (TERMINAL_STATE_LIST.includes(event.data.status.state) ||
+              INPUT_REQUIRED_STATE_LIST.includes(event.data.status.state)))
+        ) {
           this.handleFinished();
           break;
         }
