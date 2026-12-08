@@ -436,6 +436,20 @@ export class DefaultRequestHandler implements A2ARequestHandler {
   }
 
   /**
+   * Calls `execute` so that a synchronous throw, or a return value that is not
+   * a promise, becomes a settled promise and reaches the callers' error and
+   * bus-release paths.
+   */
+  private _startExecution(
+    requestContext: RequestContext,
+    eventBus: ExecutionEventBus
+  ): Promise<void> {
+    return new Promise<void>((resolve) =>
+      resolve(this.agentExecutor.execute(requestContext, eventBus))
+    );
+  }
+
+  /**
    * Runs the executor for a blocking `sendMessage` call and ties the
    * event bus lifecycle to the executor's settlement. On rejection,
    * publishes a synthetic Task + statusUpdate(FAILED) so the consumer's
@@ -449,8 +463,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     finalMessageForAgent: Message
   ): void {
     const releaseExecution = this._attachExecutionTracker(taskId, eventBus, requestContext.context);
-    this.agentExecutor
-      .execute(requestContext, eventBus)
+    this._startExecution(requestContext, eventBus)
       .catch((executionError: unknown) => {
         // Promises can reject with any value, so coerce defensively
         // before reading `.message`.
@@ -566,8 +579,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
         latestTask = task;
       }
     );
-    this.agentExecutor
-      .execute(requestContext, eventBus)
+    this._startExecution(requestContext, eventBus)
       .catch((executionError: unknown) => {
         const errorMessage = extractErrorMessage(executionError);
         console.error(
@@ -1177,17 +1189,18 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     // Subscribe to the active persistence drain BEFORE loading the task so
     // in-flight writes are buffered and never lost across the load boundary.
     const eventBus = this.eventBusManager.getByTaskId(taskId, context);
-    const deliveryBuffer = eventBus ? new StreamDeliveryBuffer<StampedDrainItem>() : undefined;
+    const deliveryBuffer = eventBus ? new StreamDeliveryBuffer<ResubscribeFrame>() : undefined;
     let unsubscribe = (): void => {};
 
     if (eventBus && deliveryBuffer) {
       const { drain } = this._ensureActiveDrain(eventBus, taskId, context, false);
       const subscriber: DrainSubscriber = {
+        // Build the frame now: the task the item borrows may change once this returns.
         onEvent: (item: StampedDrainItem) => {
-          if (deliveryBuffer.isConsumerClosed() || deliveryBuffer.isFinished()) {
-            return;
+          const frame = toResubscribeFrame(item, taskId);
+          if (frame) {
+            deliveryBuffer.pushValue(frame);
           }
-          deliveryBuffer.pushValue(item);
         },
         onError: (processingError: unknown): boolean => {
           if (!deliveryBuffer.isConsumerClosed()) {
@@ -1216,6 +1229,8 @@ export class DefaultRequestHandler implements A2ARequestHandler {
         );
       }
 
+      // Read before yielding: a store that returns its own object may change it meanwhile.
+      const snapshotGeneration = task.generation;
       // The first event MUST be a Task representing the current state at
       // the time of subscription.
       yield { payload: { $case: 'task', value: task } };
@@ -1229,48 +1244,18 @@ export class DefaultRequestHandler implements A2ARequestHandler {
         return;
       }
 
-      let lastEmittedGeneration: number | undefined = task.generation;
-      for await (const item of deliveryBuffer.items()) {
-        const stamped = item.stampedEvent;
-        if (stamped.kind === 'message') {
-          continue;
+      // Skip frames the snapshot already reflects and unchanged Task echoes
+      // (§3.2.7), but only when the store keeps `generation`: without it every
+      // event reads as generation 1.
+      let lastEmittedGeneration = snapshotGeneration;
+      for await (const frame of deliveryBuffer.items()) {
+        if (frame.generation !== undefined && lastEmittedGeneration !== undefined) {
+          if (frame.generation <= lastEmittedGeneration) {
+            continue;
+          }
+          lastEmittedGeneration = frame.generation;
         }
-        if (stamped.kind === 'task' && stamped.data.id !== taskId) {
-          continue;
-        }
-        if (
-          (stamped.kind === 'statusUpdate' || stamped.kind === 'artifactUpdate') &&
-          stamped.data.taskId !== taskId
-        ) {
-          continue;
-        }
-        if (
-          (stamped.kind === 'statusUpdate' || stamped.kind === 'artifactUpdate') &&
-          stamped === item.publishedEvent
-        ) {
-          continue;
-        }
-
-        const eventGeneration =
-          stamped.kind === 'task'
-            ? (item.currentTask?.generation ?? stamped.data.generation)
-            : stamped.data.generation;
-
-        // Suppress pre-snapshot writes and unchanged Task echoes with a generation
-        // already emitted on this stream (§3.2.7).
-        if (
-          eventGeneration !== undefined &&
-          lastEmittedGeneration !== undefined &&
-          eventGeneration <= lastEmittedGeneration
-        ) {
-          continue;
-        }
-
-        if (eventGeneration !== undefined) {
-          lastEmittedGeneration = eventGeneration;
-        }
-
-        yield toClonedStreamResponse(item);
+        yield frame.response;
       }
     } finally {
       deliveryBuffer?.closeConsumer();
@@ -1352,6 +1337,25 @@ export class DefaultRequestHandler implements A2ARequestHandler {
 }
 
 export type ExtendedAgentCardProvider = (context: ServerCallContext) => Promise<AgentCard>;
+
+interface ResubscribeFrame {
+  response: StreamResponse;
+  generation: number | undefined;
+}
+
+/** Maps a drain item to a resubscribe frame, or `undefined` when resubscribers don't get it. */
+function toResubscribeFrame(item: StampedDrainItem, taskId: string): ResubscribeFrame | undefined {
+  const event = item.stampedEvent;
+  if (event.kind === 'message') {
+    return undefined;
+  }
+  const eventTaskId = event.kind === 'task' ? event.data.id : event.data.taskId;
+  const ignoredUpdate = event.kind !== 'task' && event === item.publishedEvent;
+  if (eventTaskId !== taskId || ignoredUpdate) {
+    return undefined;
+  }
+  return { response: toClonedStreamResponse(item), generation: event.data.generation };
+}
 
 interface ActiveBusExecution {
   inFlightCount: number;

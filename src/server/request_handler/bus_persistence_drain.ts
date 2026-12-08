@@ -193,14 +193,19 @@ export class BusPersistenceDrain {
 
   private stopIfUnownedAndIdle(): void {
     if (!this.executionOwned && this.subscribers.size === 0 && !this.finished) {
-      this.retiring = true;
-      this.finished = true;
-      if (this.activeDrains.get(this.eventBus) === this) {
-        this.activeDrains.delete(this.eventBus);
-      }
-      this.eventBus.off('event', this.handlePublishedEvent);
-      this.eventQueue.stop();
+      this.retire();
     }
+  }
+
+  /** Stops taking events and removes the drain from the registry, so new requests start another. */
+  private retire(): void {
+    this.retiring = true;
+    this.finished = true;
+    if (this.activeDrains.get(this.eventBus) === this) {
+      this.activeDrains.delete(this.eventBus);
+    }
+    this.eventBus.off('event', this.handlePublishedEvent);
+    this.eventQueue.stop();
   }
 
   private async run(): Promise<void> {
@@ -260,6 +265,8 @@ export class BusPersistenceDrain {
       this.hasError = true;
       this.processingError = processingError;
       console.error(`Event processing loop failed for task ${this.taskId}:`, processingError);
+      // Follow-ups arriving while FAILED is saved start a fresh drain instead of joining this one.
+      this.retiring = true;
 
       let deliveredToExecutionCaller = false;
       for (const subscriber of [...this.subscribers]) {
@@ -271,13 +278,7 @@ export class BusPersistenceDrain {
         await this.persistFailedStatus(processingError, activeResultManager);
       }
     } finally {
-      this.retiring = true;
-      this.finished = true;
-      if (this.activeDrains.get(this.eventBus) === this) {
-        this.activeDrains.delete(this.eventBus);
-      }
-      this.eventBus.off('event', this.handlePublishedEvent);
-      this.eventQueue.stop();
+      this.retire();
       for (const subscriber of [...this.subscribers]) {
         subscriber.onFinish();
       }
