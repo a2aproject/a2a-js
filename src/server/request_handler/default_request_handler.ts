@@ -935,7 +935,9 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     const taskId = params.id;
     this._requireValidTaskId(taskId);
     this._validateTimelineLength(params.timelineLength);
-    const task = await this.taskStore.load(taskId, context);
+    const task = await this.taskStore.load(taskId, context, {
+      historyLength: params.historyLength,
+    });
     if (!task) {
       throw new TaskNotFoundError(`Task not found: ${params.id}`);
     }
