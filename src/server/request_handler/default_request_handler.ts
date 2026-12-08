@@ -219,6 +219,11 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     if (!incomingMessage) {
       throw new RequestMalformedError('request.message is required.');
     }
+    if (incomingMessage.role !== Role.ROLE_USER) {
+      throw new RequestMalformedError(
+        'Invalid message role: client messages must have role ROLE_USER.'
+      );
+    }
     this._requireStorableId(incomingMessage.contextId, 'message.contextId');
     if (this.agentCard.capabilities?.pushNotifications) {
       this._requireStorableId(
