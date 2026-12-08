@@ -501,6 +501,20 @@ export class DefaultRequestHandler implements A2ARequestHandler {
   }
 
   /**
+   * Calls `execute` so that a synchronous throw, or a return value that is not
+   * a promise, becomes a settled promise and reaches the callers' error and
+   * bus-release paths.
+   */
+  private _startExecution(
+    requestContext: RequestContext,
+    eventBus: ExecutionEventBus
+  ): Promise<void> {
+    return new Promise<void>((resolve) =>
+      resolve(this.agentExecutor.execute(requestContext, eventBus))
+    );
+  }
+
+  /**
    * Runs the executor for a blocking `sendMessage` call and ties the
    * event bus lifecycle to the executor's settlement. On rejection,
    * publishes a synthetic Task + statusUpdate(FAILED) so the consumer's
@@ -517,8 +531,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     // that drains into `ResultManager` runs in a separate microtask, so
     // by the time `.finally()` runs the ResultManager's view may lag.
     const stateTracker = trackLatestTaskState(eventBus);
-    this.agentExecutor
-      .execute(requestContext, eventBus)
+    this._startExecution(requestContext, eventBus)
       .catch((err: unknown) => {
         // Promises can reject with any value, so coerce defensively
         // before reading `.message`.
@@ -626,8 +639,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
   ): void {
     const finalMessageForAgent = requestContext.userMessage;
     const snapshotTracker = trackLatestTaskAndState(eventBus);
-    this.agentExecutor
-      .execute(requestContext, eventBus)
+    this._startExecution(requestContext, eventBus)
       .catch((err: unknown) => {
         const errorMessage = extractErrorMessage(err);
         console.error(
