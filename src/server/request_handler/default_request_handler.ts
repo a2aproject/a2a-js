@@ -56,6 +56,7 @@ import { DefaultPushNotificationSender } from '../push_notification/default_push
 import { ServerCallContext } from '../context.js';
 import { DEFAULT_PAGE_SIZE } from '../../constants.js';
 import {
+  applyHistoryLengthSemantics,
   AUTH_REQUIRED_STATE_LIST,
   INTERRUPTED_STATE_LIST,
   TERMINAL_STATE_LIST,
@@ -68,6 +69,7 @@ import { extractErrorMessage } from '../../errors/index.js';
 import { SequentialPluginManager } from '../../plugins/manager.js';
 import type { A2APlugin, PluginManager } from '../../plugins/types.js';
 import { applyServerPlugins } from './server_plugin_hooks.js';
+import { StreamDeliveryBuffer } from './stream_delivery_buffer.js';
 import { withExecutionPlugins } from '../agent_execution/plugin_agent_executor.js';
 
 export interface DefaultRequestHandlerOptions {
@@ -499,6 +501,20 @@ export class DefaultRequestHandler implements A2ARequestHandler {
   }
 
   /**
+   * Calls `execute` so that a synchronous throw, or a return value that is not
+   * a promise, becomes a settled promise and reaches the callers' error and
+   * bus-release paths.
+   */
+  private _startExecution(
+    requestContext: RequestContext,
+    eventBus: ExecutionEventBus
+  ): Promise<void> {
+    return new Promise<void>((resolve) =>
+      resolve(this.agentExecutor.execute(requestContext, eventBus))
+    );
+  }
+
+  /**
    * Runs the executor for a blocking `sendMessage` call and ties the
    * event bus lifecycle to the executor's settlement. On rejection,
    * publishes a synthetic Task + statusUpdate(FAILED) so the consumer's
@@ -515,8 +531,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     // that drains into `ResultManager` runs in a separate microtask, so
     // by the time `.finally()` runs the ResultManager's view may lag.
     const stateTracker = trackLatestTaskState(eventBus);
-    this.agentExecutor
-      .execute(requestContext, eventBus)
+    this._startExecution(requestContext, eventBus)
       .catch((err: unknown) => {
         // Promises can reject with any value, so coerce defensively
         // before reading `.message`.
@@ -624,8 +639,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
   ): void {
     const finalMessageForAgent = requestContext.userMessage;
     const snapshotTracker = trackLatestTaskAndState(eventBus);
-    this.agentExecutor
-      .execute(requestContext, eventBus)
+    this._startExecution(requestContext, eventBus)
       .catch((err: unknown) => {
         const errorMessage = extractErrorMessage(err);
         console.error(
@@ -756,7 +770,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
         const { promise: pending } = this._registerActiveDrain(eventBus, (recordError) =>
           this._processEvents(taskId, resultManager, eventQueue, context, {
             authRequiredSnapshotResolver: (snapshot) => {
-              this._applyHistoryLengthSemantics(snapshot, historyLengthConfig ?? {});
+              applyHistoryLengthSemantics(snapshot, historyLengthConfig ?? {});
               resolve(snapshot);
               this._continueDraining(taskId, pending);
             },
@@ -788,7 +802,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
             }
             if (isTask(finalResult)) {
               const taskResult = structuredClone(finalResult);
-              this._applyHistoryLengthSemantics(taskResult, historyLengthConfig ?? {});
+              applyHistoryLengthSemantics(taskResult, historyLengthConfig ?? {});
               resolve(taskResult);
               return;
             }
@@ -803,7 +817,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
           this._processEvents(taskId, resultManager, eventQueue, context, {
             firstResultResolver: (result) => {
               if (isTask(result)) {
-                this._applyHistoryLengthSemantics(result, historyLengthConfig ?? {});
+                applyHistoryLengthSemantics(result, historyLengthConfig ?? {});
               }
               resolve(result);
             },
@@ -864,10 +878,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
 
           const streamResponse = this._mapEventToStreamResponse(event, resultManager);
           if (streamResponse.payload?.$case === 'task') {
-            this._applyHistoryLengthSemantics(
-              streamResponse.payload.value,
-              params.configuration ?? {}
-            );
+            applyHistoryLengthSemantics(streamResponse.payload.value, params.configuration ?? {});
           }
 
           try {
@@ -928,7 +939,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     if (!task) {
       throw new TaskNotFoundError(`Task not found: ${params.id}`);
     }
-    this._applyHistoryLengthSemantics(task, params);
+    applyHistoryLengthSemantics(task, params);
     return task;
   }
 
@@ -957,7 +968,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
 
     const response = await this.taskStore.list({ ...params, pageSize }, context);
     for (const task of response.tasks) {
-      this._applyHistoryLengthSemantics(task, params);
+      applyHistoryLengthSemantics(task, params);
     }
     return response;
   }
@@ -1392,32 +1403,6 @@ export class DefaultRequestHandler implements A2ARequestHandler {
       throw new RequestMalformedError('timelineLength must be a non-negative integer');
     }
   }
-
-  /**
-   * Applies `historyLength` and `timelineLength` semantics (§3.2.4):
-   * - undefined: return all entries
-   * - 0: omit the corresponding field
-   * - N > 0: return at most N most recent entries
-   */
-  private _applyHistoryLengthSemantics(
-    task: Task,
-    params: { historyLength?: number; timelineLength?: number }
-  ): void {
-    if (params.historyLength !== undefined) {
-      if (params.historyLength <= 0) {
-        task.history = [];
-      } else {
-        task.history = (task.history ?? []).slice(-params.historyLength);
-      }
-    }
-    if (params.timelineLength !== undefined) {
-      if (params.timelineLength <= 0) {
-        delete task.timeline;
-      } else if (task.timeline !== undefined) {
-        task.timeline = task.timeline.slice(-params.timelineLength);
-      }
-    }
-  }
 }
 
 export type ExtendedAgentCardProvider = (context: ServerCallContext) => Promise<AgentCard>;
@@ -1497,83 +1482,4 @@ interface ActivePersistenceDrain {
    * error occurred during the drain.
    */
   wait: () => Promise<void>;
-}
-
-type StreamBufferEntry<T> = { kind: 'value'; value: T } | { kind: 'error'; error: unknown };
-
-/**
- * Single-producer / single-consumer FIFO buffer decoupling an execution's
- * persistence loop from the public `sendMessageStream` async generator.
- * Closing the consumer early (`break` / `return()`) discards unread items and
- * turns subsequent pushes into no-ops while allowing the persistence drain to
- * complete independently.
- */
-class StreamDeliveryBuffer<T> {
-  private readonly queue: StreamBufferEntry<T>[] = [];
-  private wakeConsumer?: () => void;
-  private finished = false;
-  private consumerClosed = false;
-
-  public isConsumerClosed(): boolean {
-    return this.consumerClosed;
-  }
-
-  public pushValue(value: T): void {
-    if (this.consumerClosed || this.finished) {
-      return;
-    }
-    this.queue.push({ kind: 'value', value });
-    this._notify();
-  }
-
-  public pushError(error: unknown): void {
-    if (this.consumerClosed || this.finished) {
-      return;
-    }
-    this.queue.push({ kind: 'error', error });
-    this._notify();
-  }
-
-  public finish(): void {
-    if (this.finished) {
-      return;
-    }
-    this.finished = true;
-    this._notify();
-  }
-
-  public closeConsumer(): void {
-    if (this.consumerClosed) {
-      return;
-    }
-    this.consumerClosed = true;
-    this.queue.length = 0;
-    this._notify();
-  }
-
-  public async *items(): AsyncGenerator<T, void, undefined> {
-    while (!this.consumerClosed) {
-      if (this.queue.length > 0) {
-        const entry = this.queue.shift()!;
-        if (entry.kind === 'error') {
-          throw entry.error;
-        }
-        yield entry.value;
-      } else if (this.finished) {
-        break;
-      } else {
-        await new Promise<void>((resolve) => {
-          this.wakeConsumer = resolve;
-        });
-      }
-    }
-  }
-
-  private _notify(): void {
-    if (this.wakeConsumer) {
-      const wake = this.wakeConsumer;
-      this.wakeConsumer = undefined;
-      wake();
-    }
-  }
 }
