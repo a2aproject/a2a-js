@@ -8,8 +8,10 @@ import {
 } from '../../../src/server/index.js';
 import {
   AgentCard,
+  Role,
   StreamResponse,
   Task,
+  TaskArtifactUpdateEvent,
   TaskState,
   TaskStatusUpdateEvent,
 } from '../../../src/types/pb/a2a.js';
@@ -229,5 +231,230 @@ describe('DefaultRequestHandler.resubscribe (§3.1.6)', () => {
     };
     expect(livePayload.$case).toBe('statusUpdate');
     expect(livePayload.value.status?.state).toBe(TaskState.TASK_STATE_COMPLETED);
+  });
+
+  it('yields server-stamped generation on live updates and full merged Task snapshots from the shared persistence drain', async () => {
+    let liveBus!: ExecutionEventBus;
+    let taskId = '';
+    let contextId = '';
+    let releaseExecutor!: () => void;
+    const executorGate = new Promise<void>((resolve) => {
+      releaseExecutor = resolve;
+    });
+    let initialTaskPersisted!: () => void;
+    const initialTaskPersistedPromise = new Promise<void>((resolve) => {
+      initialTaskPersisted = resolve;
+    });
+
+    const realSave = taskStore.save.bind(taskStore);
+    vi.spyOn(taskStore, 'save').mockImplementation(async (task, context) => {
+      await realSave(task, context);
+      initialTaskPersisted();
+    });
+
+    mockExecutor.execute.mockImplementation(async (requestContext, bus) => {
+      liveBus = bus;
+      taskId = requestContext.taskId;
+      contextId = requestContext.contextId;
+      bus.publish(
+        AgentEvent.task({
+          id: taskId,
+          contextId,
+          status: {
+            state: TaskState.TASK_STATE_SUBMITTED,
+            message: undefined,
+            timestamp: undefined,
+          },
+          artifacts: [
+            {
+              artifactId: 'art-1',
+              name: 'First',
+              description: '',
+              parts: [
+                {
+                  content: { $case: 'text', value: 'initial-artifact' },
+                  mediaType: 'text/plain',
+                  filename: '',
+                  metadata: undefined,
+                },
+              ],
+              metadata: {},
+              extensions: [],
+            },
+          ],
+          history: [],
+          metadata: { seed: 'yes' },
+        })
+      );
+      await executorGate;
+    });
+
+    const sending = handler.sendMessage(
+      {
+        message: {
+          messageId: 'msg-resub-live',
+          role: Role.ROLE_USER,
+          parts: [
+            {
+              content: { $case: 'text', value: 'hello' },
+              mediaType: 'text/plain',
+              filename: '',
+              metadata: undefined,
+            },
+          ],
+          taskId: '',
+          contextId: '',
+          extensions: [],
+          metadata: {},
+          referenceTaskIds: [],
+        },
+        tenant: '',
+        configuration: undefined,
+        metadata: {},
+      },
+      serverContext
+    );
+
+    await initialTaskPersistedPromise;
+
+    const iterator = handler
+      .resubscribe({ id: taskId, tenant: '' }, serverContext)
+      [Symbol.asyncIterator]();
+    const openingFrame = await iterator.next();
+    expect(openingFrame.done).toBe(false);
+    const openingTask = (openingFrame.value as StreamResponse).payload as {
+      $case: 'task';
+      value: Task;
+    };
+    expect(openingTask.$case).toBe('task');
+    // User message = 1, inline art-1 = 2 (bare SUBMITTED is not recorded on creation).
+    expect(openingTask.value.generation).toBe(2);
+
+    // 1. Unchanged Task echo must be suppressed by lastEmittedGeneration (S-3).
+    liveBus.publish(
+      AgentEvent.task({
+        id: taskId,
+        contextId,
+        status: {
+          state: TaskState.TASK_STATE_SUBMITTED,
+          message: undefined,
+          timestamp: undefined,
+        },
+        artifacts: [],
+        history: [],
+        metadata: {},
+      })
+    );
+
+    // 2. Executor-supplied generation (99) must be overwritten by server-stamped generation (3).
+    liveBus.publish(
+      AgentEvent.statusUpdate({
+        taskId,
+        contextId,
+        status: {
+          state: TaskState.TASK_STATE_WORKING,
+          message: undefined,
+          timestamp: undefined,
+        },
+        metadata: {},
+        generation: 99,
+      })
+    );
+
+    // 3. Artifact update with undefined generation receives server-stamped generation (4).
+    liveBus.publish(
+      AgentEvent.artifactUpdate({
+        taskId,
+        contextId,
+        artifact: {
+          artifactId: 'art-2',
+          name: 'Second',
+          description: '',
+          parts: [
+            {
+              content: { $case: 'text', value: 'second-artifact' },
+              mediaType: 'text/plain',
+              filename: '',
+              metadata: undefined,
+            },
+          ],
+          metadata: {},
+          extensions: [],
+        },
+        append: false,
+        lastChunk: true,
+        metadata: {},
+      })
+    );
+
+    // 4. Minimal live Task event yields the full merged Task snapshot (generation 5).
+    liveBus.publish(
+      AgentEvent.task({
+        id: taskId,
+        contextId,
+        status: {
+          state: TaskState.TASK_STATE_WORKING,
+          message: undefined,
+          timestamp: undefined,
+        },
+        artifacts: [],
+        history: [],
+        metadata: { extra: 'yes' },
+      })
+    );
+
+    // 5. Terminal status update receives generation (6) and closes resubscribe.
+    liveBus.publish(
+      AgentEvent.statusUpdate({
+        taskId,
+        contextId,
+        status: {
+          state: TaskState.TASK_STATE_COMPLETED,
+          message: undefined,
+          timestamp: undefined,
+        },
+        metadata: {},
+      })
+    );
+    releaseExecutor();
+
+    const liveFrames: StreamResponse[] = [];
+    for await (const streamEvent of { [Symbol.asyncIterator]: () => iterator }) {
+      liveFrames.push(streamEvent);
+    }
+    await sending;
+
+    expect(liveFrames).toHaveLength(4);
+    expect(liveFrames.map((streamEvent) => streamEvent.payload?.$case)).toEqual([
+      'statusUpdate',
+      'artifactUpdate',
+      'task',
+      'statusUpdate',
+    ]);
+
+    const statusWorking = (
+      liveFrames[0].payload as { $case: 'statusUpdate'; value: TaskStatusUpdateEvent }
+    ).value;
+    expect(statusWorking.generation).toBe(3);
+
+    const artifactFrame = (
+      liveFrames[1].payload as { $case: 'artifactUpdate'; value: TaskArtifactUpdateEvent }
+    ).value;
+    expect(artifactFrame.generation).toBe(4);
+
+    const mergedTaskFrame = (liveFrames[2].payload as { $case: 'task'; value: Task }).value;
+    expect(mergedTaskFrame.generation).toBe(5);
+    expect(mergedTaskFrame.history).toHaveLength(1);
+    expect(mergedTaskFrame.artifacts?.map((artifact) => artifact.artifactId)).toEqual([
+      'art-1',
+      'art-2',
+    ]);
+    expect(mergedTaskFrame.metadata).toEqual({ seed: 'yes', extra: 'yes' });
+    expect(mergedTaskFrame.timeline?.map((entry) => entry.generation)).toEqual([1, 3]);
+
+    const statusCompleted = (
+      liveFrames[3].payload as { $case: 'statusUpdate'; value: TaskStatusUpdateEvent }
+    ).value;
+    expect(statusCompleted.generation).toBe(6);
   });
 });

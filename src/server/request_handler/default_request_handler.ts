@@ -18,6 +18,7 @@ import {
   TaskStatusUpdateEvent,
   Role,
   TaskPushNotificationConfig,
+  SendMessageConfiguration,
   SendMessageRequest,
   GetTaskRequest,
   CancelTaskRequest,
@@ -40,10 +41,8 @@ import {
 import {
   AgentExecutionEvent,
   AgentEvent,
-  assertUnreachableEvent,
   ExecutionEventBus,
 } from '../events/execution_event_bus.js';
-import { ExecutionEventQueue } from '../events/execution_event_queue.js';
 import { ResultManager, advanceGeneration, withTaskWriteLock } from '../result_manager.js';
 import { TaskStore } from '../store.js';
 import { A2ARequestHandler } from './a2a_request_handler.js';
@@ -60,9 +59,17 @@ import {
   INTERRUPTED_STATE_LIST,
   TERMINAL_STATE_LIST,
   VALID_TASK_STATE_LIST,
+  applyHistoryLengthSemantics,
   isTask,
   StreamPattern,
 } from '../utils.js';
+import {
+  BusPersistenceDrain,
+  DrainSubscriber,
+  StampedDrainItem,
+  toClonedStreamResponse,
+} from './bus_persistence_drain.js';
+import { StreamDeliveryBuffer } from './stream_delivery_buffer.js';
 import { AgentCardSignatureGenerator } from '../../signature.js';
 import { extractErrorMessage } from '../../errors/index.js';
 import { SequentialPluginManager } from '../../plugins/manager.js';
@@ -129,7 +136,8 @@ export class DefaultRequestHandler implements A2ARequestHandler {
   private readonly keepBusAliveStates: Set<TaskState>;
   private readonly validateInputModes: boolean;
   private readonly plugins: PluginManager;
-  private readonly activeDrains = new WeakMap<ExecutionEventBus, ActivePersistenceDrain>();
+  private readonly activeDrains = new WeakMap<ExecutionEventBus, BusPersistenceDrain>();
+  private readonly activeExecutions = new WeakMap<ExecutionEventBus, ActiveBusExecution>();
 
   constructor(
     agentCard: AgentCard,
@@ -335,167 +343,110 @@ export class DefaultRequestHandler implements A2ARequestHandler {
   }
 
   /**
-   * Registers the single active persistence drain for `eventBus` while `run`
-   * executes. Concurrent callers (such as `cancelTask`) can await `handle.wait()`
-   * without attaching a second `ResultManager` to the same bus.
+   * Returns the single active persistence drain for `eventBus`, creating and
+   * starting one synchronously if none is reusable. Execution callers ignore
+   * retiring drains so follow-up turns attach a live queue; `resubscribe`
+   * reuses retiring drains until they finish so in-flight terminal events still
+   * land.
    */
-  private _registerActiveDrain(
+  private _ensureActiveDrain(
     eventBus: ExecutionEventBus,
-    run: (recordError: (error: unknown) => void) => Promise<void>
-  ): { promise: Promise<void>; handle: ActivePersistenceDrain } {
-    let hasError = false;
-    let recordedError: unknown;
-    const recordError = (error: unknown): void => {
-      if (!hasError) {
-        hasError = true;
-        recordedError = error;
+    taskId: string,
+    context: ServerCallContext,
+    claimExecution: boolean,
+    pushStreamConfig?: SendMessageConfiguration
+  ): { drain: BusPersistenceDrain; claimedOwnership: boolean } {
+    const existingDrain = this.activeDrains.get(eventBus);
+    if (
+      existingDrain &&
+      !existingDrain.isFinished() &&
+      (!claimExecution || !existingDrain.isRetiring())
+    ) {
+      if (claimExecution) {
+        const claimedOwnership = existingDrain.claimExecutionOwner(context, pushStreamConfig);
+        return { drain: existingDrain, claimedOwnership };
       }
-    };
+      return { drain: existingDrain, claimedOwnership: false };
+    }
 
-    let settled = Promise.resolve();
-    const handle: ActivePersistenceDrain = {
-      wait: async (): Promise<void> => {
-        await settled;
-        if (hasError) {
-          throw recordedError;
-        }
-      },
-    };
-    this.activeDrains.set(eventBus, handle);
-
-    const rawPromise = run(recordError);
-    // `settled` never rejects, preventing floating unhandled rejections when
-    // no external caller invokes `handle.wait()`.
-    settled = rawPromise
-      .catch((error) => {
-        recordError(error);
-      })
-      .finally(() => {
-        if (this.activeDrains.get(eventBus) === handle) {
-          this.activeDrains.delete(eventBus);
-        }
-      });
-
-    return { promise: rawPromise, handle };
+    const createdDrain = new BusPersistenceDrain({
+      eventBus,
+      taskId,
+      taskStore: this.taskStore,
+      plugins: this.plugins,
+      callContext: context,
+      hasExecutionOwner: claimExecution,
+      pushStreamConfig: claimExecution ? pushStreamConfig : undefined,
+      activeDrains: this.activeDrains,
+      sendPushNotification: (pushContext, streamResponse, taskSnapshot) =>
+        this._sendPushNotificationIfNeeded(pushContext, streamResponse, taskSnapshot),
+    });
+    this.activeDrains.set(eventBus, createdDrain);
+    return { drain: createdDrain, claimedOwnership: claimExecution };
   }
 
-  private async _processEvents(
+  private _attachExecutionTracker(
     taskId: string,
-    resultManager: ResultManager,
-    eventQueue: ExecutionEventQueue,
+    eventBus: ExecutionEventBus,
     context: ServerCallContext,
-    options?: {
-      firstResultResolver?: (value: Message | Task) => void;
-      firstResultRejector?: (reason?: unknown) => void;
-      onProcessingError?: (error: unknown) => void;
-      /**
-       * Fires (at most once) the first time the queue yields a
-       * `statusUpdate` whose state is in
-       * {@link AUTH_REQUIRED_STATE_LIST}. The callback receives a deep
-       * snapshot of the current Task. The drain loop continues
-       * iterating after invocation so the agent can resume publishing
-       * on the same bus once the credential is injected out-of-band.
-       */
-      authRequiredSnapshotResolver?: (snapshot: Task) => void;
+    onTaskEvent?: (task: Task) => void
+  ): () => void {
+    let executionState = this.activeExecutions.get(eventBus);
+    if (!executionState) {
+      executionState = { inFlightCount: 0, latestState: undefined, settled: false };
+      this.activeExecutions.set(eventBus, executionState);
     }
-  ): Promise<void> {
-    let firstResultSent = false;
-    let authRequiredSnapshotSent = false;
-    try {
-      for await (const published of eventQueue.events()) {
-        const event = await resultManager.processEvent(published);
+    executionState.inFlightCount += 1;
 
-        try {
-          const streamResponse = this._mapEventToStreamResponse(event, resultManager);
-          await this._sendPushNotificationIfNeeded(
-            context,
-            streamResponse,
-            structuredClone(resultManager.getCurrentTask())
-          );
-        } catch (error) {
-          console.error(`Error sending push notification: ${error}`);
+    const listener = (event: AgentExecutionEvent): void => {
+      if (event.kind === 'task') {
+        onTaskEvent?.(event.data);
+        if (event.data.status?.state !== undefined) {
+          executionState.latestState = event.data.status.state;
         }
-
-        if (options?.firstResultResolver && !firstResultSent) {
-          const firstResult = resultManager.getFinalResult();
-          if (firstResult) {
-            options.firstResultResolver(structuredClone(firstResult));
-            firstResultSent = true;
-          }
-        }
-
-        // AUTH_REQUIRED snapshot: hand the blocking caller a copy of
-        // the current Task, but DO NOT break out of the loop — the
-        // queue keeps yielding past AUTH_REQUIRED so the executor can
-        // resume publishing once the credential arrives out-of-band.
-        if (
-          options?.authRequiredSnapshotResolver &&
-          !authRequiredSnapshotSent &&
-          event.kind === 'statusUpdate' &&
-          event.data.status &&
-          AUTH_REQUIRED_STATE_LIST.includes(event.data.status.state)
-        ) {
-          const currentTask = resultManager.getCurrentTask();
-          if (currentTask) {
-            // Deep-clone so the continuing drain can't mutate the
-            // snapshot the caller has already received.
-            options.authRequiredSnapshotResolver(structuredClone(currentTask));
-            authRequiredSnapshotSent = true;
-            // The caller has been handed a result (the snapshot).
-            // Setting `firstResultSent` routes any subsequent drain
-            // error to the "first result already sent" branch in
-            // `_handleProcessingError`, which persists a FAILED
-            // status update via ResultManager instead of re-throwing
-            // into the unattended background drain.
-            firstResultSent = true;
-          }
-        }
+      } else if (event.kind === 'statusUpdate' && event.data.status?.state !== undefined) {
+        executionState.latestState = event.data.status.state;
+      } else if (event.kind === 'message') {
+        executionState.latestState = undefined;
       }
-      // Non-blocking contract guard: if the caller wired a
-      // `firstResultResolver` and the executor returned without
-      // publishing a Task/Message, surface the protocol violation.
-      // Gated on `firstResultResolver` (not `firstResultRejector`) so
-      // the blocking caller doesn't trip this on a normal
-      // INPUT_REQUIRED / terminal exit.
-      if (options?.firstResultResolver && options?.firstResultRejector && !firstResultSent) {
-        options.firstResultRejector(
-          new RequestMalformedError('Execution finished before a message or task was produced.')
-        );
+    };
+    eventBus.on('event', listener);
+
+    return () => {
+      eventBus.off('event', listener);
+      executionState.inFlightCount -= 1;
+      const isTerminalState =
+        executionState.latestState !== undefined &&
+        TERMINAL_STATE_LIST.includes(executionState.latestState);
+      const shouldSettle =
+        !executionState.settled && (executionState.inFlightCount === 0 || isTerminalState);
+      if (isTerminalState) {
+        executionState.settled = true;
       }
-    } catch (error) {
-      options?.onProcessingError?.(error);
-      console.error(`Event processing loop failed for task ${taskId}:`, error);
-      // Must be awaited: `_handleProcessingError` re-throws in the blocking
-      // (no `firstResultRejector`) case so the caller's `await` catches it.
-      // Without `await`, that throw escapes as a floating rejection and the
-      // caller (e.g. `cancelTask`'s drain) resolves as if nothing failed.
-      await this._handleProcessingError(
-        error,
-        resultManager,
-        firstResultSent,
-        taskId,
-        options?.firstResultRejector
-      );
-    } finally {
-      // Detach this queue from the bus; the bus itself is cleaned up
-      // when the executor settles (see `_runExecutor` / `_runStreamExecutor`).
-      eventQueue.stop();
-    }
+      if (
+        executionState.inFlightCount === 0 &&
+        this.activeExecutions.get(eventBus) === executionState
+      ) {
+        this.activeExecutions.delete(eventBus);
+      }
+      if (shouldSettle) {
+        this._settleBus(taskId, eventBus, executionState.latestState, context);
+      }
+    };
   }
 
   /**
-   * Background drain helper used by the blocking `sendMessage` path
-   * after an AUTH_REQUIRED snapshot has been returned to the caller.
-   * Attaches a `.catch` so a thrown error in the unattended drain is
-   * logged instead of surfacing as a Node `unhandledRejection`.
+   * Calls `execute` so that a synchronous throw, or a return value that is not
+   * a promise, becomes a settled promise and reaches the callers' error and
+   * bus-release paths.
    */
-  private _continueDraining(taskId: string, pending: Promise<void>): void {
-    pending.catch((error) => {
-      console.error(
-        `Background AUTH_REQUIRED drain failed for task ${taskId}:`,
-        error instanceof Error ? error.message : error
-      );
-    });
+  private _startExecution(
+    requestContext: RequestContext,
+    eventBus: ExecutionEventBus
+  ): Promise<void> {
+    return new Promise<void>((resolve) =>
+      resolve(this.agentExecutor.execute(requestContext, eventBus))
+    );
   }
 
   /**
@@ -511,17 +462,16 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     requestContext: RequestContext,
     finalMessageForAgent: Message
   ): void {
-    // Track the last task state on the bus directly: the consumer loop
-    // that drains into `ResultManager` runs in a separate microtask, so
-    // by the time `.finally()` runs the ResultManager's view may lag.
-    const stateTracker = trackLatestTaskState(eventBus);
-    this.agentExecutor
-      .execute(requestContext, eventBus)
-      .catch((err: unknown) => {
+    const releaseExecution = this._attachExecutionTracker(taskId, eventBus, requestContext.context);
+    this._startExecution(requestContext, eventBus)
+      .catch((executionError: unknown) => {
         // Promises can reject with any value, so coerce defensively
         // before reading `.message`.
-        const errorMessage = extractErrorMessage(err);
-        console.error(`Agent execution failed for message ${finalMessageForAgent.messageId}:`, err);
+        const errorMessage = extractErrorMessage(executionError);
+        console.error(
+          `Agent execution failed for message ${finalMessageForAgent.messageId}:`,
+          executionError
+        );
         // The synthetic Task id MUST be `requestContext.taskId` — the
         // id the bus is registered under and the id we hand back to
         // the client. A fresh uuid would make the returned Task
@@ -556,7 +506,9 @@ export class DefaultRequestHandler implements A2ARequestHandler {
         };
         if (
           finalMessageForAgent &&
-          !errorTask.history?.find((m) => m.messageId === finalMessageForAgent.messageId)
+          !errorTask.history?.find(
+            (historyMessage) => historyMessage.messageId === finalMessageForAgent.messageId
+          )
         ) {
           errorTask.history?.push(finalMessageForAgent);
         }
@@ -570,12 +522,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
           })
         );
       })
-      .finally(() => {
-        // Close the bus for terminal tasks; keep it alive for
-        // INPUT_REQUIRED / AUTH_REQUIRED so follow-up sends and
-        // resubscribers can still attach.
-        this._settleBus(taskId, eventBus, stateTracker(), requestContext.context);
-      });
+      .finally(releaseExecution);
   }
 
   /**
@@ -623,17 +570,23 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     requestContext: RequestContext
   ): void {
     const finalMessageForAgent = requestContext.userMessage;
-    const snapshotTracker = trackLatestTaskAndState(eventBus);
-    this.agentExecutor
-      .execute(requestContext, eventBus)
-      .catch((err: unknown) => {
-        const errorMessage = extractErrorMessage(err);
+    let latestTask: Task | undefined;
+    const releaseExecution = this._attachExecutionTracker(
+      taskId,
+      eventBus,
+      requestContext.context,
+      (task) => {
+        latestTask = task;
+      }
+    );
+    this._startExecution(requestContext, eventBus)
+      .catch((executionError: unknown) => {
+        const errorMessage = extractErrorMessage(executionError);
         console.error(
           `Agent execution failed for stream message ${finalMessageForAgent.messageId}:`,
-          err
+          executionError
         );
 
-        const latestTask = snapshotTracker().task;
         const errorTaskId = latestTask?.id ?? requestContext.taskId;
         const errorContextId = latestTask?.contextId ?? finalMessageForAgent.contextId!;
 
@@ -673,7 +626,9 @@ export class DefaultRequestHandler implements A2ARequestHandler {
           };
           if (
             finalMessageForAgent &&
-            !errorTask.history?.find((m) => m.messageId === finalMessageForAgent.messageId)
+            !errorTask.history?.find(
+              (historyMessage) => historyMessage.messageId === finalMessageForAgent.messageId
+            )
           ) {
             errorTask.history?.push(finalMessageForAgent);
           }
@@ -708,9 +663,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
         };
         eventBus.publish(AgentEvent.statusUpdate(errorTaskStatus));
       })
-      .finally(() => {
-        this._settleBus(taskId, eventBus, snapshotTracker().state, requestContext.context);
-      });
+      .finally(releaseExecution);
   }
 
   async sendMessage(
@@ -725,9 +678,6 @@ export class DefaultRequestHandler implements A2ARequestHandler {
 
     // Default to blocking behavior if 'returnImmediately' is not explicitly true.
     const isBlocking = params.configuration?.returnImmediately !== true;
-    const resultManager = new ResultManager(this.taskStore, context, this.plugins);
-    resultManager.setContext(incomingMessage);
-
     const requestContext = await this._createRequestContext(params, context);
     const taskId = requestContext.taskId;
     const finalMessageForAgent = requestContext.userMessage;
@@ -742,43 +692,61 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     }
 
     const eventBus = this.eventBusManager.createOrGetByTaskId(taskId, context);
-    // Attach the queue before kicking off the executor so no events are missed.
-    const eventQueue = new ExecutionEventQueue(eventBus);
     const historyLengthConfig = params.configuration;
+    const { drain } = this._ensureActiveDrain(eventBus, taskId, context, true);
+    drain.setLatestUserMessage(incomingMessage);
 
     if (isBlocking) {
-      // Blocking mode normally resolves after the full event drain
-      // finishes. AUTH_REQUIRED is the exception: the caller is handed
-      // a snapshot as soon as the AUTH_REQUIRED status update is
-      // observed, and the drain detaches into the background so the
-      // executor can keep publishing on the same bus.
+      // Blocking mode normally resolves after the shared persistence drain
+      // finishes. AUTH_REQUIRED resolves early with a snapshot while the drain
+      // continues in the background for out-of-band resumption.
       return new Promise<Message | Task>((resolve, reject) => {
-        const { promise: pending } = this._registerActiveDrain(eventBus, (recordError) =>
-          this._processEvents(taskId, resultManager, eventQueue, context, {
-            authRequiredSnapshotResolver: (snapshot) => {
-              this._applyHistoryLengthSemantics(snapshot, historyLengthConfig ?? {});
+        let latestResult: Message | Task | undefined;
+        let settled = false;
+        let unsubscribe = (): void => {};
+
+        const subscriber: DrainSubscriber = {
+          onEvent: (item: StampedDrainItem) => {
+            if (settled) {
+              return;
+            }
+            if (item.stampedEvent.kind === 'message') {
+              latestResult = structuredClone(item.stampedEvent.data);
+              return;
+            }
+            if (item.currentTask) {
+              latestResult = structuredClone(item.currentTask);
+            }
+            if (
+              item.stampedEvent.kind === 'statusUpdate' &&
+              item.stampedEvent.data.status &&
+              AUTH_REQUIRED_STATE_LIST.includes(item.stampedEvent.data.status.state) &&
+              item.currentTask
+            ) {
+              settled = true;
+              drain.markDetachedExecutionCaller();
+              unsubscribe();
+              const snapshot = structuredClone(item.currentTask);
+              applyHistoryLengthSemantics(snapshot, historyLengthConfig ?? {});
               resolve(snapshot);
-              this._continueDraining(taskId, pending);
-            },
-            // Pre-AUTH_REQUIRED drain errors reject the outer promise so
-            // `await sendMessage(...)` throws. Post-AUTH_REQUIRED drain
-            // errors fall into `_handleProcessingError`'s "first result
-            // already sent" branch (persisting FAILED via ResultManager)
-            // and the `reject` call here becomes a no-op because Promise
-            // settlement is one-shot.
-            firstResultRejector: reject,
-            onProcessingError: recordError,
-          })
-        );
-        // Run the executor in the background. Bus cleanup is tied to the
-        // executor's lifecycle, not the consumer's, so a `tasks/resubscribe`
-        // arriving after the consumer settles can still find the bus while
-        // the executor is still publishing.
-        this._runExecutor(taskId, eventBus, requestContext, finalMessageForAgent);
-        pending
-          .then(() => {
-            const finalResult = resultManager.getFinalResult();
-            if (!finalResult) {
+            }
+          },
+          onError: (processingError: unknown): boolean => {
+            if (settled) {
+              return false;
+            }
+            settled = true;
+            unsubscribe();
+            reject(processingError);
+            return true;
+          },
+          onFinish: () => {
+            if (settled) {
+              return;
+            }
+            settled = true;
+            unsubscribe();
+            if (!latestResult) {
               reject(
                 new A2AError(
                   'Agent execution finished without a result, and no task context found.'
@@ -786,31 +754,66 @@ export class DefaultRequestHandler implements A2ARequestHandler {
               );
               return;
             }
-            if (isTask(finalResult)) {
-              const taskResult = structuredClone(finalResult);
-              this._applyHistoryLengthSemantics(taskResult, historyLengthConfig ?? {});
-              resolve(taskResult);
-              return;
+            if (isTask(latestResult)) {
+              applyHistoryLengthSemantics(latestResult, historyLengthConfig ?? {});
             }
-            resolve(finalResult);
-          })
-          .catch(reject);
+            resolve(latestResult);
+          },
+        };
+
+        unsubscribe = drain.subscribe(subscriber);
+        this._runExecutor(taskId, eventBus, requestContext, finalMessageForAgent);
       });
     } else {
       // Non-blocking mode resolves with the first task/message event.
       return new Promise<Message | Task>((resolve, reject) => {
-        this._registerActiveDrain(eventBus, (recordError) =>
-          this._processEvents(taskId, resultManager, eventQueue, context, {
-            firstResultResolver: (result) => {
-              if (isTask(result)) {
-                this._applyHistoryLengthSemantics(result, historyLengthConfig ?? {});
-              }
-              resolve(result);
-            },
-            firstResultRejector: reject,
-            onProcessingError: recordError,
-          })
-        );
+        let settled = false;
+        let unsubscribe = (): void => {};
+
+        const subscriber: DrainSubscriber = {
+          onEvent: (item: StampedDrainItem) => {
+            if (settled) {
+              return;
+            }
+            const firstResult =
+              item.stampedEvent.kind === 'message'
+                ? structuredClone(item.stampedEvent.data)
+                : item.currentTask
+                  ? structuredClone(item.currentTask)
+                  : undefined;
+            if (!firstResult) {
+              return;
+            }
+            settled = true;
+            drain.markDetachedExecutionCaller();
+            unsubscribe();
+            if (isTask(firstResult)) {
+              applyHistoryLengthSemantics(firstResult, historyLengthConfig ?? {});
+            }
+            resolve(firstResult);
+          },
+          onError: (processingError: unknown): boolean => {
+            if (settled) {
+              return false;
+            }
+            settled = true;
+            unsubscribe();
+            reject(processingError);
+            return true;
+          },
+          onFinish: () => {
+            if (settled) {
+              return;
+            }
+            settled = true;
+            unsubscribe();
+            reject(
+              new RequestMalformedError('Execution finished before a message or task was produced.')
+            );
+          },
+        };
+
+        unsubscribe = drain.subscribe(subscriber);
         this._runExecutor(taskId, eventBus, requestContext, finalMessageForAgent);
       });
     }
@@ -830,14 +833,10 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     }
     this._validateTimelineLength(params.configuration?.timelineLength);
 
-    const resultManager = new ResultManager(this.taskStore, context, this.plugins);
-    resultManager.setContext(incomingMessage);
-
     const requestContext = await this._createRequestContext(params, context);
     const taskId = requestContext.taskId;
 
     const eventBus = this.eventBusManager.createOrGetByTaskId(taskId, context);
-    const eventQueue = new ExecutionEventQueue(eventBus);
 
     if (
       params.configuration?.taskPushNotificationConfig &&
@@ -853,62 +852,68 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     // neither abandon task persistence nor force `cancelTask` to attach a
     // duplicate `ResultManager`.
     const deliveryBuffer = new StreamDeliveryBuffer<StreamResponse>();
-    this._registerActiveDrain(eventBus, async (recordError) => {
-      let streamPattern = StreamPattern.UNDETERMINED;
-      let firstEventDelivered = false;
-      try {
-        for await (const published of eventQueue.events()) {
-          streamPattern = this._advanceStreamPattern(published, streamPattern);
+    const { drain } = this._ensureActiveDrain(
+      eventBus,
+      taskId,
+      context,
+      true,
+      params.configuration
+    );
+    drain.setLatestUserMessage(incomingMessage);
 
-          const event = await resultManager.processEvent(published);
+    let streamPattern = StreamPattern.UNDETERMINED;
+    let unsubscribe = (): void => {};
 
-          const streamResponse = this._mapEventToStreamResponse(event, resultManager);
-          if (streamResponse.payload?.$case === 'task') {
-            this._applyHistoryLengthSemantics(
-              streamResponse.payload.value,
-              params.configuration ?? {}
-            );
-          }
-
-          try {
-            await this._sendPushNotificationIfNeeded(
-              context,
-              streamResponse,
-              structuredClone(resultManager.getCurrentTask())
-            );
-          } catch (error) {
-            console.error(`Error sending push notification: ${error}`);
-          }
-
-          deliveryBuffer.pushValue(streamResponse);
-          firstEventDelivered = true;
+    const subscriber: DrainSubscriber = {
+      onEvent: (item: StampedDrainItem) => {
+        if (deliveryBuffer.isConsumerClosed() || deliveryBuffer.isFinished()) {
+          return;
         }
-      } catch (error) {
-        recordError(error);
-        if (!deliveryBuffer.isConsumerClosed()) {
-          deliveryBuffer.pushError(error);
-        } else {
-          console.error(`Event processing loop failed for task ${taskId}:`, error);
-          await this._handleProcessingError(
-            error,
-            resultManager,
-            firstEventDelivered,
-            taskId,
-            () => {
-              // Consumer generator already closed; error is logged and recorded for cancelTask.
-            }
-          );
+        try {
+          streamPattern = this._advanceStreamPattern(item.stampedEvent, streamPattern);
+        } catch (patternError) {
+          deliveryBuffer.pushError(patternError);
+          deliveryBuffer.finish();
+          unsubscribe();
+          return;
         }
-      } finally {
-        eventQueue.stop();
+
+        if (
+          streamPattern === StreamPattern.TASK_LIFECYCLE &&
+          (item.stampedEvent.kind === 'statusUpdate' ||
+            item.stampedEvent.kind === 'artifactUpdate') &&
+          item.stampedEvent === item.publishedEvent
+        ) {
+          return;
+        }
+
+        const streamResponse = toClonedStreamResponse(item);
+        if (streamResponse.payload?.$case === 'task') {
+          applyHistoryLengthSemantics(streamResponse.payload.value, params.configuration ?? {});
+        }
+        deliveryBuffer.pushValue(streamResponse);
+
+        if (streamPattern === StreamPattern.MESSAGE_ONLY) {
+          deliveryBuffer.finish();
+          unsubscribe();
+        }
+      },
+      onError: (processingError: unknown): boolean => {
+        if (deliveryBuffer.isConsumerClosed()) {
+          return false;
+        }
+        deliveryBuffer.pushError(processingError);
         deliveryBuffer.finish();
-      }
-    });
+        unsubscribe();
+        return true;
+      },
+      onFinish: () => {
+        deliveryBuffer.finish();
+        unsubscribe();
+      },
+    };
 
-    // Run the executor in the background. Bus cleanup is tied to the
-    // executor's lifecycle, not the consumer's, so a client that
-    // disconnects this stream early can still attach via
-    // `tasks/resubscribe` while the executor keeps running.
+    unsubscribe = drain.subscribe(subscriber);
     this._runStreamExecutor(taskId, eventBus, requestContext);
 
     try {
@@ -916,7 +921,11 @@ export class DefaultRequestHandler implements A2ARequestHandler {
         yield streamResponse;
       }
     } finally {
+      if (!deliveryBuffer.isFinished()) {
+        drain.markDetachedExecutionCaller();
+      }
       deliveryBuffer.closeConsumer();
+      unsubscribe();
     }
   }
 
@@ -928,7 +937,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     if (!task) {
       throw new TaskNotFoundError(`Task not found: ${params.id}`);
     }
-    this._applyHistoryLengthSemantics(task, params);
+    applyHistoryLengthSemantics(task, params);
     return task;
   }
 
@@ -957,7 +966,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
 
     const response = await this.taskStore.list({ ...params, pageSize }, context);
     for (const task of response.tasks) {
-      this._applyHistoryLengthSemantics(task, params);
+      applyHistoryLengthSemantics(task, params);
     }
     return response;
   }
@@ -984,16 +993,20 @@ export class DefaultRequestHandler implements A2ARequestHandler {
 
     if (eventBus) {
       let activeDrain = this.activeDrains.get(eventBus);
-      if (activeDrain) {
+      if (activeDrain?.isRetiring()) {
+        await activeDrain.wait();
+        activeDrain = this.activeDrains.get(eventBus);
+      }
+
+      if (activeDrain?.hasExecutionOwner) {
         await this.agentExecutor.cancelTask(taskId, eventBus);
         // Wait for the execution's existing persistence owner to finish saving
         // instead of attaching a second ResultManager that would re-apply
         // live `append: true` artifact updates.
         await activeDrain.wait();
       } else {
-        // Re-check persisted state in case an execution's active drain just
-        // finished persisting a terminal transition before `_settleBus`
-        // removed `eventBus` from `eventBusManager`.
+        // Re-check persisted state in case a retiring or finished drain just
+        // persisted a terminal transition before `_settleBus` removed `eventBus`.
         const refreshedTask = await this.taskStore.load(taskId, context);
         if (!refreshedTask) {
           throw new TaskNotFoundError(`Task not found: ${params.id}`);
@@ -1006,62 +1019,29 @@ export class DefaultRequestHandler implements A2ARequestHandler {
           throw new TaskNotCancelableError(`Task not cancelable: ${params.id}`);
         }
 
-        activeDrain = this.activeDrains.get(eventBus);
-        let fallbackQueue: ExecutionEventQueue | undefined;
-        if (!activeDrain) {
-          fallbackQueue = new ExecutionEventQueue(eventBus);
-          const fallbackResultManager = new ResultManager(this.taskStore, context, this.plugins);
-          activeDrain = this._registerActiveDrain(eventBus, (recordError) =>
-            this._processEvents(taskId, fallbackResultManager, fallbackQueue!, context, {
-              onProcessingError: recordError,
-            })
-          ).handle;
+        const currentBus = this.eventBusManager.getByTaskId(taskId, context);
+        if (currentBus) {
+          const { drain, claimedOwnership } = this._ensureActiveDrain(
+            currentBus,
+            taskId,
+            context,
+            true
+          );
+          try {
+            await this.agentExecutor.cancelTask(taskId, currentBus);
+          } catch (cancelError) {
+            if (claimedOwnership) {
+              drain.releaseExecutionOwner();
+            }
+            throw cancelError;
+          }
+          await drain.wait();
+        } else {
+          await this._persistDirectCancellation(refreshedTask, context);
         }
-        try {
-          await this.agentExecutor.cancelTask(taskId, eventBus);
-        } catch (error) {
-          fallbackQueue?.stop();
-          throw error;
-        }
-        await activeDrain.wait();
       }
     } else {
-      // Mark the task as cancelled directly. We do not wait for the
-      // executor to actually cancel processing. Routing through the
-      // ResultManager — instead of mutating `task` and saving directly —
-      // applies the per-(tenant, owner, taskId) write lock and the
-      // terminal-state guard, so a concurrent status update (e.g.
-      // COMPLETED published by a racing executor) cannot be clobbered by
-      // the CANCELED write or vice versa.
-      const cancelMessage: Message = {
-        role: Role.ROLE_AGENT,
-        messageId: crypto.randomUUID(),
-        taskId: task.id,
-        contextId: task.contextId,
-        parts: [
-          {
-            content: { $case: 'text', value: 'Task cancellation requested by user.' },
-            mediaType: 'text/plain',
-            filename: '',
-            metadata: {},
-          },
-        ],
-        metadata: {},
-        extensions: [],
-        referenceTaskIds: [],
-      };
-      await new ResultManager(this.taskStore, context, this.plugins).processEvent(
-        AgentEvent.statusUpdate({
-          taskId: task.id,
-          contextId: task.contextId,
-          status: {
-            state: TaskState.TASK_STATE_CANCELED,
-            message: cancelMessage,
-            timestamp: new Date().toISOString(),
-          },
-          metadata: {},
-        })
-      );
+      await this._persistDirectCancellation(task, context);
     }
 
     const latestTask = await this.taskStore.load(taskId, context);
@@ -1072,6 +1052,40 @@ export class DefaultRequestHandler implements A2ARequestHandler {
       throw new TaskNotCancelableError(`Task not cancelable: ${params.id}`);
     }
     return latestTask;
+  }
+
+  private async _persistDirectCancellation(task: Task, context: ServerCallContext): Promise<void> {
+    // Route through ResultManager so the per-task write lock and terminal-state
+    // guard prevent clobbering a concurrent terminal transition.
+    const cancelMessage: Message = {
+      role: Role.ROLE_AGENT,
+      messageId: crypto.randomUUID(),
+      taskId: task.id,
+      contextId: task.contextId,
+      parts: [
+        {
+          content: { $case: 'text', value: 'Task cancellation requested by user.' },
+          mediaType: 'text/plain',
+          filename: '',
+          metadata: {},
+        },
+      ],
+      metadata: {},
+      extensions: [],
+      referenceTaskIds: [],
+    };
+    await new ResultManager(this.taskStore, context, this.plugins).processEvent(
+      AgentEvent.statusUpdate({
+        taskId: task.id,
+        contextId: task.contextId,
+        status: {
+          state: TaskState.TASK_STATE_CANCELED,
+          message: cancelMessage,
+          timestamp: new Date().toISOString(),
+        },
+        metadata: {},
+      })
+    );
   }
 
   async createTaskPushNotificationConfig(
@@ -1172,10 +1186,37 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     const taskId = params.id;
     this._requireValidTaskId(taskId);
 
-    // Attach to the event bus BEFORE loading the task from the store so
-    // we don't miss events published between the load and subscription.
+    // Subscribe to the active persistence drain BEFORE loading the task so
+    // in-flight writes are buffered and never lost across the load boundary.
     const eventBus = this.eventBusManager.getByTaskId(taskId, context);
-    const eventQueue = eventBus ? new ExecutionEventQueue(eventBus) : undefined;
+    const deliveryBuffer = eventBus ? new StreamDeliveryBuffer<ResubscribeFrame>() : undefined;
+    let unsubscribe = (): void => {};
+
+    if (eventBus && deliveryBuffer) {
+      const { drain } = this._ensureActiveDrain(eventBus, taskId, context, false);
+      const subscriber: DrainSubscriber = {
+        // Build the frame now: the task the item borrows may change once this returns.
+        onEvent: (item: StampedDrainItem) => {
+          const frame = toResubscribeFrame(item, taskId);
+          if (frame) {
+            deliveryBuffer.pushValue(frame);
+          }
+        },
+        onError: (processingError: unknown): boolean => {
+          if (!deliveryBuffer.isConsumerClosed()) {
+            deliveryBuffer.pushError(processingError);
+            deliveryBuffer.finish();
+          }
+          unsubscribe();
+          return false;
+        },
+        onFinish: () => {
+          deliveryBuffer.finish();
+          unsubscribe();
+        },
+      };
+      unsubscribe = drain.subscribe(subscriber);
+    }
 
     try {
       const task = await this.taskStore.load(taskId, context);
@@ -1188,6 +1229,8 @@ export class DefaultRequestHandler implements A2ARequestHandler {
         );
       }
 
+      // Read before yielding: a store that returns its own object may change it meanwhile.
+      const snapshotGeneration = task.generation;
       // The first event MUST be a Task representing the current state at
       // the time of subscription.
       yield { payload: { $case: 'task', value: task } };
@@ -1197,65 +1240,26 @@ export class DefaultRequestHandler implements A2ARequestHandler {
       // here (instead of throwing) lets clients reconnect to a
       // long-running task after server restart, executor pause, or an
       // INPUT_REQUIRED bus-sleep window.
-      if (!eventQueue) {
+      if (!deliveryBuffer) {
         return;
       }
 
-      // Resubscribe only forwards new bus events; the ResultManager is
-      // already handled by the original execution flow.
-      for await (const event of eventQueue.events()) {
-        switch (event.kind) {
-          case 'statusUpdate':
-            if (event.data.taskId === taskId) {
-              yield { payload: { $case: 'statusUpdate', value: event.data } };
-            }
-            break;
-          case 'artifactUpdate':
-            if (event.data.taskId === taskId) {
-              yield { payload: { $case: 'artifactUpdate', value: event.data } };
-            }
-            break;
-          case 'task':
-            if (event.data.id === taskId) {
-              yield { payload: { $case: 'task', value: event.data } };
-            }
-            break;
-          case 'message':
-            // Messages are not yielded on resubscribe.
-            break;
-          default:
-            assertUnreachableEvent(event);
+      // Skip frames the snapshot already reflects and unchanged Task echoes
+      // (§3.2.7), but only when the store keeps `generation`: without it every
+      // event reads as generation 1.
+      let lastEmittedGeneration = snapshotGeneration;
+      for await (const frame of deliveryBuffer.items()) {
+        if (frame.generation !== undefined && lastEmittedGeneration !== undefined) {
+          if (frame.generation <= lastEmittedGeneration) {
+            continue;
+          }
+          lastEmittedGeneration = frame.generation;
         }
+        yield frame.response;
       }
     } finally {
-      eventQueue?.stop();
-    }
-  }
-
-  /**
-   * Maps an {@link AgentExecutionEvent} to a `StreamResponse`. For Task
-   * events the full task is loaded from the store to include accumulated
-   * history and artifacts.
-   */
-  private _mapEventToStreamResponse(
-    event: AgentExecutionEvent,
-    resultManager: ResultManager
-  ): StreamResponse {
-    switch (event.kind) {
-      case 'task': {
-        const fullTask = resultManager.getCurrentTask();
-        return {
-          payload: { $case: 'task', value: fullTask ? structuredClone(fullTask) : event.data },
-        };
-      }
-      case 'message':
-        return { payload: { $case: 'message', value: event.data } };
-      case 'statusUpdate':
-        return { payload: { $case: 'statusUpdate', value: event.data } };
-      case 'artifactUpdate':
-        return { payload: { $case: 'artifactUpdate', value: event.data } };
-      default:
-        assertUnreachableEvent(event);
+      deliveryBuffer?.closeConsumer();
+      unsubscribe();
     }
   }
 
@@ -1274,68 +1278,6 @@ export class DefaultRequestHandler implements A2ARequestHandler {
       this.pushNotificationSender.send(streamResponse, context, task).catch((error) => {
         console.error(`Failed to send push notification:`, error);
       });
-    }
-  }
-
-  private async _handleProcessingError(
-    error: unknown,
-    resultManager: ResultManager,
-    firstResultSent: boolean,
-    taskId: string,
-    firstResultRejector?: (reason: unknown) => void
-  ): Promise<void> {
-    // Non-blocking, first result not yet sent: reject the caller's promise.
-    if (firstResultRejector && !firstResultSent) {
-      firstResultRejector(error);
-      return;
-    }
-
-    // Blocking: re-throw so the caller's await catches it.
-    if (!firstResultRejector) {
-      throw error;
-    }
-
-    // Non-blocking, first result already sent: persist a FAILED status
-    // update instead of re-throwing into the unattended background drain.
-    const currentTask = resultManager.getCurrentTask();
-    const errorMessage = (error instanceof Error && error.message) || 'Unknown error';
-    if (currentTask) {
-      const statusUpdateFailed: TaskStatusUpdateEvent = {
-        taskId: currentTask.id,
-        contextId: currentTask.contextId,
-        status: {
-          state: TaskState.TASK_STATE_FAILED,
-          message: {
-            role: Role.ROLE_AGENT,
-            messageId: crypto.randomUUID(),
-            taskId: currentTask.id,
-            contextId: currentTask.contextId,
-            parts: [
-              {
-                content: { $case: 'text', value: `Event processing loop failed: ${errorMessage}` },
-                mediaType: 'text/plain',
-                filename: '',
-                metadata: {},
-              },
-            ],
-            metadata: {},
-            extensions: [],
-            referenceTaskIds: [],
-          },
-          timestamp: new Date().toISOString(),
-        },
-        metadata: {},
-      };
-
-      try {
-        await resultManager.processEvent(AgentEvent.statusUpdate(statusUpdateFailed));
-      } catch (error) {
-        console.error(
-          `Event processing loop failed for task ${taskId}: ${(error instanceof Error && error.message) || 'Unknown error'}`
-        );
-      }
-    } else {
-      console.error(`Event processing loop failed for task ${taskId}: ${errorMessage}`);
     }
   }
 
@@ -1392,188 +1334,31 @@ export class DefaultRequestHandler implements A2ARequestHandler {
       throw new RequestMalformedError('timelineLength must be a non-negative integer');
     }
   }
-
-  /**
-   * Applies `historyLength` and `timelineLength` semantics (§3.2.4):
-   * - undefined: return all entries
-   * - 0: omit the corresponding field
-   * - N > 0: return at most N most recent entries
-   */
-  private _applyHistoryLengthSemantics(
-    task: Task,
-    params: { historyLength?: number; timelineLength?: number }
-  ): void {
-    if (params.historyLength !== undefined) {
-      if (params.historyLength <= 0) {
-        task.history = [];
-      } else {
-        task.history = (task.history ?? []).slice(-params.historyLength);
-      }
-    }
-    if (params.timelineLength !== undefined) {
-      if (params.timelineLength <= 0) {
-        delete task.timeline;
-      } else if (task.timeline !== undefined) {
-        task.timeline = task.timeline.slice(-params.timelineLength);
-      }
-    }
-  }
 }
 
 export type ExtendedAgentCardProvider = (context: ServerCallContext) => Promise<AgentCard>;
 
-/**
- * Subscribes a lightweight listener on `bus` that records the most-recent
- * task state published. Returns a thunk to invoke in the executor's
- * `.finally` block to detach the listener and read the last seen state.
- * Used by `_runExecutor` to decide whether to tear down the bus after
- * `execute()` returns.
- */
-function trackLatestTaskState(bus: ExecutionEventBus): () => TaskState | undefined {
-  let lastState: TaskState | undefined;
-  const listener = (event: AgentExecutionEvent) => {
-    if (event.kind === 'task' && event.data.status?.state !== undefined) {
-      lastState = event.data.status.state;
-    } else if (event.kind === 'statusUpdate' && event.data.status?.state !== undefined) {
-      lastState = event.data.status.state;
-    }
-  };
-  bus.on('event', listener);
-  // Without detaching, long-lived buses kept alive for INPUT_REQUIRED /
-  // AUTH_REQUIRED would accumulate a listener per executor turn.
-  return () => {
-    bus.off('event', listener);
-    return lastState;
-  };
+interface ResubscribeFrame {
+  response: StreamResponse;
+  generation: number | undefined;
 }
 
-interface LatestTaskSnapshot {
-  /** Most-recent `Task` event published, or `undefined`. */
-  task: Task | undefined;
-  /**
-   * Most-recent task state observed on the bus (from a `Task` or
-   * `TaskStatusUpdateEvent`, whichever is newer). May be ahead of
-   * `task.status.state`.
-   */
-  state: TaskState | undefined;
+/** Maps a drain item to a resubscribe frame, or `undefined` when resubscribers don't get it. */
+function toResubscribeFrame(item: StampedDrainItem, taskId: string): ResubscribeFrame | undefined {
+  const event = item.stampedEvent;
+  if (event.kind === 'message') {
+    return undefined;
+  }
+  const eventTaskId = event.kind === 'task' ? event.data.id : event.data.taskId;
+  const ignoredUpdate = event.kind !== 'task' && event === item.publishedEvent;
+  if (eventTaskId !== taskId || ignoredUpdate) {
+    return undefined;
+  }
+  return { response: toClonedStreamResponse(item), generation: event.data.generation };
 }
 
-/**
- * Like {@link trackLatestTaskState} but also records the most-recent
- * `Task` event. Used by `_runStreamExecutor` to decide both whether to
- * settle the bus and whether to synthesize a Task event before the
- * terminal statusUpdate on the error path. Reading state from
- * `ResultManager` here would be unsafe because its consumer loop runs in
- * a separate microtask: an executor that synchronously publishes a Task
- * and then throws would appear to have published nothing.
- *
- * The returned thunk must be invoked exactly once in a `.finally` block
- * so the listener is removed even if the executor threw.
- */
-function trackLatestTaskAndState(bus: ExecutionEventBus): () => LatestTaskSnapshot {
-  let lastTask: Task | undefined;
-  let lastState: TaskState | undefined;
-  const listener = (event: AgentExecutionEvent) => {
-    if (event.kind === 'task') {
-      lastTask = event.data;
-      if (event.data.status?.state !== undefined) {
-        lastState = event.data.status.state;
-      }
-    } else if (event.kind === 'statusUpdate' && event.data.status?.state !== undefined) {
-      lastState = event.data.status.state;
-    }
-  };
-  bus.on('event', listener);
-  return () => {
-    bus.off('event', listener);
-    return { task: lastTask, state: lastState };
-  };
-}
-
-interface ActivePersistenceDrain {
-  /**
-   * Resolves once the active persistence drain has finished writing to
-   * `TaskStore` and detached its queue, or rejects if an event-processing
-   * error occurred during the drain.
-   */
-  wait: () => Promise<void>;
-}
-
-type StreamBufferEntry<T> = { kind: 'value'; value: T } | { kind: 'error'; error: unknown };
-
-/**
- * Single-producer / single-consumer FIFO buffer decoupling an execution's
- * persistence loop from the public `sendMessageStream` async generator.
- * Closing the consumer early (`break` / `return()`) discards unread items and
- * turns subsequent pushes into no-ops while allowing the persistence drain to
- * complete independently.
- */
-class StreamDeliveryBuffer<T> {
-  private readonly queue: StreamBufferEntry<T>[] = [];
-  private wakeConsumer?: () => void;
-  private finished = false;
-  private consumerClosed = false;
-
-  public isConsumerClosed(): boolean {
-    return this.consumerClosed;
-  }
-
-  public pushValue(value: T): void {
-    if (this.consumerClosed || this.finished) {
-      return;
-    }
-    this.queue.push({ kind: 'value', value });
-    this._notify();
-  }
-
-  public pushError(error: unknown): void {
-    if (this.consumerClosed || this.finished) {
-      return;
-    }
-    this.queue.push({ kind: 'error', error });
-    this._notify();
-  }
-
-  public finish(): void {
-    if (this.finished) {
-      return;
-    }
-    this.finished = true;
-    this._notify();
-  }
-
-  public closeConsumer(): void {
-    if (this.consumerClosed) {
-      return;
-    }
-    this.consumerClosed = true;
-    this.queue.length = 0;
-    this._notify();
-  }
-
-  public async *items(): AsyncGenerator<T, void, undefined> {
-    while (!this.consumerClosed) {
-      if (this.queue.length > 0) {
-        const entry = this.queue.shift()!;
-        if (entry.kind === 'error') {
-          throw entry.error;
-        }
-        yield entry.value;
-      } else if (this.finished) {
-        break;
-      } else {
-        await new Promise<void>((resolve) => {
-          this.wakeConsumer = resolve;
-        });
-      }
-    }
-  }
-
-  private _notify(): void {
-    if (this.wakeConsumer) {
-      const wake = this.wakeConsumer;
-      this.wakeConsumer = undefined;
-      wake();
-    }
-  }
+interface ActiveBusExecution {
+  inFlightCount: number;
+  latestState: TaskState | undefined;
+  settled: boolean;
 }
