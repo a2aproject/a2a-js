@@ -415,7 +415,7 @@ describe('delayed task store', () => {
           bus.publish(
             makeStatusEvent(followUpTaskId, followUpContextId, TaskState.TASK_STATE_WORKING)
           );
-          // Still unsaved when Turn 2 joins, so Turn 2 joins this drain after it.
+          // Published before the drain dequeues it; drain must retire on publish so Turn 2 gets a fresh drain.
           bus.publish(
             makeStatusEvent(followUpTaskId, followUpContextId, TaskState.TASK_STATE_INPUT_REQUIRED)
           );

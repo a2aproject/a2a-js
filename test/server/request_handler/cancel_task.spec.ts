@@ -156,8 +156,8 @@ describe('DefaultRequestHandler.cancelTask idempotency (§3.3.1)', () => {
     );
     expect(activeEventListeners.size).toBe(0);
 
-    // With a resubscriber watching the idle bus, a failed cancelTask withdraws
-    // its join and the resubscriber goes back to watching raw bus events.
+    // When a passive resubscribe observer is open on the idle bus, a failed
+    // cancelTask releases execution ownership while keeping the observer's drain alive.
     const resubscribeIterator = handler
       .resubscribe({ id: taskId, tenant: '' }, serverContext)
       [Symbol.asyncIterator]();

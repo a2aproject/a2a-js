@@ -782,15 +782,16 @@ export class DefaultRequestHandler implements A2ARequestHandler {
           closeStream();
           return;
         }
-        const endsStream = isStreamStopEvent(item.stampedEvent);
-        if (!item.ignored || streamPattern !== StreamPattern.TASK_LIFECYCLE) {
-          const streamResponse = toClonedStreamResponse(item);
-          if (streamResponse.payload?.$case === 'task') {
-            applyHistoryLengthSemantics(streamResponse.payload.value, params.configuration ?? {});
-          }
-          deliveryBuffer.pushValue(streamResponse);
+        if (item.ignored && streamPattern === StreamPattern.TASK_LIFECYCLE) {
+          return;
         }
-        if (endsStream) {
+
+        const streamResponse = toClonedStreamResponse(item);
+        if (streamResponse.payload?.$case === 'task') {
+          applyHistoryLengthSemantics(streamResponse.payload.value, params.configuration ?? {});
+        }
+        deliveryBuffer.pushValue(streamResponse);
+        if (isStreamStopEvent(item.stampedEvent)) {
           closeStream();
         }
       },
@@ -1196,7 +1197,12 @@ function toResubscribeFrame(item: DrainItem, taskId: string): ResubscribeFrame |
   if (eventTaskId !== taskId) {
     return undefined;
   }
-  const generation = item.index < 0 ? undefined : event.data.generation;
+  const isRawEvent = item.index < 0;
+  const generation = isRawEvent
+    ? undefined
+    : event.kind === 'task'
+      ? (item.currentTask?.generation ?? event.data.generation)
+      : event.data.generation;
   const state =
     event.kind === 'task' || event.kind === 'statusUpdate' ? event.data.status?.state : undefined;
   return {
