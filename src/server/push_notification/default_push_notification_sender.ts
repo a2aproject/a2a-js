@@ -264,6 +264,9 @@ export class DefaultPushNotificationSender implements PushNotificationSender {
           signal: controller.signal,
         });
         statusCode = response.status;
+        // Release the underlying socket immediately instead of waiting for the
+        // webhook to close its response body (which may be held open).
+        await response.body?.cancel().catch(() => {});
 
         if (!response.ok) {
           throw new Error(`HTTP ${response.status}: ${response.statusText}`);
