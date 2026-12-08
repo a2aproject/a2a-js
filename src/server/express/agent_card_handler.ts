@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import express, { Request, RequestHandler, Response } from 'express';
 import { A2A_VERSION_HEADER } from '../../constants.js';
 import { legacyAgentCardRouter } from '../../compat/v0_3/server/express/index.js';
-import { AgentCard } from '../../index.js';
+import { AgentCard } from '../../types/index.js';
 
 export interface AgentCardCacheOptions {
   maxAge?: number; // Defaults to 3600 (1 hour).
@@ -72,7 +72,7 @@ export function agentCardHandler(options: AgentCardHandlerOptions): RequestHandl
   router.get('/', async (req: Request, res: Response) => {
     try {
       const agentCard = await provider();
-      const body = JSON.stringify(agentCard);
+      const body = JSON.stringify(AgentCard.toJSON(agentCard));
       const etag = computeETag(body);
 
       res.setHeader('ETag', etag);

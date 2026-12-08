@@ -50,6 +50,45 @@ describe('agentCardHandler', () => {
     assert.equal(response.body.name, 'Test Agent');
   });
 
+  it('should serialize securitySchemes in protojson format without internal $case wrapper', async () => {
+    const cardWithSecurity: AgentCard = {
+      ...testAgentCard,
+      securitySchemes: {
+        bearerAuth: {
+          scheme: {
+            $case: 'httpAuthSecurityScheme',
+            value: {
+              scheme: 'Bearer',
+              bearerFormat: 'opaque',
+              description: '',
+            },
+          },
+        },
+      },
+      securityRequirements: [{ schemes: { bearerAuth: { list: [] } } }],
+    };
+
+    const app = express();
+    app.use(
+      '/.well-known/agent-card.json',
+      agentCardHandler({
+        agentCardProvider: async () => cardWithSecurity,
+      })
+    );
+
+    const response = await request(app).get('/.well-known/agent-card.json').expect(200);
+
+    assert.deepEqual(response.body.securitySchemes, {
+      bearerAuth: {
+        httpAuthSecurityScheme: {
+          scheme: 'Bearer',
+          bearerFormat: 'opaque',
+        },
+      },
+    });
+    assert.notProperty(response.body.securitySchemes.bearerAuth, 'scheme');
+  });
+
   describe('caching headers (§8.6)', () => {
     it('should include Cache-Control with default max-age', async () => {
       const app = createApp();
