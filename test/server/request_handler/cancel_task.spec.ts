@@ -116,7 +116,7 @@ describe('DefaultRequestHandler.cancelTask idempotency (§3.3.1)', () => {
     expect(mockExecutor.cancelTask).not.toHaveBeenCalled();
   });
 
-  it('detaches fallback drain listener when agentExecutor.cancelTask throws on an idle kept-alive bus', async () => {
+  it('detaches the cancel drain listener when agentExecutor.cancelTask throws on an idle kept-alive bus', async () => {
     const taskId = 'task-idle-cancel-throw';
     await taskStore.save(makeTask(taskId, TaskState.TASK_STATE_INPUT_REQUIRED), serverContext);
     const bus = eventBusManager.createOrGetByTaskId(taskId, serverContext);
@@ -156,8 +156,8 @@ describe('DefaultRequestHandler.cancelTask idempotency (§3.3.1)', () => {
     );
     expect(activeEventListeners.size).toBe(0);
 
-    // When a passive resubscribe observer is open on the idle bus, a failed
-    // cancelTask releases execution ownership while keeping the observer's drain alive.
+    // With a resubscriber watching the idle bus, a failed cancelTask withdraws
+    // its join and the resubscriber goes back to watching raw bus events.
     const resubscribeIterator = handler
       .resubscribe({ id: taskId, tenant: '' }, serverContext)
       [Symbol.asyncIterator]();

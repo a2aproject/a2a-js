@@ -18,7 +18,6 @@ import {
   TaskStatusUpdateEvent,
   Role,
   TaskPushNotificationConfig,
-  SendMessageConfiguration,
   SendMessageRequest,
   GetTaskRequest,
   CancelTaskRequest,
@@ -41,6 +40,7 @@ import {
 import {
   AgentExecutionEvent,
   AgentEvent,
+  assertUnreachableEvent,
   ExecutionEventBus,
 } from '../events/execution_event_bus.js';
 import { ResultManager, advanceGeneration, withTaskWriteLock } from '../result_manager.js';
@@ -55,26 +55,21 @@ import { DefaultPushNotificationSender } from '../push_notification/default_push
 import { ServerCallContext } from '../context.js';
 import { DEFAULT_PAGE_SIZE } from '../../constants.js';
 import {
-  AUTH_REQUIRED_STATE_LIST,
+  isStreamStopEvent,
+  applyHistoryLengthSemantics,
   INTERRUPTED_STATE_LIST,
   TERMINAL_STATE_LIST,
   VALID_TASK_STATE_LIST,
-  applyHistoryLengthSemantics,
   isTask,
   StreamPattern,
 } from '../utils.js';
-import {
-  BusPersistenceDrain,
-  DrainSubscriber,
-  StampedDrainItem,
-  toClonedStreamResponse,
-} from './bus_persistence_drain.js';
-import { StreamDeliveryBuffer } from './stream_delivery_buffer.js';
 import { AgentCardSignatureGenerator } from '../../signature.js';
 import { extractErrorMessage } from '../../errors/index.js';
 import { SequentialPluginManager } from '../../plugins/manager.js';
 import type { A2APlugin, PluginManager } from '../../plugins/types.js';
 import { applyServerPlugins } from './server_plugin_hooks.js';
+import { DrainItem, DrainRegistry, toClonedStreamResponse } from './bus_persistence_drain.js';
+import { StreamDeliveryBuffer } from './stream_delivery_buffer.js';
 import { withExecutionPlugins } from '../agent_execution/plugin_agent_executor.js';
 
 export interface DefaultRequestHandlerOptions {
@@ -136,7 +131,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
   private readonly keepBusAliveStates: Set<TaskState>;
   private readonly validateInputModes: boolean;
   private readonly plugins: PluginManager;
-  private readonly activeDrains = new WeakMap<ExecutionEventBus, BusPersistenceDrain>();
+  private readonly drains: DrainRegistry;
   private readonly activeExecutions = new WeakMap<ExecutionEventBus, ActiveBusExecution>();
 
   constructor(
@@ -166,6 +161,14 @@ export class DefaultRequestHandler implements A2ARequestHandler {
         pushNotificationSender ||
         new DefaultPushNotificationSender(this.pushNotificationStore, { plugins: options.plugins });
     }
+    this.drains = new DrainRegistry({
+      taskStore,
+      plugins: this.plugins,
+      sendPushNotification: this.pushNotificationSender
+        ? (pushContext, streamResponse, taskSnapshot) =>
+            this._sendPushNotificationIfNeeded(pushContext, streamResponse, taskSnapshot)
+        : undefined,
+    });
 
     applyServerPlugins(this, this.plugins, agentCard);
   }
@@ -343,48 +346,11 @@ export class DefaultRequestHandler implements A2ARequestHandler {
   }
 
   /**
-   * Returns the single active persistence drain for `eventBus`, creating and
-   * starting one synchronously if none is reusable. Execution callers ignore
-   * retiring drains so follow-up turns attach a live queue; `resubscribe`
-   * reuses retiring drains until they finish so in-flight terminal events still
-   * land.
+   * Counts the executions running on `eventBus` and remembers the latest task
+   * state they published. Returns the release callback: the bus is settled
+   * once the last execution returns, or as soon as one ends the task, so an
+   * execution that returns early can't close a bus a later turn still uses.
    */
-  private _ensureActiveDrain(
-    eventBus: ExecutionEventBus,
-    taskId: string,
-    context: ServerCallContext,
-    claimExecution: boolean,
-    pushStreamConfig?: SendMessageConfiguration
-  ): { drain: BusPersistenceDrain; claimedOwnership: boolean } {
-    const existingDrain = this.activeDrains.get(eventBus);
-    if (
-      existingDrain &&
-      !existingDrain.isFinished() &&
-      (!claimExecution || !existingDrain.isRetiring())
-    ) {
-      if (claimExecution) {
-        const claimedOwnership = existingDrain.claimExecutionOwner(context, pushStreamConfig);
-        return { drain: existingDrain, claimedOwnership };
-      }
-      return { drain: existingDrain, claimedOwnership: false };
-    }
-
-    const createdDrain = new BusPersistenceDrain({
-      eventBus,
-      taskId,
-      taskStore: this.taskStore,
-      plugins: this.plugins,
-      callContext: context,
-      hasExecutionOwner: claimExecution,
-      pushStreamConfig: claimExecution ? pushStreamConfig : undefined,
-      activeDrains: this.activeDrains,
-      sendPushNotification: (pushContext, streamResponse, taskSnapshot) =>
-        this._sendPushNotificationIfNeeded(pushContext, streamResponse, taskSnapshot),
-    });
-    this.activeDrains.set(eventBus, createdDrain);
-    return { drain: createdDrain, claimedOwnership: claimExecution };
-  }
-
   private _attachExecutionTracker(
     taskId: string,
     eventBus: ExecutionEventBus,
@@ -462,16 +428,16 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     requestContext: RequestContext,
     finalMessageForAgent: Message
   ): void {
+    // Track the last task state on the bus directly: the consumer loop
+    // that drains into `ResultManager` runs in a separate microtask, so
+    // by the time `.finally()` runs the ResultManager's view may lag.
     const releaseExecution = this._attachExecutionTracker(taskId, eventBus, requestContext.context);
     this._startExecution(requestContext, eventBus)
-      .catch((executionError: unknown) => {
+      .catch((err: unknown) => {
         // Promises can reject with any value, so coerce defensively
         // before reading `.message`.
-        const errorMessage = extractErrorMessage(executionError);
-        console.error(
-          `Agent execution failed for message ${finalMessageForAgent.messageId}:`,
-          executionError
-        );
+        const errorMessage = extractErrorMessage(err);
+        console.error(`Agent execution failed for message ${finalMessageForAgent.messageId}:`, err);
         // The synthetic Task id MUST be `requestContext.taskId` — the
         // id the bus is registered under and the id we hand back to
         // the client. A fresh uuid would make the returned Task
@@ -506,9 +472,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
         };
         if (
           finalMessageForAgent &&
-          !errorTask.history?.find(
-            (historyMessage) => historyMessage.messageId === finalMessageForAgent.messageId
-          )
+          !errorTask.history?.find((m) => m.messageId === finalMessageForAgent.messageId)
         ) {
           errorTask.history?.push(finalMessageForAgent);
         }
@@ -526,7 +490,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
   }
 
   /**
-   * Settles the event bus once the executor returns. Terminal states
+   * Settles the event bus once the last execution on it returns. Terminal states
    * (and the bare-Message stream pattern) close the bus immediately;
    * states configured in `keepBusAliveStates` keep it alive so follow-up
    * sends and resubscribers can still attach.
@@ -580,11 +544,11 @@ export class DefaultRequestHandler implements A2ARequestHandler {
       }
     );
     this._startExecution(requestContext, eventBus)
-      .catch((executionError: unknown) => {
-        const errorMessage = extractErrorMessage(executionError);
+      .catch((err: unknown) => {
+        const errorMessage = extractErrorMessage(err);
         console.error(
           `Agent execution failed for stream message ${finalMessageForAgent.messageId}:`,
-          executionError
+          err
         );
 
         const errorTaskId = latestTask?.id ?? requestContext.taskId;
@@ -626,9 +590,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
           };
           if (
             finalMessageForAgent &&
-            !errorTask.history?.find(
-              (historyMessage) => historyMessage.messageId === finalMessageForAgent.messageId
-            )
+            !errorTask.history?.find((m) => m.messageId === finalMessageForAgent.messageId)
           ) {
             errorTask.history?.push(finalMessageForAgent);
           }
@@ -692,131 +654,81 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     }
 
     const eventBus = this.eventBusManager.createOrGetByTaskId(taskId, context);
-    const historyLengthConfig = params.configuration;
-    const { drain } = this._ensureActiveDrain(eventBus, taskId, context, true);
-    drain.setLatestUserMessage(incomingMessage);
+    const historyLengthConfig = params.configuration ?? {};
+    // Unary calls push the full Task; only streams trim pushes like their responses.
+    const membership = this.drains.join(eventBus, taskId, {
+      callContext: context,
+      userMessage: incomingMessage,
+    });
 
-    if (isBlocking) {
-      // Blocking mode normally resolves after the shared persistence drain
-      // finishes. AUTH_REQUIRED resolves early with a snapshot while the drain
-      // continues in the background for out-of-band resumption.
-      return new Promise<Message | Task>((resolve, reject) => {
-        let latestResult: Message | Task | undefined;
-        let settled = false;
-        let unsubscribe = (): void => {};
+    // Blocking calls wait for a Message, a terminal or interrupted state, or the
+    // end of the drain (§3.2.2); non-blocking calls take the first result.
+    return new Promise<Message | Task>((resolve, reject) => {
+      let latestResult: Message | Task | undefined;
+      let settled = false;
+      const settle = (outcome: () => void): void => {
+        settled = true;
+        membership.leave();
+        outcome();
+      };
+      const resolveWith = (result: Message | Task): void => {
+        if (isTask(result)) {
+          applyHistoryLengthSemantics(result, historyLengthConfig);
+        }
+        settle(() => resolve(result));
+      };
 
-        const subscriber: DrainSubscriber = {
-          onEvent: (item: StampedDrainItem) => {
-            if (settled) {
-              return;
-            }
-            if (item.stampedEvent.kind === 'message') {
-              latestResult = structuredClone(item.stampedEvent.data);
-              return;
-            }
-            if (item.currentTask) {
-              latestResult = structuredClone(item.currentTask);
-            }
-            if (
-              item.stampedEvent.kind === 'statusUpdate' &&
-              item.stampedEvent.data.status &&
-              AUTH_REQUIRED_STATE_LIST.includes(item.stampedEvent.data.status.state) &&
-              item.currentTask
-            ) {
-              settled = true;
-              drain.markDetachedExecutionCaller();
-              unsubscribe();
-              const snapshot = structuredClone(item.currentTask);
-              applyHistoryLengthSemantics(snapshot, historyLengthConfig ?? {});
-              resolve(snapshot);
-            }
-          },
-          onError: (processingError: unknown): boolean => {
-            if (settled) {
-              return false;
-            }
-            settled = true;
-            unsubscribe();
-            reject(processingError);
-            return true;
-          },
-          onFinish: () => {
-            if (settled) {
-              return;
-            }
-            settled = true;
-            unsubscribe();
-            if (!latestResult) {
-              reject(
-                new A2AError(
-                  'Agent execution finished without a result, and no task context found.'
-                )
-              );
-              return;
-            }
-            if (isTask(latestResult)) {
-              applyHistoryLengthSemantics(latestResult, historyLengthConfig ?? {});
-            }
-            resolve(latestResult);
-          },
-        };
-
-        unsubscribe = drain.subscribe(subscriber);
-        this._runExecutor(taskId, eventBus, requestContext, finalMessageForAgent);
-      });
-    } else {
-      // Non-blocking mode resolves with the first task/message event.
-      return new Promise<Message | Task>((resolve, reject) => {
-        let settled = false;
-        let unsubscribe = (): void => {};
-
-        const subscriber: DrainSubscriber = {
-          onEvent: (item: StampedDrainItem) => {
-            if (settled) {
-              return;
-            }
-            const firstResult =
-              item.stampedEvent.kind === 'message'
-                ? structuredClone(item.stampedEvent.data)
-                : item.currentTask
-                  ? structuredClone(item.currentTask)
-                  : undefined;
-            if (!firstResult) {
-              return;
-            }
-            settled = true;
-            drain.markDetachedExecutionCaller();
-            unsubscribe();
-            if (isTask(firstResult)) {
-              applyHistoryLengthSemantics(firstResult, historyLengthConfig ?? {});
-            }
-            resolve(firstResult);
-          },
-          onError: (processingError: unknown): boolean => {
-            if (settled) {
-              return false;
-            }
-            settled = true;
-            unsubscribe();
-            reject(processingError);
-            return true;
-          },
-          onFinish: () => {
-            if (settled) {
-              return;
-            }
-            settled = true;
-            unsubscribe();
+      membership.listen({
+        onEvent: (item: DrainItem) => {
+          if (settled) {
+            return;
+          }
+          const event = item.stampedEvent;
+          if (event.kind === 'message') {
+            resolveWith(structuredClone(event.data));
+            return;
+          }
+          if (!item.currentTask) {
+            return;
+          }
+          latestResult = structuredClone(item.currentTask);
+          const state = event.kind === 'statusUpdate' ? event.data.status?.state : undefined;
+          const endsWait =
+            !isBlocking ||
+            (state !== undefined &&
+              (TERMINAL_STATE_LIST.includes(state) || INTERRUPTED_STATE_LIST.includes(state)));
+          if (endsWait) {
+            resolveWith(latestResult);
+          }
+        },
+        onError: (processingError: unknown) => {
+          if (!settled) {
+            settle(() => reject(processingError));
+          }
+        },
+        onFinish: () => {
+          if (settled) {
+            return;
+          }
+          if (isBlocking && latestResult) {
+            resolveWith(latestResult);
+            return;
+          }
+          settle(() =>
             reject(
-              new RequestMalformedError('Execution finished before a message or task was produced.')
-            );
-          },
-        };
-
-        unsubscribe = drain.subscribe(subscriber);
-        this._runExecutor(taskId, eventBus, requestContext, finalMessageForAgent);
+              isBlocking
+                ? new A2AError(
+                    'Agent execution finished without a result, and no task context found.'
+                  )
+                : new RequestMalformedError(
+                    'Execution finished before a message or task was produced.'
+                  )
+            )
+          );
+        },
       });
-    }
+      this._runExecutor(taskId, eventBus, requestContext, finalMessageForAgent);
+    });
   }
 
   async *sendMessageStream(
@@ -847,25 +759,22 @@ export class DefaultRequestHandler implements A2ARequestHandler {
       await this.pushNotificationStore?.save(taskId, context, pushConfig);
     }
 
-    // Decouple persistence ownership from the caller's stream iterator so
-    // explicit early generator closure (`break` / `return()`) or paused reads
-    // neither abandon task persistence nor force `cancelTask` to attach a
-    // duplicate `ResultManager`.
+    // The buffer decouples the drain from the caller's iterator, so early
+    // closure (`break` / `return()`) or paused reads never stall persistence.
     const deliveryBuffer = new StreamDeliveryBuffer<StreamResponse>();
-    const { drain } = this._ensureActiveDrain(
-      eventBus,
-      taskId,
-      context,
-      true,
-      params.configuration
-    );
-    drain.setLatestUserMessage(incomingMessage);
+    const membership = this.drains.join(eventBus, taskId, {
+      callContext: context,
+      userMessage: incomingMessage,
+      pushConfig: params.configuration,
+    });
+    const closeStream = (): void => {
+      deliveryBuffer.finish();
+      membership.leave();
+    };
 
     let streamPattern = StreamPattern.UNDETERMINED;
-    let unsubscribe = (): void => {};
-
-    const subscriber: DrainSubscriber = {
-      onEvent: (item: StampedDrainItem) => {
+    membership.listen({
+      onEvent: (item: DrainItem) => {
         if (deliveryBuffer.isConsumerClosed() || deliveryBuffer.isFinished()) {
           return;
         }
@@ -873,47 +782,30 @@ export class DefaultRequestHandler implements A2ARequestHandler {
           streamPattern = this._advanceStreamPattern(item.stampedEvent, streamPattern);
         } catch (patternError) {
           deliveryBuffer.pushError(patternError);
-          deliveryBuffer.finish();
-          unsubscribe();
+          closeStream();
           return;
         }
-
-        if (
-          streamPattern === StreamPattern.TASK_LIFECYCLE &&
-          (item.stampedEvent.kind === 'statusUpdate' ||
-            item.stampedEvent.kind === 'artifactUpdate') &&
-          item.stampedEvent === item.publishedEvent
-        ) {
-          return;
+        const endsStream = isStreamStopEvent(item.stampedEvent);
+        // An ignored update is dropped, unless it ends the stream: the client must see the end.
+        if (!item.ignored || endsStream) {
+          const streamResponse = toClonedStreamResponse(item);
+          if (streamResponse.payload?.$case === 'task') {
+            applyHistoryLengthSemantics(streamResponse.payload.value, params.configuration ?? {});
+          }
+          deliveryBuffer.pushValue(streamResponse);
         }
-
-        const streamResponse = toClonedStreamResponse(item);
-        if (streamResponse.payload?.$case === 'task') {
-          applyHistoryLengthSemantics(streamResponse.payload.value, params.configuration ?? {});
-        }
-        deliveryBuffer.pushValue(streamResponse);
-
-        if (streamPattern === StreamPattern.MESSAGE_ONLY) {
-          deliveryBuffer.finish();
-          unsubscribe();
+        if (endsStream) {
+          closeStream();
         }
       },
-      onError: (processingError: unknown): boolean => {
-        if (deliveryBuffer.isConsumerClosed()) {
-          return false;
+      onError: (processingError: unknown) => {
+        if (!deliveryBuffer.isConsumerClosed()) {
+          deliveryBuffer.pushError(processingError);
         }
-        deliveryBuffer.pushError(processingError);
-        deliveryBuffer.finish();
-        unsubscribe();
-        return true;
+        closeStream();
       },
-      onFinish: () => {
-        deliveryBuffer.finish();
-        unsubscribe();
-      },
-    };
-
-    unsubscribe = drain.subscribe(subscriber);
+      onFinish: closeStream,
+    });
     this._runStreamExecutor(taskId, eventBus, requestContext);
 
     try {
@@ -921,11 +813,8 @@ export class DefaultRequestHandler implements A2ARequestHandler {
         yield streamResponse;
       }
     } finally {
-      if (!deliveryBuffer.isFinished()) {
-        drain.markDetachedExecutionCaller();
-      }
       deliveryBuffer.closeConsumer();
-      unsubscribe();
+      membership.leave();
     }
   }
 
@@ -990,23 +879,10 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     }
 
     const eventBus = this.eventBusManager.getByTaskId(taskId, context);
-
     if (eventBus) {
-      let activeDrain = this.activeDrains.get(eventBus);
-      if (activeDrain?.isRetiring()) {
-        await activeDrain.wait();
-        activeDrain = this.activeDrains.get(eventBus);
-      }
-
-      if (activeDrain?.hasExecutionOwner) {
-        await this.agentExecutor.cancelTask(taskId, eventBus);
-        // Wait for the execution's existing persistence owner to finish saving
-        // instead of attaching a second ResultManager that would re-apply
-        // live `append: true` artifact updates.
-        await activeDrain.wait();
-      } else {
-        // Re-check persisted state in case a retiring or finished drain just
-        // persisted a terminal transition before `_settleBus` removed `eventBus`.
+      if (!this.drains.hasJoinableDrain(eventBus)) {
+        // Nothing is draining the bus, so the task may have ended since the load
+        // above (e.g. a concurrent cancel): don't signal the executor again.
         const refreshedTask = await this.taskStore.load(taskId, context);
         if (!refreshedTask) {
           throw new TaskNotFoundError(`Task not found: ${params.id}`);
@@ -1018,28 +894,19 @@ export class DefaultRequestHandler implements A2ARequestHandler {
         if (refreshedState !== undefined && TERMINAL_STATE_LIST.includes(refreshedState)) {
           throw new TaskNotCancelableError(`Task not cancelable: ${params.id}`);
         }
-
-        const currentBus = this.eventBusManager.getByTaskId(taskId, context);
-        if (currentBus) {
-          const { drain, claimedOwnership } = this._ensureActiveDrain(
-            currentBus,
-            taskId,
-            context,
-            true
-          );
-          try {
-            await this.agentExecutor.cancelTask(taskId, currentBus);
-          } catch (cancelError) {
-            if (claimedOwnership) {
-              drain.releaseExecutionOwner();
-            }
-            throw cancelError;
-          }
-          await drain.wait();
-        } else {
-          await this._persistDirectCancellation(refreshedTask, context);
-        }
       }
+      // Join the bus's drain, or start one, so the CANCELED transition is saved
+      // once and in order with the events before it.
+      const membership = this.drains.join(eventBus, taskId, { callContext: context });
+      try {
+        await this.agentExecutor.cancelTask(taskId, eventBus);
+      } catch (cancelError) {
+        membership.leave();
+        membership.abandon();
+        throw cancelError;
+      }
+      await membership.wait();
+      membership.leave();
     } else {
       await this._persistDirectCancellation(task, context);
     }
@@ -1186,37 +1053,26 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     const taskId = params.id;
     this._requireValidTaskId(taskId);
 
-    // Subscribe to the active persistence drain BEFORE loading the task so
-    // in-flight writes are buffered and never lost across the load boundary.
+    // Attach to the event bus BEFORE loading the task from the store so
+    // we don't miss events published between the load and subscription.
     const eventBus = this.eventBusManager.getByTaskId(taskId, context);
     const deliveryBuffer = eventBus ? new StreamDeliveryBuffer<ResubscribeFrame>() : undefined;
-    let unsubscribe = (): void => {};
-
-    if (eventBus && deliveryBuffer) {
-      const { drain } = this._ensureActiveDrain(eventBus, taskId, context, false);
-      const subscriber: DrainSubscriber = {
-        // Build the frame now: the task the item borrows may change once this returns.
-        onEvent: (item: StampedDrainItem) => {
-          const frame = toResubscribeFrame(item, taskId);
-          if (frame) {
-            deliveryBuffer.pushValue(frame);
-          }
-        },
-        onError: (processingError: unknown): boolean => {
-          if (!deliveryBuffer.isConsumerClosed()) {
-            deliveryBuffer.pushError(processingError);
-            deliveryBuffer.finish();
-          }
-          unsubscribe();
-          return false;
-        },
-        onFinish: () => {
-          deliveryBuffer.finish();
-          unsubscribe();
-        },
-      };
-      unsubscribe = drain.subscribe(subscriber);
-    }
+    const detach =
+      eventBus && deliveryBuffer
+        ? this.drains.observe(eventBus, {
+            onEvent: (item: DrainItem) => {
+              const frame = toResubscribeFrame(item, taskId);
+              if (frame) {
+                deliveryBuffer.pushValue(frame);
+              }
+            },
+            onError: (processingError: unknown) => {
+              deliveryBuffer.pushError(processingError);
+              deliveryBuffer.finish();
+            },
+            onFinish: () => deliveryBuffer.finish(),
+          })
+        : undefined;
 
     try {
       const task = await this.taskStore.load(taskId, context);
@@ -1233,7 +1089,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
       const snapshotGeneration = task.generation;
       // The first event MUST be a Task representing the current state at
       // the time of subscription.
-      yield { payload: { $case: 'task', value: task } };
+      yield { payload: { $case: 'task', value: structuredClone(task) } };
 
       // No active event bus means no live executor to drain from — but
       // the snapshot above is still a valid response. Closing the stream
@@ -1244,9 +1100,9 @@ export class DefaultRequestHandler implements A2ARequestHandler {
         return;
       }
 
-      // Skip frames the snapshot already reflects and unchanged Task echoes
-      // (§3.2.7), but only when the store keeps `generation`: without it every
-      // event reads as generation 1.
+      // Skip events the snapshot already reflects, and repeated generations
+      // from unchanged Task echoes (§3.2.7). Only when the snapshot has a
+      // generation: a store that drops it gives every event the same one.
       let lastEmittedGeneration = snapshotGeneration;
       for await (const frame of deliveryBuffer.items()) {
         if (frame.generation !== undefined && lastEmittedGeneration !== undefined) {
@@ -1259,7 +1115,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
       }
     } finally {
       deliveryBuffer?.closeConsumer();
-      unsubscribe();
+      detach?.();
     }
   }
 
@@ -1340,21 +1196,67 @@ export type ExtendedAgentCardProvider = (context: ServerCallContext) => Promise<
 
 interface ResubscribeFrame {
   response: StreamResponse;
+  /** Server-assigned generation; unset for events forwarded without a drain. */
   generation: number | undefined;
 }
 
-/** Maps a drain item to a resubscribe frame, or `undefined` when resubscribers don't get it. */
-function toResubscribeFrame(item: StampedDrainItem, taskId: string): ResubscribeFrame | undefined {
+/**
+ * Builds the frame a resubscriber gets for `item`, or `undefined` for events
+ * it doesn't get: Messages, other tasks' events, and updates the store
+ * ignored. An event forwarded without a drain carries no server-assigned
+ * fields, since only the server sets them (§3.2.7). Task frames are cloned,
+ * because the task an item borrows may change once the caller returns.
+ */
+function toResubscribeFrame(item: DrainItem, taskId: string): ResubscribeFrame | undefined {
   const event = item.stampedEvent;
-  if (event.kind === 'message') {
-    return undefined;
+  const forwarded = item.index < 0;
+  switch (event.kind) {
+    case 'message':
+      return undefined;
+    case 'task': {
+      if (event.data.id !== taskId) {
+        return undefined;
+      }
+      const task = structuredClone(item.currentTask ?? event.data);
+      if (forwarded) {
+        delete task.generation;
+        delete task.timeline;
+      }
+      return { response: { payload: { $case: 'task', value: task } }, generation: task.generation };
+    }
+    case 'statusUpdate': {
+      if (event.data.taskId !== taskId || item.ignored) {
+        return undefined;
+      }
+      const update = forwarded ? { ...event.data, generation: undefined } : event.data;
+      return {
+        response: { payload: { $case: 'statusUpdate', value: update } },
+        generation: update.generation,
+      };
+    }
+    case 'artifactUpdate': {
+      if (event.data.taskId !== taskId || item.ignored) {
+        return undefined;
+      }
+      const update = forwarded
+        ? {
+            ...event.data,
+            generation: undefined,
+            artifact: event.data.artifact && {
+              ...event.data.artifact,
+              startGeneration: undefined,
+              endGeneration: undefined,
+            },
+          }
+        : event.data;
+      return {
+        response: { payload: { $case: 'artifactUpdate', value: update } },
+        generation: update.generation,
+      };
+    }
+    default:
+      assertUnreachableEvent(event);
   }
-  const eventTaskId = event.kind === 'task' ? event.data.id : event.data.taskId;
-  const ignoredUpdate = event.kind !== 'task' && event === item.publishedEvent;
-  if (eventTaskId !== taskId || ignoredUpdate) {
-    return undefined;
-  }
-  return { response: toClonedStreamResponse(item), generation: event.data.generation };
 }
 
 interface ActiveBusExecution {

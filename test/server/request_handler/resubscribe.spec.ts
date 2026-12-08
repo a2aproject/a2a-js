@@ -8,6 +8,9 @@ import {
 } from '../../../src/server/index.js';
 import {
   AgentCard,
+  ListTasksRequest,
+  ListTasksResponse,
+  Message,
   Role,
   StreamResponse,
   Task,
@@ -233,228 +236,380 @@ describe('DefaultRequestHandler.resubscribe (§3.1.6)', () => {
     expect(livePayload.value.status?.state).toBe(TaskState.TASK_STATE_COMPLETED);
   });
 
-  it('yields server-stamped generation on live updates and full merged Task snapshots from the shared persistence drain', async () => {
-    let liveBus!: ExecutionEventBus;
-    let taskId = '';
-    let contextId = '';
-    let releaseExecutor!: () => void;
-    const executorGate = new Promise<void>((resolve) => {
-      releaseExecutor = resolve;
-    });
-    let initialTaskPersisted!: () => void;
-    const initialTaskPersistedPromise = new Promise<void>((resolve) => {
-      initialTaskPersisted = resolve;
-    });
-
-    const realSave = taskStore.save.bind(taskStore);
-    vi.spyOn(taskStore, 'save').mockImplementation(async (task, context) => {
-      await realSave(task, context);
-      initialTaskPersisted();
-    });
-
-    mockExecutor.execute.mockImplementation(async (requestContext, bus) => {
-      liveBus = bus;
-      taskId = requestContext.taskId;
-      contextId = requestContext.contextId;
-      bus.publish(
-        AgentEvent.task({
-          id: taskId,
-          contextId,
-          status: {
-            state: TaskState.TASK_STATE_SUBMITTED,
-            message: undefined,
-            timestamp: undefined,
-          },
-          artifacts: [
-            {
-              artifactId: 'art-1',
-              name: 'First',
-              description: '',
-              parts: [
-                {
-                  content: { $case: 'text', value: 'initial-artifact' },
-                  mediaType: 'text/plain',
-                  filename: '',
-                  metadata: undefined,
-                },
-              ],
-              metadata: {},
-              extensions: [],
-            },
-          ],
-          history: [],
-          metadata: { seed: 'yes' },
-        })
-      );
-      await executorGate;
-    });
-
-    const sending = handler.sendMessage(
-      {
-        message: {
-          messageId: 'msg-resub-live',
-          role: Role.ROLE_USER,
-          parts: [
-            {
-              content: { $case: 'text', value: 'hello' },
-              mediaType: 'text/plain',
-              filename: '',
-              metadata: undefined,
-            },
-          ],
-          taskId: '',
-          contextId: '',
-          extensions: [],
-          metadata: {},
-          referenceTaskIds: [],
+  describe('with a request on this handler saving the events', () => {
+    const userMessage = (messageId: string): Message => ({
+      messageId,
+      role: Role.ROLE_USER,
+      parts: [
+        {
+          content: { $case: 'text', value: 'hello' },
+          mediaType: 'text/plain',
+          filename: '',
+          metadata: undefined,
         },
-        tenant: '',
-        configuration: undefined,
-        metadata: {},
-      },
-      serverContext
-    );
+      ],
+      taskId: '',
+      contextId: '',
+      extensions: [],
+      metadata: {},
+      referenceTaskIds: [],
+    });
 
-    await initialTaskPersistedPromise;
-
-    const iterator = handler
-      .resubscribe({ id: taskId, tenant: '' }, serverContext)
-      [Symbol.asyncIterator]();
-    const openingFrame = await iterator.next();
-    expect(openingFrame.done).toBe(false);
-    const openingTask = (openingFrame.value as StreamResponse).payload as {
-      $case: 'task';
-      value: Task;
+    const deferred = () => {
+      let resolve!: () => void;
+      const promise = new Promise<void>((resolvePromise) => {
+        resolve = resolvePromise;
+      });
+      return { promise, resolve };
     };
-    expect(openingTask.$case).toBe('task');
-    // User message = 1, inline art-1 = 2 (bare SUBMITTED is not recorded on creation).
-    expect(openingTask.value.generation).toBe(2);
 
-    // 1. Unchanged Task echo must be suppressed by lastEmittedGeneration (S-3).
-    liveBus.publish(
-      AgentEvent.task({
-        id: taskId,
-        contextId,
-        status: {
-          state: TaskState.TASK_STATE_SUBMITTED,
-          message: undefined,
-          timestamp: undefined,
-        },
-        artifacts: [],
-        history: [],
-        metadata: {},
-      })
-    );
-
-    // 2. Executor-supplied generation (99) must be overwritten by server-stamped generation (3).
-    liveBus.publish(
+    const statusEvent = (taskId: string, contextId: string, state: TaskState) =>
       AgentEvent.statusUpdate({
         taskId,
         contextId,
-        status: {
-          state: TaskState.TASK_STATE_WORKING,
-          message: undefined,
-          timestamp: undefined,
-        },
+        status: { state, message: undefined, timestamp: undefined },
         metadata: {},
-        generation: 99,
-      })
-    );
+      });
 
-    // 3. Artifact update with undefined generation receives server-stamped generation (4).
-    liveBus.publish(
-      AgentEvent.artifactUpdate({
-        taskId,
-        contextId,
-        artifact: {
-          artifactId: 'art-2',
-          name: 'Second',
-          description: '',
-          parts: [
-            {
-              content: { $case: 'text', value: 'second-artifact' },
-              mediaType: 'text/plain',
-              filename: '',
-              metadata: undefined,
-            },
-          ],
-          metadata: {},
-          extensions: [],
-        },
-        append: false,
-        lastChunk: true,
-        metadata: {},
-      })
-    );
+    const workingTask = (taskId: string, contextId: string) =>
+      AgentEvent.task(makeTask(taskId, TaskState.TASK_STATE_WORKING, contextId));
 
-    // 4. Minimal live Task event yields the full merged Task snapshot (generation 5).
-    liveBus.publish(
-      AgentEvent.task({
-        id: taskId,
-        contextId,
-        status: {
-          state: TaskState.TASK_STATE_WORKING,
-          message: undefined,
-          timestamp: undefined,
-        },
-        artifacts: [],
-        history: [],
-        metadata: { extra: 'yes' },
-      })
-    );
+    /**
+     * Starts a blocking sendMessage whose executor publishes `first`, then
+     * waits for `release` before running `rest`. Resolves once `first` is
+     * saved, so a resubscriber attaches with `rest` still to come.
+     */
+    const startRun = async (
+      runHandler: DefaultRequestHandler,
+      store: TaskStore,
+      first: (taskId: string, contextId: string) => ReturnType<typeof AgentEvent.task>,
+      rest: (bus: ExecutionEventBus, taskId: string, contextId: string) => void
+    ) => {
+      const firstSaved = deferred();
+      const release = deferred();
+      const realSave = store.save.bind(store);
+      vi.spyOn(store, 'save').mockImplementation(async (task, context) => {
+        await realSave(task, context);
+        firstSaved.resolve();
+      });
+      const ids = { taskId: '', contextId: '' };
+      mockExecutor.execute.mockImplementation(async (requestContext, bus) => {
+        ids.taskId = requestContext.taskId;
+        ids.contextId = requestContext.contextId;
+        bus.publish(first(ids.taskId, ids.contextId));
+        await release.promise;
+        rest(bus, ids.taskId, ids.contextId);
+      });
+      const sending = runHandler.sendMessage(
+        { message: userMessage('msg-resub'), tenant: '', configuration: undefined, metadata: {} },
+        serverContext
+      );
+      await firstSaved.promise;
+      return { ids, sending, release: release.resolve };
+    };
 
-    // 5. Terminal status update receives generation (6) and closes resubscribe.
-    liveBus.publish(
-      AgentEvent.statusUpdate({
-        taskId,
-        contextId,
-        status: {
-          state: TaskState.TASK_STATE_COMPLETED,
-          message: undefined,
-          timestamp: undefined,
-        },
-        metadata: {},
-      })
-    );
-    releaseExecutor();
+    const collect = async (stream: AsyncGenerator<StreamResponse>) => {
+      const frames: StreamResponse[] = [];
+      for await (const frame of stream) {
+        frames.push(frame);
+      }
+      return frames;
+    };
 
-    const liveFrames: StreamResponse[] = [];
-    for await (const streamEvent of { [Symbol.asyncIterator]: () => iterator }) {
-      liveFrames.push(streamEvent);
-    }
-    await sending;
+    const frameGeneration = (frame: StreamResponse) =>
+      frame.payload?.$case === 'task' ||
+      frame.payload?.$case === 'statusUpdate' ||
+      frame.payload?.$case === 'artifactUpdate'
+        ? frame.payload.value.generation
+        : undefined;
 
-    expect(liveFrames).toHaveLength(4);
-    expect(liveFrames.map((streamEvent) => streamEvent.payload?.$case)).toEqual([
-      'statusUpdate',
-      'artifactUpdate',
-      'task',
-      'statusUpdate',
-    ]);
+    it('delivers the saved events with server-assigned generation and the merged Task', async () => {
+      const { ids, sending, release } = await startRun(
+        handler,
+        taskStore,
+        (taskId, contextId) =>
+          AgentEvent.task({
+            ...makeTask(taskId, TaskState.TASK_STATE_WORKING, contextId),
+            metadata: { seed: 'yes' },
+          }),
+        (bus, taskId, contextId) => {
+          // Executor-supplied generation is replaced by the server's.
+          bus.publish(
+            AgentEvent.statusUpdate({
+              taskId,
+              contextId,
+              status: {
+                state: TaskState.TASK_STATE_WORKING,
+                message: undefined,
+                timestamp: undefined,
+              },
+              metadata: {},
+              generation: 99,
+            })
+          );
+          bus.publish(
+            AgentEvent.artifactUpdate({
+              taskId,
+              contextId,
+              artifact: {
+                artifactId: 'art-1',
+                name: 'Output',
+                description: '',
+                parts: [
+                  {
+                    content: { $case: 'text', value: 'result' },
+                    mediaType: 'text/plain',
+                    filename: '',
+                    metadata: undefined,
+                  },
+                ],
+                metadata: {},
+                extensions: [],
+              },
+              append: false,
+              lastChunk: true,
+              metadata: {},
+            })
+          );
+          // A Task carrying only new metadata arrives as the full merged Task.
+          bus.publish(
+            AgentEvent.task({
+              ...makeTask(taskId, TaskState.TASK_STATE_WORKING, contextId),
+              metadata: { extra: 'yes' },
+            })
+          );
+          bus.publish(statusEvent(taskId, contextId, TaskState.TASK_STATE_COMPLETED));
+        }
+      );
 
-    const statusWorking = (
-      liveFrames[0].payload as { $case: 'statusUpdate'; value: TaskStatusUpdateEvent }
-    ).value;
-    expect(statusWorking.generation).toBe(3);
+      const resubscribe = handler.resubscribe({ id: ids.taskId, tenant: '' }, serverContext);
+      const snapshot = (await resubscribe.next()).value as StreamResponse;
+      release();
+      const frames = await collect(resubscribe);
+      await sending;
 
-    const artifactFrame = (
-      liveFrames[1].payload as { $case: 'artifactUpdate'; value: TaskArtifactUpdateEvent }
-    ).value;
-    expect(artifactFrame.generation).toBe(4);
+      const snapshotGeneration = frameGeneration(snapshot)!;
+      expect(frames.map((frame) => frame.payload?.$case)).toEqual([
+        'statusUpdate',
+        'artifactUpdate',
+        'task',
+        'statusUpdate',
+      ]);
+      expect(frames.map(frameGeneration)).toEqual([
+        snapshotGeneration + 1,
+        snapshotGeneration + 2,
+        snapshotGeneration + 3,
+        snapshotGeneration + 4,
+      ]);
+      const artifactFrame = frames[1].payload!.value as TaskArtifactUpdateEvent;
+      expect(artifactFrame.artifact?.startGeneration).toBe(snapshotGeneration + 2);
+      const mergedTask = frames[2].payload!.value as Task;
+      expect(mergedTask.metadata).toEqual({ seed: 'yes', extra: 'yes' });
+      expect(mergedTask.artifacts?.map((artifact) => artifact.artifactId)).toEqual(['art-1']);
+      expect(mergedTask.history).toHaveLength(1);
+    });
 
-    const mergedTaskFrame = (liveFrames[2].payload as { $case: 'task'; value: Task }).value;
-    expect(mergedTaskFrame.generation).toBe(5);
-    expect(mergedTaskFrame.history).toHaveLength(1);
-    expect(mergedTaskFrame.artifacts?.map((artifact) => artifact.artifactId)).toEqual([
-      'art-1',
-      'art-2',
-    ]);
-    expect(mergedTaskFrame.metadata).toEqual({ seed: 'yes', extra: 'yes' });
-    expect(mergedTaskFrame.timeline?.map((entry) => entry.generation)).toEqual([1, 3]);
+    it('skips an unchanged Task echo instead of repeating its generation', async () => {
+      const { ids, sending, release } = await startRun(
+        handler,
+        taskStore,
+        workingTask,
+        (bus, taskId, contextId) => {
+          bus.publish(workingTask(taskId, contextId));
+          bus.publish(statusEvent(taskId, contextId, TaskState.TASK_STATE_COMPLETED));
+        }
+      );
 
-    const statusCompleted = (
-      liveFrames[3].payload as { $case: 'statusUpdate'; value: TaskStatusUpdateEvent }
-    ).value;
-    expect(statusCompleted.generation).toBe(6);
+      const resubscribe = handler.resubscribe({ id: ids.taskId, tenant: '' }, serverContext);
+      const snapshot = (await resubscribe.next()).value as StreamResponse;
+      release();
+      const frames = await collect(resubscribe);
+      await sending;
+
+      expect(frames.map((frame) => frame.payload?.$case)).toEqual(['statusUpdate']);
+      expect(frameGeneration(frames[0])).toBe(frameGeneration(snapshot)! + 1);
+    });
+
+    it('delivers every frame from a store that does not keep generation', async () => {
+      const generationDroppingStore = new GenerationDroppingTaskStore();
+      const localHandler = new DefaultRequestHandler(
+        agentCard,
+        generationDroppingStore,
+        mockExecutor,
+        new DefaultExecutionEventBusManager()
+      );
+      const { ids, sending, release } = await startRun(
+        localHandler,
+        generationDroppingStore,
+        workingTask,
+        (bus, taskId, contextId) => {
+          bus.publish(statusEvent(taskId, contextId, TaskState.TASK_STATE_WORKING));
+          bus.publish(statusEvent(taskId, contextId, TaskState.TASK_STATE_COMPLETED));
+        }
+      );
+
+      const resubscribe = localHandler.resubscribe({ id: ids.taskId, tenant: '' }, serverContext);
+      await resubscribe.next();
+      release();
+      const frames = await collect(resubscribe);
+      await sending;
+
+      expect(
+        frames.map((frame) => (frame.payload!.value as TaskStatusUpdateEvent).status?.state)
+      ).toEqual([TaskState.TASK_STATE_WORKING, TaskState.TASK_STATE_COMPLETED]);
+    });
+
+    it('delivers each frame as it was when the store returns its own objects', async () => {
+      const liveObjectStore = new LiveObjectTaskStore();
+      const localHandler = new DefaultRequestHandler(
+        agentCard,
+        liveObjectStore,
+        mockExecutor,
+        new DefaultExecutionEventBusManager()
+      );
+      const { ids, sending, release } = await startRun(
+        localHandler,
+        liveObjectStore,
+        (taskId, contextId) =>
+          AgentEvent.task(makeTask(taskId, TaskState.TASK_STATE_SUBMITTED, contextId)),
+        (bus, taskId, contextId) => {
+          bus.publish(workingTask(taskId, contextId));
+          bus.publish(statusEvent(taskId, contextId, TaskState.TASK_STATE_COMPLETED));
+        }
+      );
+
+      const resubscribe = localHandler.resubscribe({ id: ids.taskId, tenant: '' }, serverContext);
+      const snapshot = (await resubscribe.next()).value as StreamResponse;
+      release();
+      await sending;
+      // Read only after the task completed, so any shared object has already changed.
+      const frames = await collect(resubscribe);
+
+      expect((snapshot.payload!.value as Task).status?.state).toBe(TaskState.TASK_STATE_SUBMITTED);
+      expect(
+        frames.map((frame) => [
+          frame.payload?.$case,
+          (frame.payload!.value as Task | TaskStatusUpdateEvent).status?.state,
+        ])
+      ).toEqual([
+        ['task', TaskState.TASK_STATE_WORKING],
+        ['statusUpdate', TaskState.TASK_STATE_COMPLETED],
+      ]);
+    });
+
+    it('delivers an event still being saved when the executor returns', async () => {
+      const workingSaving = deferred();
+      const saveGate = deferred();
+      const realSave = taskStore.save.bind(taskStore);
+      vi.spyOn(taskStore, 'save').mockImplementation(async (task, context) => {
+        await realSave(task, context);
+        if (task.history?.length && task.status?.state === TaskState.TASK_STATE_WORKING) {
+          workingSaving.resolve();
+          await saveGate.promise;
+        }
+      });
+      const ids = { taskId: '', contextId: '' };
+      const publishWorking = deferred();
+      mockExecutor.execute.mockImplementation(async (requestContext, bus) => {
+        ids.taskId = requestContext.taskId;
+        ids.contextId = requestContext.contextId;
+        bus.publish(
+          AgentEvent.task(makeTask(ids.taskId, TaskState.TASK_STATE_SUBMITTED, ids.contextId))
+        );
+        await publishWorking.promise;
+        // WORKING isn't a stop event; returning now makes the handler finish the bus.
+        bus.publish(statusEvent(ids.taskId, ids.contextId, TaskState.TASK_STATE_WORKING));
+      });
+      const sending = handler.sendMessage(
+        { message: userMessage('msg-finish'), tenant: '', configuration: undefined, metadata: {} },
+        serverContext
+      );
+      await vi.waitFor(async () =>
+        expect(await taskStore.load(ids.taskId, serverContext)).toBeDefined()
+      );
+
+      const resubscribe = handler.resubscribe({ id: ids.taskId, tenant: '' }, serverContext);
+      const snapshot = (await resubscribe.next()).value as StreamResponse;
+      publishWorking.resolve();
+      await workingSaving.promise;
+      // Let the executor return so the bus finishes while WORKING is still saving.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      saveGate.resolve();
+      const frames = await collect(resubscribe);
+      await sending;
+
+      expect(
+        frames.map((frame) => (frame.payload!.value as TaskStatusUpdateEvent).status?.state)
+      ).toEqual([TaskState.TASK_STATE_WORKING]);
+      expect(frameGeneration(frames[0])).toBe(frameGeneration(snapshot)! + 1);
+    });
+
+    it('ends with the store error when saving an event fails', async () => {
+      const { ids, sending, release } = await startRun(
+        handler,
+        taskStore,
+        workingTask,
+        (bus, taskId, contextId) => {
+          bus.publish(statusEvent(taskId, contextId, TaskState.TASK_STATE_INPUT_REQUIRED));
+        }
+      );
+      vi.mocked(taskStore.save).mockRejectedValue(new Error('store unavailable'));
+
+      const resubscribe = handler.resubscribe({ id: ids.taskId, tenant: '' }, serverContext);
+      await resubscribe.next();
+      // Attach both before the save fails, so each rejection always has a handler.
+      const sendFails = expect(sending).rejects.toThrow('store unavailable');
+      const resubscribeFails = expect(collect(resubscribe)).rejects.toThrow('store unavailable');
+      release();
+      await Promise.all([sendFails, resubscribeFails]);
+    });
+
+    it('never saves an event itself', async () => {
+      const { ids, sending, release } = await startRun(
+        handler,
+        taskStore,
+        workingTask,
+        (bus, taskId, contextId) => {
+          bus.publish(statusEvent(taskId, contextId, TaskState.TASK_STATE_COMPLETED));
+        }
+      );
+      const saveSpy = vi.mocked(taskStore.save);
+      const savesBefore = saveSpy.mock.calls.length;
+
+      const resubscribe = handler.resubscribe({ id: ids.taskId, tenant: '' }, serverContext);
+      await resubscribe.next();
+      release();
+      await collect(resubscribe);
+      await sending;
+
+      // Only the running request saves COMPLETED.
+      expect(saveSpy.mock.calls.length - savesBefore).toBe(1);
+    });
   });
 });
+
+/** Store that hands out and keeps its own objects, as a store without copies would. */
+class LiveObjectTaskStore implements TaskStore {
+  private readonly tasks = new Map<string, Task>();
+  async save(task: Task): Promise<void> {
+    const existing = this.tasks.get(task.id);
+    if (existing) {
+      Object.assign(existing, task);
+    } else {
+      this.tasks.set(task.id, task);
+    }
+  }
+  async load(taskId: string): Promise<Task | undefined> {
+    return this.tasks.get(taskId);
+  }
+  async list(_params: ListTasksRequest): Promise<ListTasksResponse> {
+    return { tasks: [...this.tasks.values()], nextPageToken: '', pageSize: 0, totalSize: 0 };
+  }
+}
+
+/** Store from before v1.1 that does not round-trip `generation`. */
+class GenerationDroppingTaskStore extends InMemoryTaskStore {
+  async save(task: Task, context: ServerCallContext): Promise<void> {
+    await super.save({ ...task, generation: undefined }, context);
+  }
+}

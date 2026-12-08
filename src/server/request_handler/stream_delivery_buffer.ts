@@ -1,27 +1,27 @@
-type StreamBufferEntry<Item> = { kind: 'value'; value: Item } | { kind: 'error'; error: unknown };
+type StreamBufferEntry<T> = { kind: 'value'; value: T } | { kind: 'error'; error: unknown };
 
 /**
- * Single-producer / single-consumer FIFO buffer decoupling an execution's
- * persistence loop from the public `sendMessageStream` and `resubscribe`
- * async generators. Closing the consumer early (`break` / `return()`) discards
- * unread items and turns subsequent pushes into no-ops while allowing the
- * persistence drain to complete independently.
+ * Single-producer / single-consumer FIFO buffer decoupling a bus's
+ * persistence drain from the public `sendMessageStream` and `resubscribe`
+ * async generators. Closing the consumer early (`break` / `return()`)
+ * discards unread items and turns subsequent pushes into no-ops while
+ * allowing the persistence drain to complete independently.
  */
-export class StreamDeliveryBuffer<Item> {
-  private readonly queue: StreamBufferEntry<Item>[] = [];
+export class StreamDeliveryBuffer<T> {
+  private readonly queue: StreamBufferEntry<T>[] = [];
   private wakeConsumer?: () => void;
   private finished = false;
   private consumerClosed = false;
-
-  public isFinished(): boolean {
-    return this.finished;
-  }
 
   public isConsumerClosed(): boolean {
     return this.consumerClosed;
   }
 
-  public pushValue(value: Item): void {
+  public isFinished(): boolean {
+    return this.finished;
+  }
+
+  public pushValue(value: T): void {
     if (this.consumerClosed || this.finished) {
       return;
     }
@@ -54,7 +54,7 @@ export class StreamDeliveryBuffer<Item> {
     this._notify();
   }
 
-  public async *items(): AsyncGenerator<Item, void, undefined> {
+  public async *items(): AsyncGenerator<T, void, undefined> {
     while (!this.consumerClosed) {
       if (this.queue.length > 0) {
         const entry = this.queue.shift()!;

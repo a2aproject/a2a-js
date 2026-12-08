@@ -304,7 +304,7 @@ describe('delayed task store', () => {
 
     await workingWritten.promise;
 
-    // Subscribe while WORKING (gen=2) is written to the store but before fan-out runs.
+    // Subscribe while WORKING (gen=2) is saved but not yet delivered; it's in the snapshot.
     const iterator = handler
       .resubscribe({ id: observedTaskId, tenant: '' }, serverContext)
       [Symbol.asyncIterator]();
@@ -326,7 +326,7 @@ describe('delayed task store', () => {
     }
     await sending;
 
-    // Buffered WORKING (gen=2) must be skipped; only COMPLETED (gen=3) is emitted.
+    // WORKING is in the snapshot, so only COMPLETED (gen=3) follows.
     expect(liveFrames).toHaveLength(1);
     const completedUpdate = (
       liveFrames[0].payload as { $case: 'statusUpdate'; value: TaskStatusUpdateEvent }
@@ -415,7 +415,7 @@ describe('delayed task store', () => {
           bus.publish(
             makeStatusEvent(followUpTaskId, followUpContextId, TaskState.TASK_STATE_WORKING)
           );
-          // Published before the drain dequeues it; drain must retire on publish so Turn 2 gets a fresh drain.
+          // Still unsaved when Turn 2 joins, so Turn 2 joins this drain after it.
           bus.publish(
             makeStatusEvent(followUpTaskId, followUpContextId, TaskState.TASK_STATE_INPUT_REQUIRED)
           );
@@ -450,13 +450,17 @@ describe('delayed task store', () => {
     const followUpParams = makeParams('retiring-followup-2', 'follow up');
     followUpParams.message!.taskId = followUpTaskId;
     followUpParams.message!.contextId = followUpContextId;
-    const secondTurnResult = (await handler.sendMessage(followUpParams, serverContext)) as Task;
+    const secondTurnPromise = handler.sendMessage(followUpParams, serverContext);
 
-    expect(secondTurnResult.status?.state).toBe(TaskState.TASK_STATE_COMPLETED);
-
+    // Events are saved in publish order, so Turn 2 waits behind Turn 1's hook.
     hookGate.resolve();
-    await firstTurnPromise;
+    const [firstTurnResult, secondTurnResult] = (await Promise.all([
+      firstTurnPromise,
+      secondTurnPromise,
+    ])) as Task[];
 
+    expect(firstTurnResult.status?.state).toBe(TaskState.TASK_STATE_INPUT_REQUIRED);
+    expect(secondTurnResult.status?.state).toBe(TaskState.TASK_STATE_COMPLETED);
     const stored = await taskStore.load(followUpTaskId, serverContext);
     expect(stored?.status?.state).toBe(TaskState.TASK_STATE_COMPLETED);
   });
@@ -495,7 +499,7 @@ describe('delayed task store', () => {
   // Tier 1 of the custom-integration audit, out of scope for the settle seam.
   describe('non-cloning task store (Tier 1 — not yet supported)', () => {
     it.todo(
-      'getTask with historyLength 0 must not truncate the stored history (default_request_handler.ts _applyHistoryLengthSemantics on the loaded task)'
+      'getTask with historyLength 0 must not truncate the stored history (applyHistoryLengthSemantics on the loaded task)'
     );
     it.todo('listTasks with historyLength must not truncate stored histories for the same reason');
     it.todo(
