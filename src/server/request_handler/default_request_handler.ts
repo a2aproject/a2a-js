@@ -53,6 +53,11 @@ import {
 } from '../push_notification/push_notification_store.js';
 import { PushNotificationSender } from '../push_notification/push_notification_sender.js';
 import { DefaultPushNotificationSender } from '../push_notification/default_push_notification_sender.js';
+import {
+  createWebhookUrlValidator,
+  type WebhookUrlValidationOptions,
+  type WebhookUrlValidator,
+} from '../push_notification/webhook_url_validator.js';
 import { ServerCallContext } from '../context.js';
 import { DEFAULT_PAGE_SIZE } from '../../constants.js';
 import {
@@ -104,6 +109,20 @@ export interface DefaultRequestHandlerOptions {
    * the given order. See `@a2a-js/sdk/plugins`.
    */
   plugins?: A2APlugin[];
+
+  /**
+   * SSRF validation options for push-notification webhook URLs per A2A spec
+   * §13.2. Enabled by default (rejecting private, loopback, and link-local
+   * addresses). Pass `false` to disable validation, or supply options such as
+   * `{ allowPrivateNetworks: true }` or `{ allowedHosts: [...] }`.
+   */
+  webhookValidation?: WebhookUrlValidationOptions | false;
+
+  /**
+   * Custom webhook URL validator function. Overrides `webhookValidation`
+   * when provided.
+   */
+  validateWebhookUrl?: WebhookUrlValidator;
 }
 
 // The database stores declare context_id and config_id as varchar(36). Ids the
@@ -131,6 +150,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
   private readonly keepBusAliveStates: Set<TaskState>;
   private readonly validateInputModes: boolean;
   private readonly plugins: PluginManager;
+  private readonly webhookUrlValidator?: WebhookUrlValidator;
   private readonly activeDrains = new WeakMap<ExecutionEventBus, ActivePersistenceDrain>();
 
   constructor(
@@ -154,11 +174,21 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     this.keepBusAliveStates = new Set(options.keepBusAliveStates ?? INTERRUPTED_STATE_LIST);
     this.validateInputModes = options.validateInputModes ?? false;
 
+    if (options.validateWebhookUrl) {
+      this.webhookUrlValidator = options.validateWebhookUrl;
+    } else if (options.webhookValidation !== false) {
+      this.webhookUrlValidator = createWebhookUrlValidator(options.webhookValidation);
+    }
+
     if (agentCard.capabilities?.pushNotifications) {
       this.pushNotificationStore = pushNotificationStore || new InMemoryPushNotificationStore();
       this.pushNotificationSender =
         pushNotificationSender ||
-        new DefaultPushNotificationSender(this.pushNotificationStore, { plugins: options.plugins });
+        new DefaultPushNotificationSender(this.pushNotificationStore, {
+          plugins: options.plugins,
+          webhookValidation: options.webhookValidation,
+          validateWebhookUrl: options.validateWebhookUrl,
+        });
     }
 
     applyServerPlugins(this, this.plugins, agentCard);
@@ -751,6 +781,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
       this.agentCard.capabilities?.pushNotifications
     ) {
       const pushConfig = structuredClone(params.configuration.taskPushNotificationConfig);
+      await this._validateWebhookUrl(pushConfig.url);
       pushConfig.taskId = taskId;
       await this.pushNotificationStore?.save(taskId, context, pushConfig);
     }
@@ -850,17 +881,18 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     const requestContext = await this._createRequestContext(params, context);
     const taskId = requestContext.taskId;
 
-    const eventBus = this.eventBusManager.createOrGetByTaskId(taskId, context);
-    const eventQueue = new ExecutionEventQueue(eventBus);
-
     if (
       params.configuration?.taskPushNotificationConfig &&
       this.agentCard.capabilities?.pushNotifications
     ) {
       const pushConfig = structuredClone(params.configuration.taskPushNotificationConfig);
+      await this._validateWebhookUrl(pushConfig.url);
       pushConfig.taskId = taskId;
       await this.pushNotificationStore?.save(taskId, context, pushConfig);
     }
+
+    const eventBus = this.eventBusManager.createOrGetByTaskId(taskId, context);
+    const eventQueue = new ExecutionEventQueue(eventBus);
 
     // Decouple persistence ownership from the caller's stream iterator so
     // explicit early generator closure (`break` / `return()`) or paused reads
@@ -1085,6 +1117,12 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     return latestTask;
   }
 
+  private async _validateWebhookUrl(url: string): Promise<void> {
+    if (this.webhookUrlValidator) {
+      await this.webhookUrlValidator(url);
+    }
+  }
+
   async createTaskPushNotificationConfig(
     params: TaskPushNotificationConfig,
     context: ServerCallContext
@@ -1095,6 +1133,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     const taskId = params.taskId;
     this._requireValidTaskId(taskId);
     this._requireStorableId(params.id, 'id');
+    await this._validateWebhookUrl(params.url);
     const task = await this.taskStore.load(taskId, context);
     if (!task) {
       throw new TaskNotFoundError(`Task not found: ${taskId}`);

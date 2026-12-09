@@ -59,6 +59,16 @@ export type {
   SerializedPushNotification,
 } from './push_notification/push_notification_serializer.js';
 export { V1PushNotificationSerializer } from './push_notification/push_notification_serializer.js';
+export {
+  validateWebhookUrl,
+  createWebhookUrlValidator,
+} from './push_notification/webhook_url_validator.js';
+export type {
+  ResolvedAddress,
+  ValidatedWebhookUrl,
+  WebhookUrlValidationOptions,
+  WebhookUrlValidator,
+} from './push_notification/webhook_url_validator.js';
 
 export type { User } from './authentication/user.js';
 export { UnauthenticatedUser } from './authentication/user.js';
