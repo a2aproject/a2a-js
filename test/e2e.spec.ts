@@ -16,6 +16,7 @@ import {
   Message,
   Role,
   Task,
+  TaskMessageUpdateEvent,
   TaskPushNotificationConfig,
   TaskState,
   StreamResponse,
@@ -30,12 +31,17 @@ import { agentCardHandler } from '../src/server/express/agent_card_handler.js';
 import { jsonRpcHandler } from '../src/server/express/json_rpc_handler.js';
 import { restHandler } from '../src/server/express/rest_handler.js';
 import { ClientFactory, ClientFactoryOptions } from '../src/client/factory.js';
-import type { Client } from '../src/client/multitransport-client.js';
+import { Client } from '../src/client/multitransport-client.js';
+import { JsonRpcTransport } from '../src/client/transports/json_rpc_transport.js';
+import { RestTransport } from '../src/client/transports/rest_transport.js';
 import { Server } from 'http';
 import { AddressInfo } from 'net';
 import { UserBuilder } from '../src/server/express/common.js';
 import { A2AService, grpcService } from '../src/server/grpc/index.js';
-import { GrpcTransportFactory } from '../src/client/transports/grpc/grpc_transport.js';
+import {
+  GrpcTransport,
+  GrpcTransportFactory,
+} from '../src/client/transports/grpc/grpc_transport.js';
 import { ServiceParameters, withA2AVersion } from '../src/client/service-parameters.js';
 
 class TestAgentExecutor implements AgentExecutor {
@@ -389,6 +395,96 @@ describe('Client E2E tests', () => {
             )
           );
         });
+
+        it.each(['1.1', '1.0'])(
+          'should report a message another request adds to the task to a %s subscriber',
+          async (version) => {
+            agentCard.supportedInterfaces![0].protocolVersion = '1.1';
+            let release!: () => void;
+            const released = new Promise<void>((resolve) => (release = resolve));
+            agentExecutor.execute = async (rc: RequestContext, bus: ExecutionEventBus) => {
+              const status = (state: TaskState) =>
+                AgentEvent.statusUpdate({
+                  taskId: rc.taskId,
+                  contextId: rc.contextId,
+                  status: { state, timestamp: undefined, message: undefined },
+                  metadata: {},
+                });
+              if (rc.task) {
+                bus.publish(status(TaskState.TASK_STATE_COMPLETED));
+                release();
+                return;
+              }
+              bus.publish(
+                AgentEvent.task({
+                  id: rc.taskId,
+                  contextId: rc.contextId,
+                  status: {
+                    state: TaskState.TASK_STATE_WORKING,
+                    timestamp: undefined,
+                    message: undefined,
+                  },
+                  artifacts: [],
+                  history: [],
+                  metadata: {},
+                })
+              );
+              await released;
+            };
+            // The factory negotiates down to this SDK's default version, so build the
+            // client from a transport created at the version under test.
+            const iface = agentCard.supportedInterfaces![0];
+            const transport =
+              transportConfig.name === 'GRPC'
+                ? new GrpcTransport({ endpoint: iface.url, protocolVersion: version })
+                : transportConfig.name === 'REST'
+                  ? new RestTransport({ endpoint: iface.url, protocolVersion: version })
+                  : new JsonRpcTransport({ endpoint: iface.url, protocolVersion: version });
+            const client = new Client(transport, agentCard);
+            const task = (await client.sendMessage({
+              tenant: '',
+              message: createTestMessage('start', 'start'),
+              configuration: { returnImmediately: true } as never,
+              metadata: {},
+            })) as Task;
+
+            const subscription = client.resubscribeTask({ id: task.id, tenant: '' });
+            const snapshot = await subscription.next();
+            expect((snapshot.value as StreamResponse).payload?.$case).toBe('task');
+            await client.sendMessage({
+              tenant: '',
+              message: {
+                ...createTestMessage('more', 'more input'),
+                taskId: task.id,
+                contextId: task.contextId,
+              },
+              configuration: { returnImmediately: true } as never,
+              metadata: {},
+            });
+            const rest: StreamResponse[] = [];
+            for await (const event of subscription) {
+              rest.push(event);
+            }
+
+            const kinds = rest.map((event) => event.payload?.$case);
+            if (version === '1.0') {
+              expect(kinds).toEqual(['statusUpdate']);
+              return;
+            }
+            expect(kinds).toEqual(['messageUpdate', 'statusUpdate']);
+            const update = rest[0].payload!.value as TaskMessageUpdateEvent;
+            expect(update).toMatchObject({
+              taskId: task.id,
+              contextId: task.contextId,
+              generation: (task.generation ?? 0) + 1,
+            });
+            expect(update.message?.messageId).toBe('more');
+            expect(update.message?.parts[0].content).toEqual({
+              $case: 'text',
+              value: 'more input',
+            });
+          }
+        );
 
         it('should fallback to non-streaming sendMessage if agent does not support streaming', async () => {
           agentCard.capabilities.streaming = false;

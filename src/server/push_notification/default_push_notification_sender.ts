@@ -1,6 +1,6 @@
 import { TaskPushNotificationConfig, StreamResponse, Task } from '../../index.js';
 import { A2A_LEGACY_PROTOCOL_VERSION, ProtocolVersion } from '../../constants.js';
-import { majorMinor } from '../../version_utils.js';
+import { acceptsMessageUpdates, majorMinor } from '../../version_utils.js';
 import { ServerCallContext } from '../context.js';
 import { PushNotificationSender } from './push_notification_sender.js';
 import { PushNotificationStore, StoredPushNotificationConfig } from './push_notification_store.js';
@@ -99,19 +99,24 @@ export class DefaultPushNotificationSender implements PushNotificationSender {
       return;
     }
 
-    const storedConfigs = await this._loadStoredConfigs(taskId, context);
-    if (!storedConfigs || storedConfigs.length === 0) {
-      return;
-    }
-
     const lastPromise = this.notificationChain.get(taskId) ?? Promise.resolve();
     // Chain promises so notifications for the same task are sent
     // sequentially; once resolved the GC can clean them up so memory
     // doesn't grow linearly with the number of notifications sent.
+    // Configs load inside the chain, so a slow load can't let a later
+    // notification overtake this one.
     const newPromise = lastPromise
       .catch(() => {})
       .then(async () => {
+        const storedConfigs = await this._loadStoredConfigs(taskId, context);
         const dispatches = storedConfigs.map(async (storedConfig) => {
+          // TaskMessageUpdateEvent exists from A2A 1.1; older configs don't get it.
+          if (
+            streamResponse.payload?.$case === 'messageUpdate' &&
+            !acceptsMessageUpdates(this._deliveryVersion(storedConfig))
+          ) {
+            return;
+          }
           try {
             await this._dispatchNotification(streamResponse, storedConfig, taskId, task);
           } catch (error) {
@@ -182,6 +187,18 @@ export class DefaultPushNotificationSender implements PushNotificationSender {
     const plain = await this.pushNotificationStore.load(taskId, context);
     const fallbackVersion = context.requestedVersion || A2A_LEGACY_PROTOCOL_VERSION;
     return plain.map((config) => ({ config, wireVersion: fallbackVersion }));
+  }
+
+  /**
+   * The A2A version a config is delivered at: its `protocolVersion`, else the
+   * version of the request that created it. A store without
+   * `loadWithMetadata` doesn't keep that version, so only `protocolVersion` counts.
+   */
+  private _deliveryVersion(storedConfig: StoredPushNotificationConfig): string {
+    if (storedConfig.config.protocolVersion) {
+      return storedConfig.config.protocolVersion;
+    }
+    return this.pushNotificationStore.loadWithMetadata ? storedConfig.wireVersion : '';
   }
 
   /**

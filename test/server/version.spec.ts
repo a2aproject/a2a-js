@@ -3,7 +3,7 @@ import { validateVersion, getSupportedVersions } from '../../src/server/version.
 import { VersionNotSupportedError } from '../../src/errors/index.js';
 import { AgentCard } from '../../src/index.js';
 import { ServerCallContext } from '../../src/server/context.js';
-import { negotiateVersion } from '../../src/version_utils.js';
+import { acceptsMessageUpdates, negotiateVersion } from '../../src/version_utils.js';
 
 function createAgentCard(
   interfaces: Array<{ protocolBinding: string; protocolVersion: string }> = []
@@ -234,6 +234,22 @@ describe('negotiateVersion', () => {
     { declared: undefined as unknown as string, client: '1.1', expected: undefined },
   ])('interface $declared, client $client → $expected', ({ declared, client, expected }) => {
     expect(negotiateVersion(declared, client)).toBe(expected);
+  });
+});
+
+describe('acceptsMessageUpdates', () => {
+  it.each([
+    { version: '1.1', expected: true },
+    { version: '1.1.3', expected: true },
+    { version: '1.2', expected: true },
+    { version: '2.0', expected: true },
+    { version: '1.0', expected: false },
+    { version: '0.3', expected: false },
+    { version: '', expected: false },
+    { version: undefined, expected: false },
+    { version: 'latest', expected: false },
+  ])('$version → $expected', ({ version, expected }) => {
+    expect(acceptsMessageUpdates(version)).toBe(expected);
   });
 });
 
