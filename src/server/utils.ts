@@ -184,3 +184,29 @@ export class ScopedStore<T> {
     return ownerBucket;
   }
 }
+
+/**
+ * Applies `historyLength` and `timelineLength` semantics (§3.2.4):
+ * - undefined: return all entries
+ * - 0: omit the corresponding field
+ * - N > 0: return at most N most recent entries
+ */
+export function applyHistoryLengthSemantics(
+  task: Task,
+  params: { historyLength?: number; timelineLength?: number }
+): void {
+  if (params.historyLength !== undefined) {
+    if (params.historyLength <= 0) {
+      task.history = [];
+    } else {
+      task.history = (task.history ?? []).slice(-params.historyLength);
+    }
+  }
+  if (params.timelineLength !== undefined) {
+    if (params.timelineLength <= 0) {
+      delete task.timeline;
+    } else if (task.timeline !== undefined) {
+      task.timeline = task.timeline.slice(-params.timelineLength);
+    }
+  }
+}
