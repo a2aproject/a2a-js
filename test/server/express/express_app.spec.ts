@@ -30,6 +30,7 @@ import { A2ARequestHandler } from '../../../src/server/request_handler/a2a_reque
 import { JsonRpcTransportHandler } from '../../../src/server/transports/jsonrpc/jsonrpc_transport_handler.js';
 import { LegacyJsonRpcTransportHandler } from '../../../src/compat/v0_3/server/index.js';
 import { AgentCard } from '../../../src/index.js';
+import { AgentCard as ProtoAgentCard } from '../../../src/types/index.js';
 import { JSONRPCErrorResponse } from '../../../src/core.js';
 import { AGENT_CARD_PATH, HTTP_EXTENSION_HEADER } from '../../../src/constants.js';
 import { A2A_ERROR_CODE, A2AError, RequestMalformedError } from '../../../src/errors/index.js';
@@ -188,7 +189,7 @@ describe('A2AExpressApp', () => {
     it('should return agent card on GET /.well-known/agent-card.json', async () => {
       const response = await request(expressApp).get(`/${AGENT_CARD_PATH}`).expect(200);
 
-      assert.deepEqual(response.body, testAgentCard);
+      assert.deepEqual(response.body, ProtoAgentCard.toJSON(testAgentCard));
       expect(mockRequestHandler.getAgentCard as Mock).toHaveBeenCalledTimes(1);
     });
 
@@ -199,7 +200,7 @@ describe('A2AExpressApp', () => {
 
       const response = await request(customExpressApp).get(`/${customPath}`).expect(200);
 
-      assert.deepEqual(response.body, testAgentCard);
+      assert.deepEqual(response.body, ProtoAgentCard.toJSON(testAgentCard));
     });
 
     it('should handle errors when getting agent card', async () => {
