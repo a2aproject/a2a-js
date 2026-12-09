@@ -29,15 +29,42 @@ export interface AgentCardResolver {
   normalizeAgentCard?(card: unknown): AgentCard;
 }
 
+/**
+ * Joins `baseUrl` and the relative card `path`.
+ *
+ * `new URL(relative, base)` resolves against the base's *directory*, which
+ * silently drops the last segment of a base URL that has a path:
+ * `new URL('.well-known/agent-card.json', 'https://host/agents/movie-agent')`
+ * yields `https://host/agents/.well-known/agent-card.json` - neither the
+ * card of that agent nor the one at the domain root. Giving the base URL a
+ * trailing slash first keeps all of it. An empty path means the base URL is
+ * already the card URL, so it is left untouched rather than gaining a slash.
+ */
+function resolveAgentCardUrl(baseUrl: string, path: string): URL {
+  const base = new URL(baseUrl);
+  if (path !== '' && !base.pathname.endsWith('/')) {
+    base.pathname += '/';
+  }
+  return new URL(path, base);
+}
+
 export class DefaultAgentCardResolver implements AgentCardResolver {
   constructor(public readonly options?: AgentCardResolverOptions) {}
 
   /**
    * Fetches the agent card. Path is selected in this order:
-   * `path` parameter → `options.path` → `/.well-known/agent-card.json`.
+   * `path` parameter → `options.path` → `.well-known/agent-card.json`.
+   *
+   * The path is resolved against the whole of `baseUrl`, so an agent
+   * hosted under a prefix (`https://host/agents/movie-agent`) serves its
+   * card from that prefix. This matches the Python SDK, which joins the
+   * two as `base_url.rstrip('/') + '/' + path.lstrip('/')`.
    */
   async resolve(baseUrl: string, path?: string): Promise<AgentCard> {
-    const agentCardUrl = new URL(path ?? this.options?.path ?? AGENT_CARD_PATH, baseUrl);
+    const agentCardUrl = resolveAgentCardUrl(
+      baseUrl,
+      path ?? this.options?.path ?? AGENT_CARD_PATH
+    );
     const response = await this.fetchImpl(agentCardUrl, {
       headers: { [A2A_VERSION_HEADER]: A2A_PROTOCOL_VERSION },
     });

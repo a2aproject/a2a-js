@@ -113,10 +113,47 @@ describe('DefaultAgentCardResolver', () => {
       path: '',
       expected: 'https://example.com/.well-known/agent-card.json',
     },
+    // An agent hosted under a path prefix keeps the whole of its base URL:
+    // the relative path must not be resolved against the base's parent.
+    {
+      baseUrl: 'https://example.com/agents/movie-agent',
+      path: undefined,
+      expected: 'https://example.com/agents/movie-agent/.well-known/agent-card.json',
+    },
+    {
+      baseUrl: 'https://example.com/agents/movie-agent/',
+      path: undefined,
+      expected: 'https://example.com/agents/movie-agent/.well-known/agent-card.json',
+    },
+    {
+      baseUrl: 'https://example.com/agents/movie-agent',
+      path: 'a2a/my-agent-card.json',
+      expected: 'https://example.com/agents/movie-agent/a2a/my-agent-card.json',
+    },
+    // A query string on the base URL is not part of the path, so it plays no
+    // part in resolving the card path.
+    {
+      baseUrl: 'https://example.com/agents/movie-agent?tenant=acme',
+      path: undefined,
+      expected: 'https://example.com/agents/movie-agent/.well-known/agent-card.json',
+    },
+    // An absolute path stays anchored at the root, as URL resolution requires.
+    {
+      baseUrl: 'https://example.com/agents/movie-agent',
+      path: '/my-agent-card.json',
+      expected: 'https://example.com/my-agent-card.json',
+    },
+    // An empty path means the base URL is already the card URL; it must not
+    // pick up a trailing slash.
+    {
+      baseUrl: 'https://example.com/agents/movie-agent/card.json',
+      path: '',
+      expected: 'https://example.com/agents/movie-agent/card.json',
+    },
   ];
 
   pathTests.forEach((test) => {
-    it(`should use custom path "${test.path}" from config`, async () => {
+    it(`should use custom path "${test.path}" from config for base "${test.baseUrl}"`, async () => {
       const resolver = new DefaultAgentCardResolver({
         fetchImpl: mockFetch,
         path: test.path,
@@ -138,7 +175,7 @@ describe('DefaultAgentCardResolver', () => {
       );
     });
 
-    it(`should use custom path "${test.path}" from parameter`, async () => {
+    it(`should use custom path "${test.path}" from parameter for base "${test.baseUrl}"`, async () => {
       const resolver = new DefaultAgentCardResolver({
         fetchImpl: mockFetch,
       });
