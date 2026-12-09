@@ -9,6 +9,7 @@ import {
   GetTaskPushNotificationConfigRequest,
   ListTaskPushNotificationConfigsRequest,
   SendMessageRequest,
+  TaskMessageUpdateEvent,
   TaskPushNotificationConfig,
 } from '../../../src/types/pb/a2a.js';
 import { RequestOptions } from '../../../src/client/multitransport-client.js';
@@ -176,6 +177,50 @@ describe('JsonRpcTransport', () => {
       await expect(stream.next()).rejects.toThrow(
         `Invalid JSON-RPC response for SSE event: expected 'jsonrpc' to be exactly '2.0', got ${received}.`
       );
+    });
+  });
+
+  describe('stream payloads', () => {
+    it('parses a messageUpdate event on a subscription stream', async () => {
+      mockFetch.mockImplementation(async (_url, init) => {
+        const { id } = JSON.parse(init!.body as string);
+        const results = [
+          {
+            task: {
+              id: 't-1',
+              contextId: 'c-1',
+              status: { state: 'TASK_STATE_WORKING' },
+              generation: '2',
+            },
+          },
+          {
+            messageUpdate: {
+              taskId: 't-1',
+              contextId: 'c-1',
+              message: { messageId: 'm-1', role: 'ROLE_USER', parts: [{ text: 'more input' }] },
+              generation: '3',
+            },
+          },
+        ];
+        const body = results
+          .map((result) => `data: ${JSON.stringify({ jsonrpc: '2.0', id, result })}\n\n`)
+          .join('');
+        return new Response(body, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      });
+
+      const events = [];
+      for await (const event of transport.resubscribeTask({ id: 't-1', tenant: '' })) {
+        events.push(event);
+      }
+
+      expect(events.map((event) => event.payload?.$case)).toEqual(['task', 'messageUpdate']);
+      const update = events[1].payload!.value as TaskMessageUpdateEvent;
+      expect(update).toMatchObject({ taskId: 't-1', contextId: 'c-1', generation: 3 });
+      expect(update.message?.role).toBe(Role.ROLE_USER);
+      expect(update.message?.parts[0].content).toEqual({ $case: 'text', value: 'more input' });
     });
   });
 
