@@ -25,6 +25,7 @@ import {
 import {
   AgentCard,
   ListTaskPushNotificationConfigsResponse,
+  TaskMessageUpdateEvent,
   TaskState,
   TaskPushNotificationConfig,
 } from '../../../src/types/index.js';
@@ -528,6 +529,45 @@ describe('RestTransport', () => {
         expect(url).to.equal(`${endpoint}/tasks/${taskId}/pushNotificationConfigs/${configId}`);
         expect(options?.method).to.equal('DELETE');
       });
+    });
+  });
+
+  describe('stream payloads', () => {
+    it('parses a messageUpdate event on a subscription stream', async () => {
+      const frames = [
+        {
+          task: {
+            id: 't-1',
+            contextId: 'c-1',
+            status: { state: 'TASK_STATE_WORKING' },
+            generation: '2',
+          },
+        },
+        {
+          messageUpdate: {
+            taskId: 't-1',
+            contextId: 'c-1',
+            message: { messageId: 'm-1', role: 'ROLE_USER', parts: [{ text: 'more input' }] },
+            generation: '3',
+          },
+        },
+      ];
+      mockFetch.mockResolvedValue(
+        new Response(frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join(''), {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        })
+      );
+
+      const events = [];
+      for await (const event of transport.resubscribeTask({ id: 't-1', tenant: '' })) {
+        events.push(event);
+      }
+
+      expect(events.map((event) => event.payload?.$case)).toEqual(['task', 'messageUpdate']);
+      const update = events[1].payload!.value as TaskMessageUpdateEvent;
+      expect(update).toMatchObject({ taskId: 't-1', contextId: 'c-1', generation: 3 });
+      expect(update.message?.parts[0].content).toEqual({ $case: 'text', value: 'more input' });
     });
   });
 
