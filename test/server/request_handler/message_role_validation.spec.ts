@@ -1,14 +1,11 @@
 import { describe, it, beforeEach, afterEach, expect, vi } from 'vitest';
-import express from 'express';
-import request from 'supertest';
-
 import {
   AgentEvent,
   DefaultRequestHandler,
   InMemoryTaskStore,
+  JsonRpcTransportHandler,
   TaskStore,
 } from '../../../src/server/index.js';
-import { jsonRpcHandler, UserBuilder } from '../../../src/server/express/index.js';
 import { AgentCard, Role, SendMessageRequest, Task, TaskState } from '../../../src/types/pb/a2a.js';
 import { A2A_ERROR_CODE, RequestMalformedError } from '../../../src/errors/index.js';
 import { DefaultExecutionEventBusManager } from '../../../src/server/events/execution_event_bus_manager.js';
@@ -129,15 +126,8 @@ describe('DefaultRequestHandler client message role validation', () => {
     expect(mockExecutor.execute).not.toHaveBeenCalled();
   });
 
-  it('rejects non-ROLE_USER messages over Express JSON-RPC with INVALID_PARAMS (-32602)', async () => {
-    const app = express();
-    app.use(
-      '/',
-      jsonRpcHandler({
-        requestHandler: handler,
-        userBuilder: UserBuilder.noAuthentication,
-      })
-    );
+  it('rejects non-ROLE_USER messages over JSON-RPC transport with INVALID_PARAMS (-32602)', async () => {
+    const transportHandler = new JsonRpcTransportHandler(handler);
 
     for (const rolePayload of [
       { role: 'ROLE_AGENT' },
@@ -145,10 +135,8 @@ describe('DefaultRequestHandler client message role validation', () => {
       { role: 'INVALID_ROLE' },
       {},
     ]) {
-      const response = await request(app)
-        .post('/')
-        .set('A2A-Version', '1.0')
-        .send({
+      const response = await transportHandler.handle(
+        {
           jsonrpc: '2.0',
           id: 71,
           method: 'SendMessage',
@@ -159,12 +147,15 @@ describe('DefaultRequestHandler client message role validation', () => {
               parts: [{ text: 'caller supplied text' }],
             },
           },
-        })
-        .expect(200);
+        },
+        new ServerCallContext()
+      );
 
-      expect(response.body.id).toBe(71);
-      expect(response.body.error).toBeDefined();
-      expect(response.body.error.code).toBe(A2A_ERROR_CODE.INVALID_PARAMS);
+      expect(Symbol.asyncIterator in Object(response)).toBe(false);
+      const rpcResponse = response as { id?: unknown; error?: { code: number } };
+      expect(rpcResponse.id).toBe(71);
+      expect(rpcResponse.error).toBeDefined();
+      expect(rpcResponse.error?.code).toBe(A2A_ERROR_CODE.INVALID_PARAMS);
     }
 
     expect(mockExecutor.execute).not.toHaveBeenCalled();
