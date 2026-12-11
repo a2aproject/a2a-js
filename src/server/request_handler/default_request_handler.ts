@@ -58,6 +58,7 @@ import { DEFAULT_PAGE_SIZE } from '../../constants.js';
 import {
   applyHistoryLengthSemantics,
   AUTH_REQUIRED_STATE_LIST,
+  INPUT_REQUIRED_STATE_LIST,
   INTERRUPTED_STATE_LIST,
   TERMINAL_STATE_LIST,
   VALID_TASK_STATE_LIST,
@@ -392,7 +393,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
       onProcessingError?: (error: unknown) => void;
       /**
        * Fires (at most once) the first time the queue yields a
-       * `statusUpdate` whose state is in
+       * `statusUpdate` or `task` event whose state is in
        * {@link AUTH_REQUIRED_STATE_LIST}. The callback receives a deep
        * snapshot of the current Task. The drain loop continues
        * iterating after invocation so the agent can resume publishing
@@ -433,7 +434,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
         if (
           options?.authRequiredSnapshotResolver &&
           !authRequiredSnapshotSent &&
-          event.kind === 'statusUpdate' &&
+          (event.kind === 'statusUpdate' || event.kind === 'task') &&
           event.data.status &&
           AUTH_REQUIRED_STATE_LIST.includes(event.data.status.state)
         ) {
@@ -525,7 +526,8 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     taskId: string,
     eventBus: ExecutionEventBus,
     requestContext: RequestContext,
-    finalMessageForAgent: Message
+    finalMessageForAgent: Message,
+    eventQueue: ExecutionEventQueue
   ): void {
     // Track the last task state on the bus directly: the consumer loop
     // that drains into `ResultManager` runs in a separate microtask, so
@@ -589,7 +591,9 @@ export class DefaultRequestHandler implements A2ARequestHandler {
         // Close the bus for terminal tasks; keep it alive for
         // INPUT_REQUIRED / AUTH_REQUIRED so follow-up sends and
         // resubscribers can still attach.
-        this._settleBus(taskId, eventBus, stateTracker(), requestContext.context);
+        const lastState = stateTracker();
+        stopQueueOnInputRequired(eventQueue, lastState);
+        this._settleBus(taskId, eventBus, lastState, requestContext.context);
       });
   }
 
@@ -635,7 +639,8 @@ export class DefaultRequestHandler implements A2ARequestHandler {
   private _runStreamExecutor(
     taskId: string,
     eventBus: ExecutionEventBus,
-    requestContext: RequestContext
+    requestContext: RequestContext,
+    eventQueue: ExecutionEventQueue
   ): void {
     const finalMessageForAgent = requestContext.userMessage;
     const snapshotTracker = trackLatestTaskAndState(eventBus);
@@ -723,7 +728,9 @@ export class DefaultRequestHandler implements A2ARequestHandler {
         eventBus.publish(AgentEvent.statusUpdate(errorTaskStatus));
       })
       .finally(() => {
-        this._settleBus(taskId, eventBus, snapshotTracker().state, requestContext.context);
+        const lastState = snapshotTracker().state;
+        stopQueueOnInputRequired(eventQueue, lastState);
+        this._settleBus(taskId, eventBus, lastState, requestContext.context);
       });
   }
 
@@ -788,7 +795,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
         // executor's lifecycle, not the consumer's, so a `tasks/resubscribe`
         // arriving after the consumer settles can still find the bus while
         // the executor is still publishing.
-        this._runExecutor(taskId, eventBus, requestContext, finalMessageForAgent);
+        this._runExecutor(taskId, eventBus, requestContext, finalMessageForAgent, eventQueue);
         pending
           .then(() => {
             const finalResult = resultManager.getFinalResult();
@@ -825,7 +832,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
             onProcessingError: recordError,
           })
         );
-        this._runExecutor(taskId, eventBus, requestContext, finalMessageForAgent);
+        this._runExecutor(taskId, eventBus, requestContext, finalMessageForAgent, eventQueue);
       });
     }
   }
@@ -920,7 +927,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     // executor's lifecycle, not the consumer's, so a client that
     // disconnects this stream early can still attach via
     // `tasks/resubscribe` while the executor keeps running.
-    this._runStreamExecutor(taskId, eventBus, requestContext);
+    this._runStreamExecutor(taskId, eventBus, requestContext, eventQueue);
 
     try {
       for await (const streamResponse of deliveryBuffer.items()) {
@@ -1406,6 +1413,22 @@ export class DefaultRequestHandler implements A2ARequestHandler {
 }
 
 export type ExtendedAgentCardProvider = (context: ServerCallContext) => Promise<AgentCard>;
+
+/**
+ * Stops only this request's queue when the executor settles in INPUT_REQUIRED.
+ * Status updates already terminate `ExecutionEventQueue.events()`, whereas a
+ * `Task` event cannot terminate the queue inline without cutting off follow-up
+ * turns that republish the loaded task before emitting `WORKING`. Already
+ * queued events still drain while the underlying bus stays registered.
+ */
+function stopQueueOnInputRequired(
+  eventQueue: ExecutionEventQueue,
+  lastState: TaskState | undefined
+): void {
+  if (lastState !== undefined && INPUT_REQUIRED_STATE_LIST.includes(lastState)) {
+    eventQueue.stop();
+  }
+}
 
 /**
  * Subscribes a lightweight listener on `bus` that records the most-recent
