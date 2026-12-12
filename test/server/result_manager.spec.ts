@@ -602,6 +602,41 @@ describe('ResultManager.processEvent("task")', () => {
     // The artifact's own metadata is persisted 1:1, not merged into the task.
     expect(saved!.artifacts![0].metadata).toEqual({ artifactOnly: 'value' });
   });
+
+  it('keeps extension URIs from appended artifact chunks in first-seen order', async () => {
+    const rm = new ResultManager(store, context);
+    const task = createTask('task-extensions', 'ctx-1');
+    await rm.processEvent(AgentEvent.task(task));
+
+    const update = (text: string, append: boolean, extensions: string[] = []) =>
+      rm.processEvent(
+        AgentEvent.artifactUpdate({
+          taskId: task.id,
+          contextId: task.contextId,
+          artifact: { ...createArtifact('art-1', text), extensions },
+          append,
+          lastChunk: false,
+          metadata: {},
+        })
+      );
+    const storedExtensions = async () =>
+      (await store.load(task.id, context))?.artifacts?.[0].extensions;
+    const source = 'urn:example:source';
+    const annotations = 'urn:example:annotations';
+
+    await update('first', false, [source]);
+    const delta = await update('second', true, [annotations, source, annotations]);
+    expect(delta.kind === 'artifactUpdate' && delta.data.artifact?.extensions).toEqual([
+      annotations,
+      source,
+      annotations,
+    ]);
+    await update('third', true);
+    expect(await storedExtensions()).toEqual([source, annotations]);
+
+    await update('replacement', false, [annotations]);
+    expect(await storedExtensions()).toEqual([annotations]);
+  });
 });
 
 describe('concurrent ResultManagers on the same taskId', () => {
