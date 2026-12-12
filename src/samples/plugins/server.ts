@@ -56,8 +56,8 @@ const agentCard: AgentCard = {
   capabilities: { streaming: true, pushNotifications: false, extensions: [] },
   securitySchemes: {},
   securityRequirements: [],
-  defaultInputModes: ['text'],
-  defaultOutputModes: ['text'],
+  defaultInputModes: ['text/plain'],
+  defaultOutputModes: ['text/plain'],
   skills: [
     {
       id: 'greet',
@@ -65,8 +65,8 @@ const agentCard: AgentCard = {
       description: 'Responds with a greeting.',
       tags: ['sample', 'plugins'],
       examples: ['hi'],
-      inputModes: ['text'],
-      outputModes: ['text'],
+      inputModes: ['text/plain'],
+      outputModes: ['text/plain'],
       securityRequirements: [],
     },
   ],

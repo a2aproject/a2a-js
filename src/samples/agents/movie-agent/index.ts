@@ -330,8 +330,8 @@ const movieAgentCard: AgentCard = {
   },
   securitySchemes: {}, // Or define actual security schemes if any
   securityRequirements: [],
-  defaultInputModes: ['text'],
-  defaultOutputModes: ['text', 'task-status'], // task-status is a common output mode
+  defaultInputModes: ['text/plain'],
+  defaultOutputModes: ['text/plain'],
   skills: [
     {
       id: 'general_movie_chat',
@@ -346,8 +346,8 @@ const movieAgentCard: AgentCard = {
         'Find action movies starring Keanu Reeves',
         'Which came out first, Jurassic Park or Terminator 2?',
       ],
-      inputModes: ['text'], // Explicitly defining for skill
-      outputModes: ['text', 'task-status'], // Explicitly defining for skill
+      inputModes: ['text/plain'], // Explicitly defining for skill
+      outputModes: ['text/plain'], // Explicitly defining for skill
       securityRequirements: [],
     },
   ],

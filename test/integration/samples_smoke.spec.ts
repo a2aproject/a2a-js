@@ -127,6 +127,16 @@ describe('samples smoke: multi-transport-agent + cli', () => {
     agent?.kill();
   });
 
+  it('advertises plain text at both the agent and skill levels', async () => {
+    const response = await fetch(`${baseUrl}/.well-known/agent-card.json`);
+    expect(response.ok).toBe(true);
+    expect(await response.json()).toMatchObject({
+      defaultInputModes: ['text/plain'],
+      defaultOutputModes: ['text/plain'],
+      skills: [{ inputModes: ['text/plain'], outputModes: ['text/plain'] }],
+    });
+  });
+
   describe.each(TRANSPORTS)('transport %s', (transport) => {
     it('round-trips a greeting', async () => {
       const output = await driveCli(

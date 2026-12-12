@@ -41,8 +41,8 @@ export const databaseAgentCard: AgentCard = {
   },
   securitySchemes: {},
   securityRequirements: [],
-  defaultInputModes: ['text'],
-  defaultOutputModes: ['text', 'task-status'],
+  defaultInputModes: ['text/plain'],
+  defaultOutputModes: ['text/plain'],
   skills: [
     {
       id: 'database_agent_demo',
@@ -50,8 +50,8 @@ export const databaseAgentCard: AgentCard = {
       description: 'Processes a task and persists state in SQLite across server restarts.',
       tags: ['database', 'sqlite', 'persistence', 'task-store', 'push-notifications'],
       examples: ['hello', 'run task', 'test persistence'],
-      inputModes: ['text'],
-      outputModes: ['text', 'task-status'],
+      inputModes: ['text/plain'],
+      outputModes: ['text/plain'],
       securityRequirements: [],
     },
   ],
