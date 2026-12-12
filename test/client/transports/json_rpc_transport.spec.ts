@@ -3,12 +3,11 @@ import {
   JsonRpcTransportFactory,
 } from '../../../src/client/transports/json_rpc_transport.js';
 import { describe, it, beforeEach, expect, vi, type Mock } from 'vitest';
-import { Role } from '../../../src/index.js';
+import { Role, SendMessageRequest } from '../../../src/index.js';
 import {
   type AgentCard,
   GetTaskPushNotificationConfigRequest,
   ListTaskPushNotificationConfigsRequest,
-  SendMessageRequest,
   TaskPushNotificationConfig,
 } from '../../../src/types/pb/a2a.js';
 import { RequestOptions } from '../../../src/client/multitransport-client.js';
@@ -176,6 +175,74 @@ describe('JsonRpcTransport', () => {
       await expect(stream.next()).rejects.toThrow(
         `Invalid JSON-RPC response for SSE event: expected 'jsonrpc' to be exactly '2.0', got ${received}.`
       );
+    });
+  });
+
+  describe('SSE task identity', () => {
+    const request = SendMessageRequest.fromJSON({
+      message: { messageId: 'test-msg-1', role: 'ROLE_USER', parts: [{ text: 'Hello' }] },
+    });
+
+    function mockEvents(...results: unknown[]) {
+      mockFetch.mockImplementation(async (_url, init) => {
+        const { id } = JSON.parse(init!.body as string);
+        const frames = results.map(
+          (result) => `data: ${JSON.stringify({ jsonrpc: '2.0', id, result })}\n\n`
+        );
+        return new Response(frames.join(''), {
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      });
+    }
+
+    it.each([
+      ['Task.id', { task: { id: 42, contextId: 'ctx' } }],
+      ['Task.contextId', { task: { id: '42', context_id: 1 } }],
+      ['Message.taskId', { message: { taskId: 42, contextId: 'ctx' } }],
+      [
+        'Message.contextId',
+        { task: { id: '42', contextId: 'ctx', status: { message: { contextId: 1 } } } },
+      ],
+      ['TaskMessageUpdateEvent.taskId', { messageUpdate: { taskId: 42, contextId: 'ctx' } }],
+      ['TaskArtifactUpdateEvent.contextId', { artifact_update: { taskId: '42', context_id: 1 } }],
+    ])('rejects a numeric %s before yielding the event', async (field, result) => {
+      mockEvents(result);
+
+      await expect(transport.sendMessageStream(request).next()).rejects.toThrow(
+        `${field} must be a string`
+      );
+    });
+
+    it('rejects a numeric status update even after yielding the matching string task ID', async () => {
+      mockEvents(
+        { task: { id: '42', contextId: 'ctx' } },
+        { statusUpdate: { task_id: 42, contextId: 'ctx' } }
+      );
+      const stream = transport.sendMessageStream(request);
+
+      await expect(stream.next()).resolves.toMatchObject({
+        done: false,
+        value: { payload: { $case: 'task', value: { id: '42', contextId: 'ctx' } } },
+      });
+      await expect(stream.next()).rejects.toThrow('TaskStatusUpdateEvent.taskId must be a string');
+    });
+
+    it('accepts string aliases and a message without a task association', async () => {
+      mockEvents(
+        { message: { messageId: 'reply' } },
+        { status_update: { task_id: '42', contextId: null, context_id: 'ctx' } }
+      );
+      const stream = transport.sendMessageStream(request);
+
+      await expect(stream.next()).resolves.toMatchObject({
+        done: false,
+        value: { payload: { $case: 'message', value: { taskId: '', contextId: '' } } },
+      });
+      await expect(stream.next()).resolves.toMatchObject({
+        done: false,
+        value: { payload: { $case: 'statusUpdate', value: { taskId: '42', contextId: 'ctx' } } },
+      });
+      await expect(stream.next()).resolves.toMatchObject({ done: true });
     });
   });
 
