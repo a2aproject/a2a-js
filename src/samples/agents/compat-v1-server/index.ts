@@ -114,8 +114,8 @@ const compatServerCard: AgentCard = {
   },
   securitySchemes: {},
   securityRequirements: [],
-  defaultInputModes: ['text'],
-  defaultOutputModes: ['text', 'task-status'],
+  defaultInputModes: ['text/plain'],
+  defaultOutputModes: ['text/plain'],
   skills: [
     {
       id: 'sample_agent',
@@ -126,8 +126,8 @@ const compatServerCard: AgentCard = {
         'completed events — enough to exercise the push notification path.',
       tags: ['sample', 'compat', 'v0.3', 'push-notification'],
       examples: ['hi', 'hello', 'how are you'],
-      inputModes: ['text'],
-      outputModes: ['text', 'task-status'],
+      inputModes: ['text/plain'],
+      outputModes: ['text/plain'],
       securityRequirements: [],
     },
   ],
