@@ -15,6 +15,7 @@ const PROFILES = {
   grpc: { platform: 'node', peers: ['@grpc/grpc-js', '@bufbuild/protobuf'] },
   express: { platform: 'node', peers: ['express'] },
   database: { platform: 'neutral', peers: ['kysely'] },
+  otel: { platform: 'neutral', peers: ['@opentelemetry/api'] },
 };
 
 const entryPointsByProfile = Object.fromEntries(Object.keys(PROFILES).map((name) => [name, []]));

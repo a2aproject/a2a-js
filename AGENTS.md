@@ -16,7 +16,7 @@ compatibility layer for v0.3 peers (see section 5 below).
 *   **Build System**: `tsup` (Outputs ESM and CJS)
 *   **Testing Framework**: `vitest`
 *   **Linting/Formatting**: `eslint`, `prettier`
-*   **Peer Dependencies** (all optional): `express` (Express integration), `@grpc/grpc-js` + `@bufbuild/protobuf` (gRPC), `kysely` + `pg` / `mysql2` / `better-sqlite3` (database stores and the `a2a-db` CLI)
+*   **Peer Dependencies** (all optional): `express` (Express integration), `@grpc/grpc-js` + `@bufbuild/protobuf` (gRPC), `kysely` + `pg` / `mysql2` / `better-sqlite3` (database stores and the `a2a-db` CLI), `@opentelemetry/api` (OpenTelemetry plugin)
 
 ## Architecture & Key Components
 
@@ -64,6 +64,7 @@ See `docs/persistent-stores.md` for the user guide.
 ### 4d. Plugins (`src/plugins/index.ts`)
 *   **`A2APlugin`**: One object with optional hooks for the client (`before`/`around`/`afterClientRequest`), server requests (`before`/`around`/`afterHandlerRun`), agent execution (`before`/`around`/`afterExecution`, `onExecutionEvent`), task writes (`onTaskEvent`) and push delivery (`beforePushSend`, `onPushSent`). Workers-safe (type-only imports).
 *   **Registration**: `DefaultRequestHandlerOptions.plugins` (server, execution, task, and push via the default sender), `ClientConfig.plugins`, `DefaultPushNotificationSenderOptions.plugins`.
+*   **`OpenTelemetryPlugin`** (`@a2a-js/sdk/plugins/otel`, peer `@opentelemetry/api`): reports client and server calls as spans following the A2A semantic conventions; on the server it enriches an active HTTP or gRPC server span instead of starting its own. Workers-safe.
 *   **`SequentialPluginManager`** / **`sequential()`**: Run plugins in order. Hook wiring lives next to each call site (`server_plugin_hooks.ts`, `plugin_agent_executor.ts`, `result_manager.ts`, `default_request_handler.ts` for the follow-up message write, `default_push_notification_sender.ts`, `multitransport-client.ts`); the shared call and stream runner is `src/plugins/run.ts`.
 
 See `docs/plugins.md` for the user guide.
@@ -117,4 +118,4 @@ The `src/samples` directory contains practical examples. Each subdirectory has i
 ## Development Conventions
 
 *   **Testing**: All new features should have accompanying unit tests in `test/` or alongside source files.
-*   **Exports**: The project uses specific export paths in `package.json` (`.`, `./client`, `./client/grpc`, `./server`, `./server/express`, `./server/grpc`, `./server/database`, `./plugins`, `./compat/v0_3`, `./compat/v0_3/server`, `./compat/v0_3/server/express`, `./compat/v0_3/server/grpc`, `./compat/v0_3/client`, `./compat/v0_3/client/grpc`). Ensure new components are exported from the correct entry point.
+*   **Exports**: The project uses specific export paths in `package.json` (`.`, `./client`, `./client/grpc`, `./server`, `./server/express`, `./server/grpc`, `./server/database`, `./plugins`, `./plugins/otel`, `./compat/v0_3`, `./compat/v0_3/server`, `./compat/v0_3/server/express`, `./compat/v0_3/server/grpc`, `./compat/v0_3/client`, `./compat/v0_3/client/grpc`). Ensure new components are exported from the correct entry point.
