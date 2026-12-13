@@ -132,6 +132,9 @@ export class DefaultRequestHandler implements A2ARequestHandler {
   private readonly validateInputModes: boolean;
   private readonly plugins: PluginManager;
   private readonly activeDrains = new WeakMap<ExecutionEventBus, ActivePersistenceDrain>();
+  // Number of `execute()` calls still running per bus. A bus kept alive for an
+  // interrupted task (INPUT_REQUIRED / AUTH_REQUIRED) has none.
+  private readonly runningExecutions = new WeakMap<ExecutionEventBus, number>();
 
   constructor(
     agentCard: AgentCard,
@@ -509,9 +512,17 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     requestContext: RequestContext,
     eventBus: ExecutionEventBus
   ): Promise<void> {
+    this.runningExecutions.set(eventBus, (this.runningExecutions.get(eventBus) ?? 0) + 1);
     return new Promise<void>((resolve) =>
       resolve(this.agentExecutor.execute(requestContext, eventBus))
-    );
+    ).finally(() => {
+      const running = (this.runningExecutions.get(eventBus) ?? 1) - 1;
+      if (running > 0) {
+        this.runningExecutions.set(eventBus, running);
+      } else {
+        this.runningExecutions.delete(eventBus);
+      }
+    });
   }
 
   /**
@@ -996,11 +1007,14 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     if (eventBus) {
       let activeDrain = this.activeDrains.get(eventBus);
       if (activeDrain) {
-        await this.agentExecutor.cancelTask(taskId, eventBus);
+        const canceledByServer = await this._requestExecutorCancel(task, eventBus);
         // Wait for the execution's existing persistence owner to finish saving
         // instead of attaching a second ResultManager that would re-apply
         // live `append: true` artifact updates.
         await activeDrain.wait();
+        if (canceledByServer) {
+          this._settleBus(taskId, eventBus, TaskState.TASK_STATE_CANCELED, context);
+        }
       } else {
         // Re-check persisted state in case an execution's active drain just
         // finished persisting a terminal transition before `_settleBus`
@@ -1028,13 +1042,17 @@ export class DefaultRequestHandler implements A2ARequestHandler {
             })
           ).handle;
         }
+        let canceledByServer: boolean;
         try {
-          await this.agentExecutor.cancelTask(taskId, eventBus);
+          canceledByServer = await this._requestExecutorCancel(refreshedTask, eventBus);
         } catch (error) {
           fallbackQueue?.stop();
           throw error;
         }
         await activeDrain.wait();
+        if (canceledByServer) {
+          this._settleBus(taskId, eventBus, TaskState.TASK_STATE_CANCELED, context);
+        }
       }
     } else {
       // Mark the task as cancelled directly. We do not wait for the
@@ -1044,34 +1062,8 @@ export class DefaultRequestHandler implements A2ARequestHandler {
       // terminal-state guard, so a concurrent status update (e.g.
       // COMPLETED published by a racing executor) cannot be clobbered by
       // the CANCELED write or vice versa.
-      const cancelMessage: Message = {
-        role: Role.ROLE_AGENT,
-        messageId: crypto.randomUUID(),
-        taskId: task.id,
-        contextId: task.contextId,
-        parts: [
-          {
-            content: { $case: 'text', value: 'Task cancellation requested by user.' },
-            mediaType: 'text/plain',
-            filename: '',
-            metadata: {},
-          },
-        ],
-        metadata: {},
-        extensions: [],
-        referenceTaskIds: [],
-      };
       await new ResultManager(this.taskStore, context, this.plugins).processEvent(
-        AgentEvent.statusUpdate({
-          taskId: task.id,
-          contextId: task.contextId,
-          status: {
-            state: TaskState.TASK_STATE_CANCELED,
-            message: cancelMessage,
-            timestamp: new Date().toISOString(),
-          },
-          metadata: {},
-        })
+        AgentEvent.statusUpdate(this._canceledStatusUpdate(task))
       );
     }
 
@@ -1083,6 +1075,71 @@ export class DefaultRequestHandler implements A2ARequestHandler {
       throw new TaskNotCancelableError(`Task not cancelable: ${params.id}`);
     }
     return latestTask;
+  }
+
+  /**
+   * Asks the executor to cancel `task` on `eventBus`. An executor whose
+   * `cancelTask` only flags the task for its running `execute()` loop
+   * publishes nothing when no `execute()` is running, which is the case for
+   * a bus kept alive for an interrupted (INPUT_REQUIRED / AUTH_REQUIRED)
+   * task. Nobody would ever end the drain then, so publish the CANCELED
+   * status here instead. Returns `true` if it did, in which case the caller
+   * settles the bus once the drain has persisted it.
+   */
+  private async _requestExecutorCancel(task: Task, eventBus: ExecutionEventBus): Promise<boolean> {
+    let terminalPublished = false;
+    const listener = (event: AgentExecutionEvent): void => {
+      const state =
+        event.kind === 'statusUpdate'
+          ? event.data.status?.state
+          : event.kind === 'task'
+            ? event.data.status?.state
+            : undefined;
+      if (state !== undefined && TERMINAL_STATE_LIST.includes(state)) {
+        terminalPublished = true;
+      }
+    };
+    eventBus.on('event', listener);
+    try {
+      await this.agentExecutor.cancelTask(task.id, eventBus);
+    } finally {
+      eventBus.off('event', listener);
+    }
+    if (terminalPublished || this.runningExecutions.has(eventBus)) {
+      return false;
+    }
+    eventBus.publish(AgentEvent.statusUpdate(this._canceledStatusUpdate(task)));
+    return true;
+  }
+
+  private _canceledStatusUpdate(task: Task): TaskStatusUpdateEvent {
+    const cancelMessage: Message = {
+      role: Role.ROLE_AGENT,
+      messageId: crypto.randomUUID(),
+      taskId: task.id,
+      contextId: task.contextId,
+      parts: [
+        {
+          content: { $case: 'text', value: 'Task cancellation requested by user.' },
+          mediaType: 'text/plain',
+          filename: '',
+          metadata: {},
+        },
+      ],
+      metadata: {},
+      extensions: [],
+      referenceTaskIds: [],
+    };
+    return {
+      taskId: task.id,
+      contextId: task.contextId,
+      status: {
+        state: TaskState.TASK_STATE_CANCELED,
+        message: cancelMessage,
+        timestamp: new Date().toISOString(),
+      },
+      metadata: {},
+    };
   }
 
   async createTaskPushNotificationConfig(
