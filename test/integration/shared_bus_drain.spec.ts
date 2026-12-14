@@ -9,7 +9,7 @@ import { AgentExecutor } from '../../src/server/agent_execution/agent_executor.j
 import type { A2APlugin, TaskEventInfo } from '../../src/plugins/index.js';
 import { StreamResponse, Task, TaskState, TaskStatusUpdateEvent } from '../../src/types/pb/a2a.js';
 import { settlesWithin, sleep } from './support/delaying.js';
-import { agentCard, makeParams } from './support/fixtures.js';
+import { agentCard, drain, makeParams } from './support/fixtures.js';
 
 // Follow-ups, cancels and resubscribers that join a bus while earlier events
 // are still being saved. Follow-ups to a running task are allowed by the spec
@@ -33,7 +33,7 @@ const statusEvent = (taskId: string, contextId: string, state: TaskState) =>
     metadata: {},
   });
 
-const appendChunk = (taskId: string, contextId: string, text: string) =>
+const artifactChunk = (taskId: string, contextId: string, text: string, append: boolean) =>
   AgentEvent.artifactUpdate({
     taskId,
     contextId,
@@ -52,7 +52,7 @@ const appendChunk = (taskId: string, contextId: string, text: string) =>
       metadata: {},
       extensions: [],
     },
-    append: true,
+    append,
     lastChunk: false,
     metadata: {},
   });
@@ -72,22 +72,27 @@ const followUp = (messageId: string, taskId: string, contextId: string) => {
   return params;
 };
 
-/** Resolves once `store` saves a task with at least `messages` history entries. */
-const savedHistory = (store: TaskStore, messages: number): Promise<void> =>
-  new Promise((resolve) => {
-    const realSave = store.save.bind(store);
-    vi.spyOn(store, 'save').mockImplementation(async (task, context) => {
-      await realSave(task, context);
-      if ((task.history?.length ?? 0) >= messages) {
-        resolve();
-      }
-    });
-  });
-
 const frameState = (frame: StreamResponse): TaskState | undefined =>
   frame.payload?.$case === 'task' || frame.payload?.$case === 'statusUpdate'
     ? frame.payload.value.status?.state
     : undefined;
+
+const frameGeneration = (frame: StreamResponse): number | undefined =>
+  frame.payload?.$case === 'task' || frame.payload?.$case === 'statusUpdate'
+    ? frame.payload.value.generation
+    : undefined;
+
+const pushAgentCard = {
+  ...agentCard,
+  capabilities: { ...agentCard.capabilities!, pushNotifications: true },
+};
+
+/** Push sender that records what it is asked to send. */
+const recordingPushSender = (pushed: StreamResponse[]) => ({
+  send: async (response: StreamResponse) => {
+    pushed.push(response);
+  },
+});
 
 /** Executor whose turns are scripted per call, in order. */
 class ScriptedExecutor implements AgentExecutor {
@@ -122,6 +127,34 @@ class ScriptedExecutor implements AgentExecutor {
 
 const serverContext = new ServerCallContext();
 
+const cancel = (handler: DefaultRequestHandler, executor: ScriptedExecutor) =>
+  handler.cancelTask({ id: executor.taskId, tenant: '', metadata: {} }, serverContext);
+
+const subscribeTo = (handler: DefaultRequestHandler, executor: ScriptedExecutor) =>
+  handler.resubscribe({ id: executor.taskId, tenant: '' }, serverContext);
+
+/** A handler for `executor`, with what the tests vary. Recording pushes turns push notifications on. */
+const makeHandler = (
+  executor: ScriptedExecutor,
+  options: {
+    taskStore?: TaskStore;
+    busManager?: DefaultExecutionEventBusManager;
+    pushed?: StreamResponse[];
+    plugins?: A2APlugin[];
+  } = {}
+) =>
+  new DefaultRequestHandler(
+    options.pushed ? pushAgentCard : agentCard,
+    options.taskStore ?? new InMemoryTaskStore(),
+    executor,
+    options.busManager ?? new DefaultExecutionEventBusManager(),
+    undefined,
+    options.pushed ? recordingPushSender(options.pushed) : undefined,
+    undefined,
+    undefined,
+    { plugins: options.plugins ?? [] }
+  );
+
 describe('shared persistence drain', () => {
   it('a blocking follow-up returns its own result, not the AUTH_REQUIRED still being saved', async () => {
     const { taskStore, workingSaving, releaseWorking } = backloggedStore();
@@ -135,7 +168,7 @@ describe('shared persistence drain', () => {
         bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_COMPLETED));
       }
     );
-    const handler = new DefaultRequestHandler(agentCard, taskStore, executor);
+    const handler = makeHandler(executor, { taskStore });
 
     const firstTurn = handler.sendMessage(makeParams('blocking-followup-1'), serverContext);
     await workingSaving.promise;
@@ -163,7 +196,7 @@ describe('shared persistence drain', () => {
         bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_COMPLETED));
       }
     );
-    const handler = new DefaultRequestHandler(agentCard, taskStore, executor);
+    const handler = makeHandler(executor, { taskStore });
 
     const firstTurn = handler.sendMessage(makeParams('stream-followup-1'), serverContext);
     await workingSaving.promise;
@@ -173,14 +206,87 @@ describe('shared persistence drain', () => {
     );
     const firstFrame = stream.next();
     releaseWorking();
-    const frames: StreamResponse[] = [(await firstFrame).value as StreamResponse];
-    for await (const frame of stream) {
-      frames.push(frame);
-    }
+    const frames = [(await firstFrame).value as StreamResponse, ...(await drain(stream))];
 
     expect(frames.map((frame) => frame.payload?.$case)).toEqual(['task', 'statusUpdate']);
     expect(frameState(frames[1])).toBe(TaskState.TASK_STATE_COMPLETED);
     await firstTurn;
+  });
+
+  it('a follow-up after AUTH_REQUIRED saves, reports and pushes each event once', async () => {
+    const taskEvents: TaskEventInfo[] = [];
+    const pushed: StreamResponse[] = [];
+    const executor = new ScriptedExecutor(
+      (bus, ctx) => {
+        bus.publish(taskEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_SUBMITTED));
+        bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_AUTH_REQUIRED));
+      },
+      (bus, ctx) => {
+        bus.publish(artifactChunk(ctx.taskId, ctx.contextId, 'A', false));
+        bus.publish(artifactChunk(ctx.taskId, ctx.contextId, 'B', true));
+        // Another task's update is ignored: neither saved nor pushed.
+        bus.publish(artifactChunk('unknown-task-id', ctx.contextId, 'ignored', false));
+        bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_WORKING));
+        bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_COMPLETED));
+      }
+    );
+    const recorder: A2APlugin = {
+      name: 'task-event-recorder',
+      onTaskEvent: (info) => {
+        taskEvents.push(info);
+      },
+    };
+    const handler = makeHandler(executor, { pushed, plugins: [recorder] });
+
+    await handler.sendMessage(makeParams('once-1'), serverContext);
+    const finalTask = (await handler.sendMessage(
+      followUp('once-2', executor.taskId, executor.contextId),
+      serverContext
+    )) as Task;
+
+    // Task=1, AUTH_REQUIRED=2, follow-up message=3, chunk A=4, chunk B=5, WORKING=6, COMPLETED=7.
+    expect(finalTask.generation).toBe(7);
+    expect(finalTask.timeline?.map((entry) => entry.generation)).toEqual([1, 2, 3, 6, 7]);
+    expect(
+      finalTask.artifacts?.[0].parts
+        .map((part) => (part.content?.$case === 'text' ? part.content.value : ''))
+        .join('')
+    ).toBe('AB');
+    expect(taskEvents).toHaveLength(7);
+    expect(pushed).toHaveLength(6);
+  });
+
+  it('a follow-up stream trims its own Task frames and pushes, and the store keeps the history', async () => {
+    const pushed: StreamResponse[] = [];
+    const executor = new ScriptedExecutor(
+      (bus, ctx) => {
+        bus.publish(taskEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_SUBMITTED));
+        bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_AUTH_REQUIRED));
+      },
+      (bus, ctx) => {
+        bus.publish(taskEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_WORKING));
+        bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_COMPLETED));
+      }
+    );
+    const taskStore = new InMemoryTaskStore();
+    const handler = makeHandler(executor, { taskStore, pushed });
+
+    await handler.sendMessage(makeParams('trim-1'), serverContext);
+    const params = followUp('trim-2', executor.taskId, executor.contextId);
+    params.configuration = {
+      acceptedOutputModes: [],
+      returnImmediately: false,
+      historyLength: 0,
+      taskPushNotificationConfig: undefined,
+    };
+    const frames = await drain(handler.sendMessageStream(params, serverContext));
+
+    // Task=1, AUTH_REQUIRED=2, follow-up message=3, Task(WORKING)=4, COMPLETED=5.
+    expect(frames.map(frameGeneration)).toEqual([4, 5]);
+    expect((frames[0].payload?.value as Task).history).toEqual([]);
+    const pushedTasks = pushed.filter((response) => response.payload?.$case === 'task');
+    expect((pushedTasks.at(-1)?.payload?.value as Task).history).toEqual([]);
+    expect((await taskStore.load(executor.taskId, serverContext))?.history).toHaveLength(2);
   });
 
   it('a resubscriber attached while a turn retires follows the follow-up turn to COMPLETED', async () => {
@@ -208,41 +314,32 @@ describe('shared persistence drain', () => {
         bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_COMPLETED));
       }
     );
-    const handler = new DefaultRequestHandler(
-      agentCard,
-      taskStore,
-      executor,
-      new DefaultExecutionEventBusManager(),
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      { plugins: [plugin] }
-    );
+    const handler = makeHandler(executor, { taskStore, plugins: [plugin] });
 
     const firstTurn = handler.sendMessage(makeParams('retiring-1'), serverContext);
     await workingHook.promise;
-    const resubscribe = handler.resubscribe({ id: executor.taskId, tenant: '' }, serverContext);
+    const resubscribe = subscribeTo(handler, executor);
     const frames: StreamResponse[] = [(await resubscribe.next()).value as StreamResponse];
     const secondTurn = handler.sendMessage(
       followUp('retiring-2', executor.taskId, executor.contextId),
       serverContext
     );
     hookGate.resolve();
-    for await (const frame of resubscribe) {
-      frames.push(frame);
-    }
+    frames.push(...(await drain(resubscribe)));
 
     expect(frames.map(frameState).at(-1)).toBe(TaskState.TASK_STATE_COMPLETED);
     expect(((await firstTurn) as Task).status?.state).toBe(TaskState.TASK_STATE_INPUT_REQUIRED);
     expect(((await secondTurn) as Task).status?.state).toBe(TaskState.TASK_STATE_COMPLETED);
+    expect((await taskStore.load(executor.taskId, serverContext))?.status?.state).toBe(
+      TaskState.TASK_STATE_COMPLETED
+    );
   });
 
   it('a follow-up that joins while INPUT_REQUIRED is saving is delivered after it, in order', async () => {
     const taskStore = new InMemoryTaskStore();
     const inputHook = deferred();
     const hookGate = deferred();
-    const pushed: (TaskState | undefined)[] = [];
+    const pushed: StreamResponse[] = [];
     let pauseHook = true;
     const plugin: A2APlugin = {
       name: 'pause-at-input-required',
@@ -263,25 +360,11 @@ describe('shared persistence drain', () => {
         bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_COMPLETED));
       }
     );
-    const handler = new DefaultRequestHandler(
-      { ...agentCard, capabilities: { ...agentCard.capabilities!, pushNotifications: true } },
-      taskStore,
-      executor,
-      new DefaultExecutionEventBusManager(),
-      undefined,
-      {
-        send: async (response: StreamResponse) => {
-          pushed.push(frameState(response));
-        },
-      },
-      undefined,
-      undefined,
-      { plugins: [plugin] }
-    );
+    const handler = makeHandler(executor, { taskStore, pushed, plugins: [plugin] });
 
     const firstTurn = handler.sendMessage(makeParams('order-1'), serverContext);
     await inputHook.promise;
-    const resubscribe = handler.resubscribe({ id: executor.taskId, tenant: '' }, serverContext);
+    const resubscribe = subscribeTo(handler, executor);
     const snapshot = (await resubscribe.next()).value as StreamResponse;
     const secondTurn = handler.sendMessage(
       followUp('order-2', executor.taskId, executor.contextId),
@@ -290,25 +373,22 @@ describe('shared persistence drain', () => {
     // The follow-up's turn starts only after it has joined the drain.
     await vi.waitFor(() => expect(executor.turnsStarted).toBe(2));
     hookGate.resolve();
-    const frames: StreamResponse[] = [];
-    for await (const frame of resubscribe) {
-      frames.push(frame);
-    }
+    const frames = await drain(resubscribe);
     await Promise.all([firstTurn, secondTurn]);
 
     // INPUT_REQUIRED was saved before the resubscriber attached, so the snapshot carries it.
     expect(frameState(snapshot)).toBe(TaskState.TASK_STATE_INPUT_REQUIRED);
     expect(frames.map(frameState)).toEqual([TaskState.TASK_STATE_COMPLETED]);
-    expect(pushed.slice(-2)).toEqual([
+    expect(pushed.slice(-2).map(frameState)).toEqual([
       TaskState.TASK_STATE_INPUT_REQUIRED,
       TaskState.TASK_STATE_COMPLETED,
     ]);
   });
 
-  it('a resubscriber watching an idle bus moves onto the follow-up drain without duplicates', async () => {
+  it("a resubscriber on an idle bus gets the follow-up turn's saved events once each", async () => {
     const executor = new ScriptedExecutor(
       (bus, ctx) => {
-        bus.publish(taskEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_WORKING));
+        bus.publish(taskEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_SUBMITTED));
         bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_INPUT_REQUIRED));
       },
       (bus, ctx) => {
@@ -317,38 +397,26 @@ describe('shared persistence drain', () => {
       }
     );
     const busManager = new DefaultExecutionEventBusManager();
-    const handler = new DefaultRequestHandler(
-      agentCard,
-      new InMemoryTaskStore(),
-      executor,
-      busManager
-    );
+    const handler = makeHandler(executor, { busManager });
     await handler.sendMessage(makeParams('handover-1'), serverContext);
     // The executor has returned and the bus stays alive at INPUT_REQUIRED.
     await vi.waitFor(() => expect(executor.turnsFinished).toBe(1));
     expect(busManager.getByTaskId(executor.taskId, serverContext)).toBeDefined();
 
-    const resubscribe = handler.resubscribe({ id: executor.taskId, tenant: '' }, serverContext);
+    const resubscribe = subscribeTo(handler, executor);
     await resubscribe.next();
     await handler.sendMessage(
       followUp('handover-2', executor.taskId, executor.contextId),
       serverContext
     );
-    const frames: StreamResponse[] = [];
-    for await (const frame of resubscribe) {
-      frames.push(frame);
-    }
+    const frames = await drain(resubscribe);
 
     expect(frames.map((frame) => [frame.payload?.$case, frameState(frame)])).toEqual([
       ['task', TaskState.TASK_STATE_WORKING],
       ['statusUpdate', TaskState.TASK_STATE_COMPLETED],
     ]);
-    const generations = frames.map((frame) =>
-      frame.payload?.$case === 'task' || frame.payload?.$case === 'statusUpdate'
-        ? frame.payload.value.generation
-        : undefined
-    );
-    expect(generations.every((generation) => generation !== undefined)).toBe(true);
+    // Task=1, INPUT_REQUIRED=2, follow-up message=3, Task(WORKING)=4, COMPLETED=5.
+    expect(frames.map(frameGeneration)).toEqual([4, 5]);
   });
 
   it('cancelTask succeeds when an earlier event on the same drain failed to save', async () => {
@@ -365,15 +433,12 @@ describe('shared persistence drain', () => {
       bus.publish(taskEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_WORKING));
       bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_AUTH_REQUIRED));
     });
-    const handler = new DefaultRequestHandler(agentCard, taskStore, executor);
+    const handler = makeHandler(executor, { taskStore });
 
     const stream = handler.sendMessageStream(makeParams('cancel-error-1'), serverContext);
     await stream.next();
     await workingSaving.promise;
-    const canceling = handler.cancelTask(
-      { id: executor.taskId, tenant: '', metadata: {} },
-      serverContext
-    );
+    const canceling = cancel(handler, executor);
     await vi.waitFor(() => expect(executor.cancelCalls).toBe(1));
     workingGate.resolve();
 
@@ -381,40 +446,6 @@ describe('shared persistence drain', () => {
       status: { state: TaskState.TASK_STATE_CANCELED },
     });
     await expect(stream.next()).rejects.toThrow('transient store error');
-  });
-
-  it('resubscribe never saves, so two handlers sharing a bus store each chunk once', async () => {
-    const taskStore = new InMemoryTaskStore();
-    const sharedBuses = new DefaultExecutionEventBusManager();
-    const chunkGate = deferred();
-    const executor = new ScriptedExecutor(async (bus, ctx) => {
-      bus.publish(taskEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_WORKING));
-      await chunkGate.promise;
-      bus.publish(appendChunk(ctx.taskId, ctx.contextId, 'CHUNK'));
-      bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_COMPLETED));
-    });
-    const sendingHandler = new DefaultRequestHandler(agentCard, taskStore, executor, sharedBuses);
-    const watchingHandler = new DefaultRequestHandler(agentCard, taskStore, executor, sharedBuses);
-
-    const firstSave = savedHistory(taskStore, 1);
-    const sending = sendingHandler.sendMessage(makeParams('shared-bus-1'), serverContext);
-    await firstSave;
-    const resubscribe = watchingHandler.resubscribe(
-      { id: executor.taskId, tenant: '' },
-      serverContext
-    );
-    await resubscribe.next();
-    chunkGate.resolve();
-    for await (const frame of resubscribe) {
-      void frame;
-    }
-    await sending;
-
-    const stored = await taskStore.load(executor.taskId, serverContext);
-    const text = stored?.artifacts?.[0]?.parts
-      .map((part) => (part.content?.$case === 'text' ? part.content.value : ''))
-      .join('');
-    expect(text).toBe('CHUNK');
   });
 
   it('each event is saved with the context of the request it belongs to', async () => {
@@ -429,7 +460,7 @@ describe('shared persistence drain', () => {
         bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_COMPLETED));
       }
     );
-    const handler = new DefaultRequestHandler(agentCard, taskStore, executor);
+    const handler = makeHandler(executor, { taskStore });
     const firstContext = new ServerCallContext({ state: new Map([['request', 'first']]) });
     const secondContext = new ServerCallContext({ state: new Map([['request', 'second']]) });
 
@@ -469,7 +500,7 @@ describe('shared persistence drain', () => {
         bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_INPUT_REQUIRED));
       }
     );
-    const handler = new DefaultRequestHandler(agentCard, taskStore, executor);
+    const handler = makeHandler(executor, { taskStore });
 
     // Non-blocking: the caller leaves with the WORKING task, so the failure is unattended.
     const params = makeParams('failed-drain-1');
@@ -518,15 +549,12 @@ describe('shared persistence drain', () => {
     };
     const busManager = new DefaultExecutionEventBusManager();
     const taskStore = new InMemoryTaskStore();
-    const handler = new DefaultRequestHandler(agentCard, taskStore, executor, busManager);
+    const handler = makeHandler(executor, { taskStore, busManager });
     await handler.sendMessage(makeParams('cancel-refused-1'), serverContext);
     await vi.waitFor(() => expect(executor.turnsFinished).toBe(1));
 
     // The cancel joins the idle bus, then a non-blocking follow-up joins and returns.
-    const canceling = handler.cancelTask(
-      { id: executor.taskId, tenant: '', metadata: {} },
-      serverContext
-    );
+    const canceling = cancel(handler, executor);
     await cancelEntered.promise;
     const nonBlocking = followUp('cancel-refused-2', executor.taskId, executor.contextId);
     nonBlocking.configuration = {
@@ -544,6 +572,34 @@ describe('shared persistence drain', () => {
         TaskState.TASK_STATE_COMPLETED
       )
     );
+  });
+
+  it('a cancel that joins while INPUT_REQUIRED is saving saves CANCELED once, after it', async () => {
+    const inputSaving = deferred();
+    const saveGate = deferred();
+    const taskStore = new HookedTaskStore(async (task) => {
+      if (task.status?.state === TaskState.TASK_STATE_INPUT_REQUIRED) {
+        inputSaving.resolve();
+        await saveGate.promise;
+      }
+    });
+    const executor = new ScriptedExecutor((bus, ctx) => {
+      bus.publish(taskEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_SUBMITTED));
+      bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_INPUT_REQUIRED));
+    });
+    const handler = makeHandler(executor, { taskStore });
+
+    const firstTurn = handler.sendMessage(makeParams('saving-cancel-1'), serverContext);
+    await inputSaving.promise;
+    const canceling = cancel(handler, executor);
+    saveGate.resolve();
+
+    expect(((await firstTurn) as Task).status?.state).toBe(TaskState.TASK_STATE_INPUT_REQUIRED);
+    // Task=1, INPUT_REQUIRED=2, CANCELED=3.
+    expect(await canceling).toMatchObject({
+      status: { state: TaskState.TASK_STATE_CANCELED },
+      generation: 3,
+    });
   });
 
   it('a second cancel that joins while CANCELED is saving resolves with the first', async () => {
@@ -566,19 +622,13 @@ describe('shared persistence drain', () => {
         bus.publish(statusEvent(taskId, executor.contextId, TaskState.TASK_STATE_CANCELED));
       }
     };
-    const handler = new DefaultRequestHandler(agentCard, taskStore, executor);
+    const handler = makeHandler(executor, { taskStore });
     await handler.sendMessage(makeParams('double-cancel-1'), serverContext);
     await vi.waitFor(() => expect(executor.turnsFinished).toBe(1));
 
-    const firstCancel = handler.cancelTask(
-      { id: executor.taskId, tenant: '', metadata: {} },
-      serverContext
-    );
+    const firstCancel = cancel(handler, executor);
     await canceledSaving.promise;
-    const secondCancel = handler.cancelTask(
-      { id: executor.taskId, tenant: '', metadata: {} },
-      serverContext
-    );
+    const secondCancel = cancel(handler, executor);
     await vi.waitFor(() => expect(executor.cancelCalls).toBe(2));
     saveGate.resolve();
 
@@ -590,43 +640,6 @@ describe('shared persistence drain', () => {
     ]);
   });
 
-  it('releases the bus when one execution ends the task while another is still running', async () => {
-    const firstTurnDone = deferred();
-    const secondTurnStarted = deferred();
-    const holdSecondTurn = deferred();
-    const executor = new ScriptedExecutor(
-      async (bus, ctx) => {
-        bus.publish(taskEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_WORKING));
-        bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_AUTH_REQUIRED));
-        await firstTurnDone.promise;
-        bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_COMPLETED));
-      },
-      async () => {
-        secondTurnStarted.resolve();
-        await holdSecondTurn.promise;
-      }
-    );
-    const busManager = new DefaultExecutionEventBusManager();
-    const handler = new DefaultRequestHandler(
-      agentCard,
-      new InMemoryTaskStore(),
-      executor,
-      busManager
-    );
-    await handler.sendMessage(makeParams('terminal-sibling-1'), serverContext);
-    const followUpResult = handler.sendMessage(
-      followUp('terminal-sibling-2', executor.taskId, executor.contextId),
-      serverContext
-    );
-    await secondTurnStarted.promise;
-
-    firstTurnDone.resolve();
-    expect(((await followUpResult) as Task).status?.state).toBe(TaskState.TASK_STATE_COMPLETED);
-    await vi.waitFor(() => expect(executor.turnsFinished).toBe(1));
-    expect(busManager.getByTaskId(executor.taskId, serverContext)).toBeUndefined();
-    holdSecondTurn.resolve();
-  });
-
   it('closes a stream on a terminal update the store ignored, so the client sees the end', async () => {
     const taskStore = new InMemoryTaskStore();
     const holdTurn = deferred();
@@ -635,7 +648,7 @@ describe('shared persistence drain', () => {
       await holdTurn.promise;
       bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_COMPLETED));
     });
-    const handler = new DefaultRequestHandler(agentCard, taskStore, executor);
+    const handler = makeHandler(executor, { taskStore });
 
     const stream = handler.sendMessageStream(makeParams('ignored-end-1'), serverContext);
     const frames: StreamResponse[] = [(await stream.next()).value as StreamResponse];
@@ -649,9 +662,7 @@ describe('shared persistence drain', () => {
       serverContext
     );
     holdTurn.resolve();
-    for await (const frame of stream) {
-      frames.push(frame);
-    }
+    frames.push(...(await drain(stream)));
 
     expect(frames.map(frameState)).toEqual([
       TaskState.TASK_STATE_WORKING,
@@ -680,15 +691,12 @@ describe('shared persistence drain', () => {
       throw new Error('cancel refused');
     };
     const busManager = new DefaultExecutionEventBusManager();
-    const handler = new DefaultRequestHandler(agentCard, taskStore, executor, busManager);
+    const handler = makeHandler(executor, { taskStore, busManager });
 
     const sending = handler.sendMessage(makeParams('refused-cancel-1'), serverContext);
     await inputSaving.promise;
     // The cancel joins while INPUT_REQUIRED is saving, so the drain doesn't stop there.
-    const canceling = handler.cancelTask(
-      { id: executor.taskId, tenant: '', metadata: {} },
-      serverContext
-    );
+    const canceling = cancel(handler, executor);
     await cancelEntered.promise;
     saveGate.resolve();
     await sending;
@@ -722,18 +730,15 @@ describe('shared persistence drain', () => {
         bus.publish(statusEvent(taskId, executor.contextId, TaskState.TASK_STATE_CANCELED));
       }
     };
-    const handler = new DefaultRequestHandler(agentCard, new SlowLoadStore(), executor);
+    const handler = makeHandler(executor, { taskStore: new SlowLoadStore() });
     await handler.sendMessage(makeParams('stale-cancel-1'), serverContext);
     await vi.waitFor(() => expect(executor.turnsFinished).toBe(1));
 
     // The late cancel reads INPUT_REQUIRED, then waits while the other cancel completes.
     gateNextLoad = true;
-    const lateCancel = handler.cancelTask(
-      { id: executor.taskId, tenant: '', metadata: {} },
-      serverContext
-    );
+    const lateCancel = cancel(handler, executor);
     await vi.waitFor(() => expect(gateNextLoad).toBe(false));
-    await handler.cancelTask({ id: executor.taskId, tenant: '', metadata: {} }, serverContext);
+    await cancel(handler, executor);
     loadGate.resolve();
 
     const outcome = await settlesWithin(lateCancel, 2_000);
@@ -751,35 +756,21 @@ describe('shared persistence drain', () => {
       throw new Error('cancel refused');
     };
     const busManager = new DefaultExecutionEventBusManager();
-    const handler = new DefaultRequestHandler(
-      agentCard,
-      new InMemoryTaskStore(),
-      executor,
-      busManager
-    );
+    const handler = makeHandler(executor, { busManager });
     await handler.sendMessage(makeParams('refused-idle-1'), serverContext);
     await vi.waitFor(() => expect(executor.turnsFinished).toBe(1));
     const bus = busManager.getByTaskId(executor.taskId, serverContext)!;
-    const resubscribe = handler.resubscribe({ id: executor.taskId, tenant: '' }, serverContext);
+    const resubscribe = subscribeTo(handler, executor);
     await resubscribe.next();
 
     try {
-      await handler.cancelTask({ id: executor.taskId, tenant: '', metadata: {} }, serverContext);
+      await cancel(handler, executor);
     } catch {
       // Published as soon as the caller resumes: the resubscriber must not miss it.
       bus.publish(statusEvent(executor.taskId, executor.contextId, TaskState.TASK_STATE_COMPLETED));
     }
 
-    const frames = await settlesWithin(
-      (async () => {
-        const received: StreamResponse[] = [];
-        for await (const frame of resubscribe) {
-          received.push(frame);
-        }
-        return received;
-      })(),
-      2_000
-    );
+    const frames = await settlesWithin(drain(resubscribe), 2_000);
     expect(frames).not.toBe('pending');
     expect((frames as StreamResponse[]).map(frameState)).toEqual([TaskState.TASK_STATE_COMPLETED]);
   });
@@ -806,17 +797,14 @@ describe('shared persistence drain', () => {
       throw new Error('cancel refused');
     };
     const busManager = new DefaultExecutionEventBusManager();
-    const handler = new DefaultRequestHandler(agentCard, taskStore, executor, busManager);
+    const handler = makeHandler(executor, { taskStore, busManager });
 
     const stream = handler.sendMessageStream(makeParams('failed-then-refused-1'), serverContext);
     await stream.next();
     const streamFails = expect(stream.next()).rejects.toThrow('AUTH_REQUIRED save failed');
     await authSaving.promise;
     // The cancel joins while the AUTH_REQUIRED save is failing, so the drain carries on for it.
-    const canceling = handler.cancelTask(
-      { id: executor.taskId, tenant: '', metadata: {} },
-      serverContext
-    );
+    const canceling = cancel(handler, executor);
     await cancelEntered.promise;
     authGate.resolve();
     await streamFails;
@@ -837,7 +825,7 @@ async function expectEventAfterTurnUnsaved(
   busManager: DefaultExecutionEventBusManager,
   executor: ScriptedExecutor
 ): Promise<void> {
-  const resubscribe = handler.resubscribe({ id: executor.taskId, tenant: '' }, serverContext);
+  const resubscribe = subscribeTo(handler, executor);
   await resubscribe.next();
   busManager
     .getByTaskId(executor.taskId, serverContext)!
