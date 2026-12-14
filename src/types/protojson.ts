@@ -2160,39 +2160,92 @@ export const SendMessageResponse: MessageFns<SendMessageResponse> = {
   },
 };
 
+function assertStreamId(value: unknown, field: string): void {
+  if (isSet(value) && typeof value !== 'string') {
+    throw new TypeError(`${field} must be a string`);
+  }
+}
+
+function assertTaskAssociation(object: JsonInput, type: string): void {
+  assertStreamId(object.taskId ?? object.task_id, `${type}.taskId`);
+  assertStreamId(object.contextId ?? object.context_id, `${type}.contextId`);
+}
+
+function streamMessageFromJSON(object: JsonInput): Message {
+  assertTaskAssociation(object, 'Message');
+  return Message.fromJSON(object);
+}
+
+function assertStatusMessageAssociation(status: JsonInput): void {
+  if (isSet(status?.message)) assertTaskAssociation(status.message, 'Message');
+}
+
+function streamTaskFromJSON(object: JsonInput): Task {
+  assertStreamId(object.id, 'Task.id');
+  assertStreamId(object.contextId ?? object.context_id, 'Task.contextId');
+  assertStatusMessageAssociation(object.status);
+  if (Array.isArray(object.history)) {
+    for (const message of object.history) assertTaskAssociation(message, 'Message');
+  }
+  if (Array.isArray(object.timeline)) {
+    for (const entry of object.timeline) {
+      if (isSet(entry?.message)) assertTaskAssociation(entry.message, 'Message');
+      else assertStatusMessageAssociation(entry?.status);
+    }
+  }
+  return Task.fromJSON(object);
+}
+
+function streamStatusUpdateFromJSON(object: JsonInput): TaskStatusUpdateEvent {
+  assertTaskAssociation(object, 'TaskStatusUpdateEvent');
+  assertStatusMessageAssociation(object.status);
+  return TaskStatusUpdateEvent.fromJSON(object);
+}
+
+function streamArtifactUpdateFromJSON(object: JsonInput): TaskArtifactUpdateEvent {
+  assertTaskAssociation(object, 'TaskArtifactUpdateEvent');
+  return TaskArtifactUpdateEvent.fromJSON(object);
+}
+
+function streamMessageUpdateFromJSON(object: JsonInput): TaskMessageUpdateEvent {
+  assertTaskAssociation(object, 'TaskMessageUpdateEvent');
+  if (isSet(object.message)) assertTaskAssociation(object.message, 'Message');
+  return TaskMessageUpdateEvent.fromJSON(object);
+}
+
 export const StreamResponse: MessageFns<StreamResponse> = {
   fromJSON(object: JsonInput): StreamResponse {
     return {
       payload: isSet(object.task)
-        ? { $case: 'task', value: Task.fromJSON(object.task) }
+        ? { $case: 'task', value: streamTaskFromJSON(object.task) }
         : isSet(object.message)
-          ? { $case: 'message', value: Message.fromJSON(object.message) }
+          ? { $case: 'message', value: streamMessageFromJSON(object.message) }
           : isSet(object.statusUpdate)
-            ? { $case: 'statusUpdate', value: TaskStatusUpdateEvent.fromJSON(object.statusUpdate) }
+            ? { $case: 'statusUpdate', value: streamStatusUpdateFromJSON(object.statusUpdate) }
             : isSet(object.status_update)
               ? {
                   $case: 'statusUpdate',
-                  value: TaskStatusUpdateEvent.fromJSON(object.status_update),
+                  value: streamStatusUpdateFromJSON(object.status_update),
                 }
               : isSet(object.artifactUpdate)
                 ? {
                     $case: 'artifactUpdate',
-                    value: TaskArtifactUpdateEvent.fromJSON(object.artifactUpdate),
+                    value: streamArtifactUpdateFromJSON(object.artifactUpdate),
                   }
                 : isSet(object.artifact_update)
                   ? {
                       $case: 'artifactUpdate',
-                      value: TaskArtifactUpdateEvent.fromJSON(object.artifact_update),
+                      value: streamArtifactUpdateFromJSON(object.artifact_update),
                     }
                   : isSet(object.messageUpdate)
                     ? {
                         $case: 'messageUpdate',
-                        value: TaskMessageUpdateEvent.fromJSON(object.messageUpdate),
+                        value: streamMessageUpdateFromJSON(object.messageUpdate),
                       }
                     : isSet(object.message_update)
                       ? {
                           $case: 'messageUpdate',
-                          value: TaskMessageUpdateEvent.fromJSON(object.message_update),
+                          value: streamMessageUpdateFromJSON(object.message_update),
                         }
                       : isSet(object.error)
                         ? { $case: 'error', value: StreamError.fromJSON(object.error) }
