@@ -297,4 +297,173 @@ describe('DefaultRequestHandler interrupted Task events (issue #864)', () => {
     const done = await stream.next();
     expect(done.done).toBe(true);
   });
+
+  it('blocking follow-up to an AUTH_REQUIRED task waits for the turn when republishing the loaded task', async () => {
+    mockExecutor.execute.mockImplementation(async (ctx, bus) => {
+      if (!ctx.task) {
+        bus.publish(AgentEvent.task(makeTask(ctx, TaskState.TASK_STATE_SUBMITTED)));
+        publishStatus(bus, ctx, TaskState.TASK_STATE_AUTH_REQUIRED);
+        return;
+      }
+      bus.publish(AgentEvent.task(ctx.task));
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      publishStatus(bus, ctx, TaskState.TASK_STATE_WORKING);
+      publishStatus(bus, ctx, TaskState.TASK_STATE_COMPLETED);
+    });
+
+    const first = (await handler.sendMessage(
+      makeRequest('msg-auth-followup-1', 'sign in'),
+      serverContext
+    )) as Task;
+    expect(first.status?.state).toBe(TaskState.TASK_STATE_AUTH_REQUIRED);
+
+    const second = (await handler.sendMessage(
+      makeRequest('msg-auth-followup-2', 'done signing in', first.id, first.contextId),
+      serverContext
+    )) as Task;
+    expect(second.status?.state).toBe(TaskState.TASK_STATE_COMPLETED);
+
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(eventBusManager.getByTaskId(first.id, serverContext)).toBeUndefined();
+  });
+
+  it('blocking follow-up to an AUTH_REQUIRED task created via a single Task event waits for the turn', async () => {
+    mockExecutor.execute.mockImplementation(async (ctx, bus) => {
+      if (!ctx.task) {
+        bus.publish(AgentEvent.task(makeTask(ctx, TaskState.TASK_STATE_AUTH_REQUIRED)));
+        return;
+      }
+      bus.publish(AgentEvent.task(ctx.task));
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      publishStatus(bus, ctx, TaskState.TASK_STATE_WORKING);
+      publishStatus(bus, ctx, TaskState.TASK_STATE_COMPLETED);
+    });
+
+    const first = (await handler.sendMessage(
+      makeRequest('msg-auth-single-followup-1', 'sign in'),
+      serverContext
+    )) as Task;
+    expect(first.status?.state).toBe(TaskState.TASK_STATE_AUTH_REQUIRED);
+
+    const second = (await handler.sendMessage(
+      makeRequest('msg-auth-single-followup-2', 'done signing in', first.id, first.contextId),
+      serverContext
+    )) as Task;
+    expect(second.status?.state).toBe(TaskState.TASK_STATE_COMPLETED);
+
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(eventBusManager.getByTaskId(first.id, serverContext)).toBeUndefined();
+  });
+
+  it('blocking follow-up to an AUTH_REQUIRED task still returns when settling in AUTH_REQUIRED via a Task event', async () => {
+    let turn = 0;
+    mockExecutor.execute.mockImplementation(async (ctx, bus) => {
+      turn += 1;
+      if (turn <= 2) {
+        bus.publish(AgentEvent.task(makeTask(ctx, TaskState.TASK_STATE_AUTH_REQUIRED)));
+        return;
+      }
+      bus.publish(AgentEvent.task(ctx.task!));
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      publishStatus(bus, ctx, TaskState.TASK_STATE_WORKING);
+      publishStatus(bus, ctx, TaskState.TASK_STATE_COMPLETED);
+    });
+
+    const first = (await handler.sendMessage(
+      makeRequest('msg-auth-retry-1', 'sign in'),
+      serverContext
+    )) as Task;
+    expect(first.status?.state).toBe(TaskState.TASK_STATE_AUTH_REQUIRED);
+
+    const second = (await handler.sendMessage(
+      makeRequest('msg-auth-retry-2', 'still missing token', first.id, first.contextId),
+      serverContext
+    )) as Task;
+    expect(second.status?.state).toBe(TaskState.TASK_STATE_AUTH_REQUIRED);
+    expect(eventBusManager.getByTaskId(first.id, serverContext)).toBeDefined();
+
+    const third = (await handler.sendMessage(
+      makeRequest('msg-auth-retry-3', 'now signed in', first.id, first.contextId),
+      serverContext
+    )) as Task;
+    expect(third.status?.state).toBe(TaskState.TASK_STATE_COMPLETED);
+
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(eventBusManager.getByTaskId(first.id, serverContext)).toBeUndefined();
+  });
+
+  it('blocking follow-up to an AUTH_REQUIRED task returns immediately on an explicit AUTH_REQUIRED statusUpdate while parked', async () => {
+    let releaseGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+
+    mockExecutor.execute.mockImplementation(async (ctx, bus) => {
+      if (!ctx.task) {
+        bus.publish(AgentEvent.task(makeTask(ctx, TaskState.TASK_STATE_AUTH_REQUIRED)));
+        return;
+      }
+      bus.publish(AgentEvent.task(ctx.task));
+      publishStatus(bus, ctx, TaskState.TASK_STATE_AUTH_REQUIRED);
+      await gate;
+      publishStatus(bus, ctx, TaskState.TASK_STATE_COMPLETED);
+    });
+
+    const first = (await handler.sendMessage(
+      makeRequest('msg-auth-status-followup-1', 'sign in'),
+      serverContext
+    )) as Task;
+    expect(first.status?.state).toBe(TaskState.TASK_STATE_AUTH_REQUIRED);
+
+    const second = (await handler.sendMessage(
+      makeRequest('msg-auth-status-followup-2', 'retry auth', first.id, first.contextId),
+      serverContext
+    )) as Task;
+    expect(second.status?.state).toBe(TaskState.TASK_STATE_AUTH_REQUIRED);
+
+    releaseGate();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    const persisted = await taskStore.load(first.id, serverContext);
+    expect(persisted?.status?.state).toBe(TaskState.TASK_STATE_COMPLETED);
+    expect(eventBusManager.getByTaskId(first.id, serverContext)).toBeUndefined();
+  });
+
+  it('blocking follow-up to an INPUT_REQUIRED task returns immediately when transitioning to AUTH_REQUIRED via a single Task event', async () => {
+    let releaseGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+
+    mockExecutor.execute.mockImplementation(async (ctx, bus) => {
+      if (!ctx.task) {
+        bus.publish(AgentEvent.task(makeTask(ctx, TaskState.TASK_STATE_INPUT_REQUIRED)));
+        return;
+      }
+      bus.publish(AgentEvent.task(makeTask(ctx, TaskState.TASK_STATE_AUTH_REQUIRED)));
+      await gate;
+      publishStatus(bus, ctx, TaskState.TASK_STATE_COMPLETED);
+    });
+
+    const first = (await handler.sendMessage(
+      makeRequest('msg-input-to-auth-1', 'access repo'),
+      serverContext
+    )) as Task;
+    expect(first.status?.state).toBe(TaskState.TASK_STATE_INPUT_REQUIRED);
+
+    const second = (await handler.sendMessage(
+      makeRequest('msg-input-to-auth-2', 'private-repo', first.id, first.contextId),
+      serverContext
+    )) as Task;
+    expect(second.status?.state).toBe(TaskState.TASK_STATE_AUTH_REQUIRED);
+
+    releaseGate();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    const persisted = await taskStore.load(first.id, serverContext);
+    expect(persisted?.status?.state).toBe(TaskState.TASK_STATE_COMPLETED);
+    expect(eventBusManager.getByTaskId(first.id, serverContext)).toBeUndefined();
+  });
 });
