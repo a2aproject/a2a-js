@@ -7,7 +7,7 @@ import { ServerCallContext } from '../../src/server/context.js';
 import { RequestContext } from '../../src/server/agent_execution/request_context.js';
 import { AgentExecutor } from '../../src/server/agent_execution/agent_executor.js';
 import type { A2APlugin, TaskEventInfo } from '../../src/plugins/index.js';
-import { StreamResponse, Task, TaskState } from '../../src/types/pb/a2a.js';
+import { StreamResponse, Task, TaskState, TaskStatusUpdateEvent } from '../../src/types/pb/a2a.js';
 import { settlesWithin, sleep } from './support/delaying.js';
 import { agentCard, makeParams } from './support/fixtures.js';
 
@@ -120,9 +120,9 @@ class ScriptedExecutor implements AgentExecutor {
   }
 }
 
-describe('shared persistence drain', () => {
-  const serverContext = new ServerCallContext();
+const serverContext = new ServerCallContext();
 
+describe('shared persistence drain', () => {
   it('a blocking follow-up returns its own result, not the AUTH_REQUIRED still being saved', async () => {
     const { taskStore, workingSaving, releaseWorking } = backloggedStore();
     const executor = new ScriptedExecutor(
@@ -659,7 +659,7 @@ describe('shared persistence drain', () => {
     ]);
   });
 
-  it('ends a resubscriber at INPUT_REQUIRED when the cancel that kept the drain going is refused', async () => {
+  it('a refused cancel that joined while INPUT_REQUIRED was saving lets the drain stop there', async () => {
     const inputSaving = deferred();
     const saveGate = deferred();
     const cancelEntered = deferred();
@@ -679,12 +679,11 @@ describe('shared persistence drain', () => {
       await cancelGate.promise;
       throw new Error('cancel refused');
     };
-    const handler = new DefaultRequestHandler(agentCard, taskStore, executor);
+    const busManager = new DefaultExecutionEventBusManager();
+    const handler = new DefaultRequestHandler(agentCard, taskStore, executor, busManager);
 
     const sending = handler.sendMessage(makeParams('refused-cancel-1'), serverContext);
     await inputSaving.promise;
-    const resubscribe = handler.resubscribe({ id: executor.taskId, tenant: '' }, serverContext);
-    await resubscribe.next();
     // The cancel joins while INPUT_REQUIRED is saving, so the drain doesn't stop there.
     const canceling = handler.cancelTask(
       { id: executor.taskId, tenant: '', metadata: {} },
@@ -696,15 +695,7 @@ describe('shared persistence drain', () => {
     cancelGate.resolve();
     await expect(canceling).rejects.toThrow('cancel refused');
 
-    const ended = await settlesWithin(
-      (async () => {
-        for await (const frame of resubscribe) {
-          void frame;
-        }
-      })(),
-      2_000
-    );
-    expect(ended).not.toBe('pending');
+    await expectEventAfterTurnUnsaved(handler, busManager, executor);
   });
 
   it('a cancel that read the task before another cancel finished returns CANCELED', async () => {
@@ -793,7 +784,7 @@ describe('shared persistence drain', () => {
     expect((frames as StreamResponse[]).map(frameState)).toEqual([TaskState.TASK_STATE_COMPLETED]);
   });
 
-  it('a refused cancel that joined during a failed save does not keep the drain going', async () => {
+  it('a refused cancel that joined during a failed save lets the drain stop', async () => {
     const authSaving = deferred();
     const authGate = deferred();
     const cancelEntered = deferred();
@@ -814,14 +805,13 @@ describe('shared persistence drain', () => {
       await cancelGate.promise;
       throw new Error('cancel refused');
     };
-    const handler = new DefaultRequestHandler(agentCard, taskStore, executor);
+    const busManager = new DefaultExecutionEventBusManager();
+    const handler = new DefaultRequestHandler(agentCard, taskStore, executor, busManager);
 
     const stream = handler.sendMessageStream(makeParams('failed-then-refused-1'), serverContext);
     await stream.next();
     const streamFails = expect(stream.next()).rejects.toThrow('AUTH_REQUIRED save failed');
     await authSaving.promise;
-    const resubscribe = handler.resubscribe({ id: executor.taskId, tenant: '' }, serverContext);
-    await resubscribe.next();
     // The cancel joins while the AUTH_REQUIRED save is failing, so the drain carries on for it.
     const canceling = handler.cancelTask(
       { id: executor.taskId, tenant: '', metadata: {} },
@@ -833,21 +823,32 @@ describe('shared persistence drain', () => {
     cancelGate.resolve();
     await expect(canceling).rejects.toThrow('cancel refused');
 
-    const ended = await settlesWithin(
-      (async () => {
-        try {
-          for await (const frame of resubscribe) {
-            void frame;
-          }
-        } catch {
-          // The resubscriber may end with the store error; it must not stay open.
-        }
-      })(),
-      2_000
-    );
-    expect(ended).not.toBe('pending');
+    await expectEventAfterTurnUnsaved(handler, busManager, executor);
   });
 });
+
+/**
+ * Publishes COMPLETED on the task's bus, as an executor could after its turn,
+ * and checks that a resubscriber gets it unsaved: with no request running and
+ * the drain stopped, nothing saves it.
+ */
+async function expectEventAfterTurnUnsaved(
+  handler: DefaultRequestHandler,
+  busManager: DefaultExecutionEventBusManager,
+  executor: ScriptedExecutor
+): Promise<void> {
+  const resubscribe = handler.resubscribe({ id: executor.taskId, tenant: '' }, serverContext);
+  await resubscribe.next();
+  busManager
+    .getByTaskId(executor.taskId, serverContext)!
+    .publish(statusEvent(executor.taskId, executor.contextId, TaskState.TASK_STATE_COMPLETED));
+  const frame = (await resubscribe.next()).value as StreamResponse;
+  const update = frame.payload?.value as TaskStatusUpdateEvent;
+  await resubscribe.return();
+  expect(update.status?.state).toBe(TaskState.TASK_STATE_COMPLETED);
+  // A saved event would carry a server-assigned generation.
+  expect(update.generation).toBeUndefined();
+}
 
 /** Store that records which request context each save came from. */
 class ContextRecordingTaskStore extends InMemoryTaskStore {

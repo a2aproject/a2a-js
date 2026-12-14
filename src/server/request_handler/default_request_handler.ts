@@ -132,6 +132,9 @@ export class DefaultRequestHandler implements A2ARequestHandler {
   private readonly validateInputModes: boolean;
   private readonly plugins: PluginManager;
   private readonly drains: DrainRegistry;
+  private readonly busWatchers = new WeakMap<ExecutionEventBus, Set<BusWatcher>>();
+  // Executions still running on each bus. A bus kept alive for an interrupted
+  // task (INPUT_REQUIRED / AUTH_REQUIRED) has none.
   private readonly activeExecutions = new WeakMap<ExecutionEventBus, ActiveBusExecution>();
 
   constructor(
@@ -168,6 +171,13 @@ export class DefaultRequestHandler implements A2ARequestHandler {
         ? (pushContext, streamResponse, taskSnapshot) =>
             this._sendPushNotificationIfNeeded(pushContext, streamResponse, taskSnapshot)
         : undefined,
+      onSaved: (eventBus, published, item) =>
+        this._reportSaved(eventBus, published, item.stampedEvent, item.currentTask),
+      onDrainEnded: (eventBus) => {
+        for (const watcher of [...(this.busWatchers.get(eventBus) ?? [])]) {
+          watcher.onDrainEnded();
+        }
+      },
     });
 
     applyServerPlugins(this, this.plugins, agentCard);
@@ -372,8 +382,6 @@ export class DefaultRequestHandler implements A2ARequestHandler {
         }
       } else if (event.kind === 'statusUpdate' && event.data.status?.state !== undefined) {
         executionState.latestState = event.data.status.state;
-      } else if (event.kind === 'message') {
-        executionState.latestState = undefined;
       }
     };
     eventBus.on('event', listener);
@@ -1102,21 +1110,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     const eventBus = this.eventBusManager.getByTaskId(taskId, context);
     const deliveryBuffer = eventBus ? new StreamDeliveryBuffer<ResubscribeFrame>() : undefined;
     const detach =
-      eventBus && deliveryBuffer
-        ? this.drains.observe(eventBus, {
-            onEvent: (item: DrainItem) => {
-              const frame = toResubscribeFrame(item, taskId);
-              if (frame) {
-                deliveryBuffer.pushValue(frame);
-              }
-            },
-            onError: (processingError: unknown) => {
-              deliveryBuffer.pushError(processingError);
-              deliveryBuffer.finish();
-            },
-            onFinish: () => deliveryBuffer.finish(),
-          })
-        : undefined;
+      eventBus && deliveryBuffer ? this._watchBus(eventBus, taskId, deliveryBuffer) : undefined;
 
     try {
       const task = await this.taskStore.load(taskId, context);
@@ -1160,6 +1154,103 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     } finally {
       deliveryBuffer?.closeConsumer();
       detach?.();
+    }
+  }
+
+  /**
+   * Feeds a resubscriber's buffer from `eventBus` without saving anything.
+   * While this handler's drain is saving the bus's events, each is delivered
+   * once saved, with its server-assigned fields (`generation`, the merged
+   * Task). Otherwise, and for events the drain didn't save (a failed save),
+   * they are delivered as published, in publish order. Ends like an
+   * `ExecutionEventQueue`: after a Message, a terminal or INPUT_REQUIRED
+   * status, or when the bus finishes.
+   */
+  private _watchBus(
+    eventBus: ExecutionEventBus,
+    taskId: string,
+    deliveryBuffer: StreamDeliveryBuffer<ResubscribeFrame>
+  ): () => void {
+    // Events the drain has yet to save, in publish order.
+    const unsaved: AgentExecutionEvent[] = [];
+    let busFinished = false;
+    const deliver = (event: AgentExecutionEvent, frame: ResubscribeFrame | undefined): void => {
+      if (frame) {
+        deliveryBuffer.pushValue(frame);
+      }
+      if (isStreamStopEvent(event)) {
+        deliveryBuffer.finish();
+      }
+    };
+    const deliverUnsaved = (count: number): void => {
+      for (const event of unsaved.splice(0, count)) {
+        deliver(event, toResubscribeFrame(taskId, event));
+      }
+    };
+    const endIfDrained = (): void => {
+      if (this.drains.isDraining(eventBus)) {
+        return;
+      }
+      deliverUnsaved(unsaved.length);
+      if (busFinished) {
+        deliveryBuffer.finish();
+      }
+    };
+
+    const onPublished = (published: AgentExecutionEvent): void => {
+      if (this.drains.isDraining(eventBus)) {
+        unsaved.push(published);
+      } else {
+        deliver(published, toResubscribeFrame(taskId, published));
+      }
+    };
+    // Wait for the drain to save what it already took off the bus.
+    const onFinished = (): void => {
+      busFinished = true;
+      endIfDrained();
+    };
+    const watcher: BusWatcher = {
+      onSaved: (published, stamped, currentTask) => {
+        const position = unsaved.indexOf(published);
+        if (position === -1) {
+          return;
+        }
+        // The drain saves in publish order, so the events before this one weren't saved.
+        deliverUnsaved(position);
+        unsaved.shift();
+        deliver(published, toResubscribeFrame(taskId, published, { stamped, currentTask }));
+      },
+      onDrainEnded: endIfDrained,
+    };
+
+    let watchers = this.busWatchers.get(eventBus);
+    if (!watchers) {
+      watchers = new Set();
+      this.busWatchers.set(eventBus, watchers);
+    }
+    watchers.add(watcher);
+    eventBus.on('event', onPublished);
+    eventBus.on('finished', onFinished);
+    return () => {
+      watchers.delete(watcher);
+      eventBus.off('event', onPublished);
+      eventBus.off('finished', onFinished);
+    };
+  }
+
+  /** Tells the bus's resubscribers that the drain saved `published`. */
+  private _reportSaved(
+    eventBus: ExecutionEventBus,
+    published: AgentExecutionEvent,
+    stamped: AgentExecutionEvent,
+    currentTask: Task | undefined
+  ): void {
+    const watchers = this.busWatchers.get(eventBus);
+    if (!watchers?.size) {
+      return;
+    }
+    for (const watcher of [...watchers]) {
+      watcher.onSaved(published, stamped, currentTask);
     }
   }
 
@@ -1238,73 +1329,93 @@ export class DefaultRequestHandler implements A2ARequestHandler {
 
 export type ExtendedAgentCardProvider = (context: ServerCallContext) => Promise<AgentCard>;
 
+interface ActiveBusExecution {
+  inFlightCount: number;
+  latestState: TaskState | undefined;
+  settled: boolean;
+}
+
+/** A resubscriber watching a bus that requests on this handler may be draining. */
+interface BusWatcher {
+  /** A request saved `published`; `stamped` is the saved event and `currentTask` the task after it. */
+  onSaved(
+    published: AgentExecutionEvent,
+    stamped: AgentExecutionEvent,
+    currentTask: Task | undefined
+  ): void;
+  /** A request stopped draining the bus. */
+  onDrainEnded(): void;
+}
+
 interface ResubscribeFrame {
   response: StreamResponse;
-  /** Server-assigned generation; unset for events forwarded without a drain. */
+  /** Server-assigned generation; unset for events delivered as published. */
   generation: number | undefined;
 }
 
 /**
- * Builds the frame a resubscriber gets for `item`, or `undefined` for events
- * it doesn't get: Messages, other tasks' events, and updates the store
- * ignored. An event forwarded without a drain carries no server-assigned
- * fields, since only the server sets them (§3.2.7). Task frames are cloned,
- * because the task an item borrows may change once the caller returns.
+ * Builds the frame a resubscriber gets for `published`, or `undefined` for
+ * events it doesn't get: Messages, other tasks' events, and status or
+ * artifact updates the store ignored. `saved` is set when a request on this
+ * handler saved the event. An event delivered as published carries no
+ * server-assigned fields, since only the server sets them (§3.2.7).
  */
-function toResubscribeFrame(item: DrainItem, taskId: string): ResubscribeFrame | undefined {
-  const event = item.stampedEvent;
-  const forwarded = item.index < 0;
-  switch (event.kind) {
+function toResubscribeFrame(
+  taskId: string,
+  published: AgentExecutionEvent,
+  saved?: { stamped: AgentExecutionEvent; currentTask: Task | undefined }
+): ResubscribeFrame | undefined {
+  switch (published.kind) {
     case 'message':
       return undefined;
     case 'task': {
-      if (event.data.id !== taskId) {
+      if (published.data.id !== taskId) {
         return undefined;
       }
-      const task = structuredClone(item.currentTask ?? event.data);
-      if (forwarded) {
+      // Cloned now: the store's task may change once the caller returns.
+      const task = structuredClone(saved?.currentTask ?? published.data);
+      if (!saved) {
         delete task.generation;
         delete task.timeline;
       }
       return { response: { payload: { $case: 'task', value: task } }, generation: task.generation };
     }
     case 'statusUpdate': {
-      if (event.data.taskId !== taskId || item.ignored) {
+      // ResultManager returns the event itself when the store ignored the update.
+      if (published.data.taskId !== taskId || saved?.stamped === published) {
         return undefined;
       }
-      const update = forwarded ? { ...event.data, generation: undefined } : event.data;
+      const update =
+        saved?.stamped.kind === 'statusUpdate'
+          ? saved.stamped.data
+          : { ...published.data, generation: undefined };
       return {
         response: { payload: { $case: 'statusUpdate', value: update } },
         generation: update.generation,
       };
     }
     case 'artifactUpdate': {
-      if (event.data.taskId !== taskId || item.ignored) {
+      if (published.data.taskId !== taskId || saved?.stamped === published) {
         return undefined;
       }
-      const update = forwarded
-        ? {
-            ...event.data,
-            generation: undefined,
-            artifact: event.data.artifact && {
-              ...event.data.artifact,
-              startGeneration: undefined,
-              endGeneration: undefined,
-            },
-          }
-        : event.data;
+      const update =
+        saved?.stamped.kind === 'artifactUpdate'
+          ? saved.stamped.data
+          : {
+              ...published.data,
+              generation: undefined,
+              artifact: published.data.artifact && {
+                ...published.data.artifact,
+                startGeneration: undefined,
+                endGeneration: undefined,
+              },
+            };
       return {
         response: { payload: { $case: 'artifactUpdate', value: update } },
         generation: update.generation,
       };
     }
     default:
-      assertUnreachableEvent(event);
+      assertUnreachableEvent(published);
   }
-}
-
-interface ActiveBusExecution {
-  inFlightCount: number;
-  latestState: TaskState | undefined;
-  settled: boolean;
 }

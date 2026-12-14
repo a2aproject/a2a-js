@@ -544,7 +544,7 @@ describe('DefaultRequestHandler.resubscribe (§3.1.6)', () => {
       expect(frameGeneration(frames[0])).toBe(frameGeneration(snapshot)! + 1);
     });
 
-    it('ends with the store error when saving an event fails', async () => {
+    it('delivers an event as published when saving it fails', async () => {
       const { ids, sending, release } = await startRun(
         handler,
         taskStore,
@@ -557,11 +557,16 @@ describe('DefaultRequestHandler.resubscribe (§3.1.6)', () => {
 
       const resubscribe = handler.resubscribe({ id: ids.taskId, tenant: '' }, serverContext);
       await resubscribe.next();
-      // Attach both before the save fails, so each rejection always has a handler.
+      // Attach before the save fails, so the rejection always has a handler.
       const sendFails = expect(sending).rejects.toThrow('store unavailable');
-      const resubscribeFails = expect(collect(resubscribe)).rejects.toThrow('store unavailable');
       release();
-      await Promise.all([sendFails, resubscribeFails]);
+      const frames = await collect(resubscribe);
+      await sendFails;
+
+      expect(
+        frames.map((frame) => (frame.payload!.value as TaskStatusUpdateEvent).status?.state)
+      ).toEqual([TaskState.TASK_STATE_INPUT_REQUIRED]);
+      expect(frameGeneration(frames[0])).toBeUndefined();
     });
 
     it('never saves an event itself', async () => {

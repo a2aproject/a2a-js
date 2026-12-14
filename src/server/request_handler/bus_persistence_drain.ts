@@ -14,7 +14,7 @@ import type { PluginManager } from '../../plugins/types.js';
 
 /** One processed bus event, delivered to every subscriber whose slice includes it. */
 export interface DrainItem {
-  /** Position of the event in publish order on the drain's bus; -1 for a raw bus event. */
+  /** Position of the event in publish order on the drain's bus. */
   index: number;
   /** The event as saved, carrying server-assigned fields such as `generation`. */
   stampedEvent: AgentExecutionEvent;
@@ -64,6 +64,10 @@ export interface DrainDependencies {
     streamResponse: StreamResponse,
     task?: Task
   ): Promise<void>;
+  /** Called after the store saved or ignored an event, with the event as published. */
+  onSaved(eventBus: ExecutionEventBus, published: AgentExecutionEvent, item: DrainItem): void;
+  /** Called when a drain on `eventBus` stops. */
+  onDrainEnded(eventBus: ExecutionEventBus): void;
 }
 
 /**
@@ -91,14 +95,10 @@ export function toClonedStreamResponse(item: DrainItem): StreamResponse {
   }
 }
 
-/**
- * Owns a handler's drains: at most one drain per bus that requests can join,
- * and the resubscribers watching each bus.
- */
+/** Owns a handler's drains: at most one drain per bus that requests can join. */
 export class DrainRegistry {
   private readonly dependencies: DrainDependencies;
   private readonly drains = new WeakMap<ExecutionEventBus, BusPersistenceDrain>();
-  private readonly observations = new WeakMap<ExecutionEventBus, Set<Observation>>();
 
   constructor(dependencies: DrainDependencies) {
     this.dependencies = dependencies;
@@ -109,22 +109,24 @@ export class DrainRegistry {
     return this.drains.get(eventBus)?.joinable === true;
   }
 
+  /** Whether a drain on `eventBus` is still saving events. */
+  isDraining(eventBus: ExecutionEventBus): boolean {
+    return this.drains.has(eventBus);
+  }
+
   /** Joins the bus's drain, starting one when none can be joined. */
   join(eventBus: ExecutionEventBus, taskId: string, init: ExecutionScopeInit): DrainMembership {
     let drain = this.drains.get(eventBus);
-    const startsDrain = !drain?.joinable;
-    if (!drain || startsDrain) {
+    if (!drain?.joinable) {
       drain = new BusPersistenceDrain(eventBus, taskId, this.dependencies, (finishedDrain) => {
         if (this.drains.get(eventBus) === finishedDrain) {
           this.drains.delete(eventBus);
         }
+        this.dependencies.onDrainEnded(eventBus);
       });
       this.drains.set(eventBus, drain);
     }
     const scope = drain.addScope(init);
-    if (startsDrain) {
-      this.handOverObservations(eventBus, drain);
-    }
 
     const joinedDrain = drain;
     let unsubscribe = (): void => {};
@@ -140,120 +142,6 @@ export class DrainRegistry {
       wait: () => joinedDrain.wait(scope),
     };
   }
-
-  /**
-   * Delivers a bus's events to a resubscriber without saving anything. While a
-   * drain runs, the resubscriber gets its processed events, following each new
-   * drain the bus gets; with none running, it gets the raw bus events.
-   */
-  observe(eventBus: ExecutionEventBus, observer: DrainSubscriber): () => void {
-    const observation: Observation = { observer, subscriptions: new Map(), closed: false };
-    let observations = this.observations.get(eventBus);
-    if (!observations) {
-      observations = new Set();
-      this.observations.set(eventBus, observations);
-    }
-    observations.add(observation);
-    this.attach(eventBus, observation);
-    return () => this.endObservation(eventBus, observation, false);
-  }
-
-  private attach(eventBus: ExecutionEventBus, observation: Observation): void {
-    const drain = this.drains.get(eventBus);
-    if (drain) {
-      this.subscribeObservation(eventBus, observation, drain, drain.nextEventIndex);
-    } else {
-      this.forwardRawEvents(eventBus, observation);
-    }
-  }
-
-  /** Moves raw observers onto a new drain, and adds it for observers of a drain that is retiring. */
-  private handOverObservations(eventBus: ExecutionEventBus, drain: BusPersistenceDrain): void {
-    for (const observation of this.observations.get(eventBus) ?? []) {
-      observation.subscriptions.get(RAW)?.();
-      observation.subscriptions.delete(RAW);
-      this.subscribeObservation(eventBus, observation, drain, 0);
-    }
-  }
-
-  private subscribeObservation(
-    eventBus: ExecutionEventBus,
-    observation: Observation,
-    drain: BusPersistenceDrain,
-    firstIndex: number
-  ): void {
-    const unsubscribe = drain.subscribe(
-      {
-        onEvent: (item) => observation.observer.onEvent(item),
-        onError: (processingError) => {
-          observation.observer.onError(processingError);
-          this.endObservation(eventBus, observation, false);
-        },
-        onFinish: () => {
-          observation.subscriptions.delete(drain);
-          if (observation.subscriptions.size > 0) {
-            return;
-          }
-          if (drain.abandoned) {
-            this.attach(eventBus, observation);
-          } else {
-            this.endObservation(eventBus, observation, true);
-          }
-        },
-      },
-      firstIndex
-    );
-    observation.subscriptions.set(drain, unsubscribe);
-  }
-
-  /** Forwards bus events as published, ending like an `ExecutionEventQueue` does. */
-  private forwardRawEvents(eventBus: ExecutionEventBus, observation: Observation): void {
-    const onEvent = (event: AgentExecutionEvent): void => {
-      observation.observer.onEvent({
-        index: -1,
-        stampedEvent: event,
-        currentTask: undefined,
-        ignored: false,
-      });
-      if (isStreamStopEvent(event)) {
-        this.endObservation(eventBus, observation, true);
-      }
-    };
-    const onFinished = (): void => this.endObservation(eventBus, observation, true);
-    eventBus.on('event', onEvent);
-    eventBus.on('finished', onFinished);
-    observation.subscriptions.set(RAW, () => {
-      eventBus.off('event', onEvent);
-      eventBus.off('finished', onFinished);
-    });
-  }
-
-  private endObservation(
-    eventBus: ExecutionEventBus,
-    observation: Observation,
-    notify: boolean
-  ): void {
-    if (observation.closed) {
-      return;
-    }
-    observation.closed = true;
-    for (const unsubscribe of observation.subscriptions.values()) {
-      unsubscribe();
-    }
-    observation.subscriptions.clear();
-    this.observations.get(eventBus)?.delete(observation);
-    if (notify) {
-      observation.observer.onFinish();
-    }
-  }
-}
-
-const RAW = 'raw';
-
-interface Observation {
-  readonly observer: DrainSubscriber;
-  readonly subscriptions: Map<BusPersistenceDrain | typeof RAW, () => void>;
-  closed: boolean;
 }
 
 interface ExecutionScope {
@@ -307,7 +195,6 @@ class BusPersistenceDrain {
   private lastStopIndex = -1;
   private busFinished = false;
   private retired = false;
-  private wasAbandoned = false;
   private finished = false;
   private wakeRun?: () => void;
 
@@ -332,19 +219,6 @@ class BusPersistenceDrain {
 
   get joinable(): boolean {
     return !this.retired && !this.busFinished;
-  }
-
-  get abandoned(): boolean {
-    return this.wasAbandoned;
-  }
-
-  /**
-   * Index the next published event will get. A resubscriber starts here, as
-   * an `ExecutionEventQueue` attached now would. Events published but not yet
-   * saved when it loads its snapshot are missed, as on a queue.
-   */
-  get nextEventIndex(): number {
-    return this.publishedCount;
   }
 
   addScope(init: ExecutionScopeInit): ExecutionScope {
@@ -387,7 +261,6 @@ class BusPersistenceDrain {
     this.lastJoinIndex = this.scopes.at(-1)?.fromIndex ?? 0;
     if (this.scopes.length === 0) {
       // Nothing was published, so `run` is idle: finish now, before the caller resumes.
-      this.wasAbandoned = true;
       this.finish();
     } else if (this.lastJoinIndex <= this.lastStopIndex) {
       // The withdrawn scope was the only reason to continue past the last stop event.
@@ -453,6 +326,7 @@ class BusPersistenceDrain {
             ? undefined
             : this.pushPayload(item, scope);
         this.fanOut(item);
+        this.dependencies.onSaved(this.eventBus, event, item);
         if (pushPayload) {
           await this.push(scope, pushPayload);
         }
