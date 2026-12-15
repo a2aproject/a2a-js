@@ -527,6 +527,89 @@ describe('shared persistence drain', () => {
     expect((outcome as Task).status?.state).toBe(TaskState.TASK_STATE_FAILED);
   });
 
+  it('a resubscriber gets an event that failed to save before the saved events after it', async () => {
+    const publishAuth = deferred();
+    const authSaving = deferred();
+    const authGate = deferred();
+    const taskStore = new HookedTaskStore(async (task) => {
+      if (task.status?.state === TaskState.TASK_STATE_AUTH_REQUIRED) {
+        authSaving.resolve();
+        await authGate.promise;
+        throw new Error('AUTH_REQUIRED save failed');
+      }
+    });
+    const executor = new ScriptedExecutor(async (bus, ctx) => {
+      bus.publish(taskEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_SUBMITTED));
+      await publishAuth.promise;
+      bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_AUTH_REQUIRED));
+    });
+    const handler = makeHandler(executor, { taskStore });
+
+    const stream = handler.sendMessageStream(makeParams('failed-order-1'), serverContext);
+    await stream.next();
+    const streamFails = expect(stream.next()).rejects.toThrow('AUTH_REQUIRED save failed');
+    const resubscribe = subscribeTo(handler, executor);
+    await resubscribe.next();
+    publishAuth.resolve();
+    await authSaving.promise;
+    // The cancel joins while AUTH_REQUIRED is failing to save, so CANCELED is saved after it.
+    const canceling = cancel(handler, executor);
+    await vi.waitFor(() => expect(executor.cancelCalls).toBe(1));
+    authGate.resolve();
+    await streamFails;
+    await canceling;
+
+    // The unsaved AUTH_REQUIRED comes first, then CANCELED as saved (Task=1, CANCELED=2).
+    const frames = await drain(resubscribe);
+    expect(frames.map((frame) => [frameState(frame), frameGeneration(frame)])).toEqual([
+      [TaskState.TASK_STATE_AUTH_REQUIRED, undefined],
+      [TaskState.TASK_STATE_CANCELED, 2],
+    ]);
+  });
+
+  it('does not save FAILED when a stream still waiting got the error', async () => {
+    const taskStore = new HookedTaskStore(async (task) => {
+      if (task.status?.state === TaskState.TASK_STATE_COMPLETED) {
+        throw new Error('COMPLETED save failed');
+      }
+    });
+    const finishFirstTurn = deferred();
+    const executor = new ScriptedExecutor(
+      async (bus, ctx) => {
+        bus.publish(taskEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_SUBMITTED));
+        bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_WORKING));
+        await finishFirstTurn.promise;
+      },
+      (bus, ctx) => {
+        bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_WORKING));
+        bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_COMPLETED));
+      }
+    );
+    const handler = makeHandler(executor, { taskStore });
+    const stream = handler.sendMessageStream(makeParams('attended-1'), serverContext);
+    await stream.next();
+    await stream.next();
+    const streamOutcome = drain(stream).catch((streamError: Error) => streamError);
+
+    // A non-blocking follow-up leaves at its first event; COMPLETED then fails in its slice.
+    const nonBlocking = followUp('attended-2', executor.taskId, executor.contextId);
+    nonBlocking.configuration = {
+      acceptedOutputModes: [],
+      returnImmediately: true,
+      taskPushNotificationConfig: undefined,
+    };
+    await handler.sendMessage(nonBlocking, serverContext);
+
+    // The stream still watching the task gets the error, so nothing marks the task FAILED.
+    expect(((await streamOutcome) as Error).message).toBe('COMPLETED save failed');
+    // Give a FAILED write, if one were made, time to land.
+    await sleep(20);
+    expect((await taskStore.load(executor.taskId, serverContext))?.status?.state).toBe(
+      TaskState.TASK_STATE_WORKING
+    );
+    finishFirstTurn.resolve();
+  });
+
   it('a cancel the executor rejects does not stop a follow-up that joined after it', async () => {
     const cancelEntered = deferred();
     const cancelGate = deferred();
@@ -602,6 +685,75 @@ describe('shared persistence drain', () => {
     });
   });
 
+  it('a cancel the executor only flags, sent while INPUT_REQUIRED is saving, does not hang', async () => {
+    const inputSaving = deferred();
+    const saveGate = deferred();
+    const finishTurn = deferred();
+    const taskStore = new HookedTaskStore(async (task) => {
+      if (task.status?.state === TaskState.TASK_STATE_INPUT_REQUIRED) {
+        inputSaving.resolve();
+        await saveGate.promise;
+      }
+    });
+    const executor = new ScriptedExecutor(async (bus, ctx) => {
+      bus.publish(taskEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_SUBMITTED));
+      bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_INPUT_REQUIRED));
+      // Still cleaning up when the cancel arrives.
+      await finishTurn.promise;
+    });
+    // Flags the task for the running turn and publishes nothing.
+    executor.cancelTask = async () => {
+      executor.cancelCalls += 1;
+    };
+    const handler = makeHandler(executor, { taskStore });
+
+    const sending = handler.sendMessage(makeParams('flag-cancel-1'), serverContext);
+    await inputSaving.promise;
+    const canceling = cancel(handler, executor);
+    await vi.waitFor(() => expect(executor.cancelCalls).toBe(1));
+    saveGate.resolve();
+    await sending;
+    finishTurn.resolve();
+
+    const outcome = await settlesWithin(
+      canceling.catch((cancelError: Error) => cancelError),
+      2_000
+    );
+    expect(outcome).not.toBe('pending');
+    // Nothing was canceled: the task stays at INPUT_REQUIRED.
+    expect((outcome as Error).message).toContain('Task not cancelable');
+  });
+
+  it("a cancel that joins a running turn leaves the turn's events in the turn's context", async () => {
+    const savedBy: string[] = [];
+    const taskStore = new ContextRecordingTaskStore(savedBy);
+    const finishTurn = deferred();
+    const executor = new ScriptedExecutor(async (bus, ctx) => {
+      bus.publish(taskEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_SUBMITTED));
+      await finishTurn.promise;
+      bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_CANCELED));
+    });
+    // Flags the task; the running turn publishes CANCELED itself.
+    executor.cancelTask = async () => {
+      executor.cancelCalls += 1;
+      finishTurn.resolve();
+    };
+    const handler = makeHandler(executor, { taskStore });
+    const turnContext = new ServerCallContext({ state: new Map([['request', 'turn']]) });
+    const cancelContext = new ServerCallContext({ state: new Map([['request', 'cancel']]) });
+
+    const nonBlocking = makeParams('turn-context-1');
+    nonBlocking.configuration = {
+      acceptedOutputModes: [],
+      returnImmediately: true,
+      taskPushNotificationConfig: undefined,
+    };
+    await handler.sendMessage(nonBlocking, turnContext);
+    await handler.cancelTask({ id: executor.taskId, tenant: '', metadata: {} }, cancelContext);
+
+    expect(savedBy).toEqual(['turn', 'turn']);
+  });
+
   it('a second cancel that joins while CANCELED is saving resolves with the first', async () => {
     const canceledSaving = deferred();
     const saveGate = deferred();
@@ -634,10 +786,48 @@ describe('shared persistence drain', () => {
 
     const results = await settlesWithin(Promise.all([firstCancel, secondCancel]), 2_000);
     expect(results).not.toBe('pending');
-    expect((results as Task[]).map((task) => task.status?.state)).toEqual([
-      TaskState.TASK_STATE_CANCELED,
-      TaskState.TASK_STATE_CANCELED,
+    // Task(WORKING)=2, INPUT_REQUIRED=3, CANCELED=4, saved once.
+    expect((results as Task[]).map((task) => [task.status?.state, task.generation])).toEqual([
+      [TaskState.TASK_STATE_CANCELED, 4],
+      [TaskState.TASK_STATE_CANCELED, 4],
     ]);
+  });
+
+  it('both cancels get the store error when saving CANCELED fails', async () => {
+    const cancelEntered = deferred();
+    const cancelGate = deferred();
+    const taskStore = new HookedTaskStore(async (task) => {
+      if (task.status?.state === TaskState.TASK_STATE_CANCELED) {
+        throw new Error('store down');
+      }
+    });
+    const executor = new ScriptedExecutor((bus, ctx) => {
+      bus.publish(taskEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_SUBMITTED));
+      bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_INPUT_REQUIRED));
+    });
+    executor.cancelTask = async (taskId, bus) => {
+      executor.cancelCalls += 1;
+      if (executor.cancelCalls === 1) {
+        cancelEntered.resolve();
+        await cancelGate.promise;
+        bus.publish(statusEvent(taskId, executor.contextId, TaskState.TASK_STATE_CANCELED));
+      }
+    };
+    const handler = makeHandler(executor, { taskStore });
+    await handler.sendMessage(makeParams('cancel-error-both-1'), serverContext);
+    await vi.waitFor(() => expect(executor.turnsFinished).toBe(1));
+
+    const firstCancel = cancel(handler, executor);
+    const firstFails = expect(firstCancel).rejects.toThrow('store down');
+    await cancelEntered.promise;
+    // The second cancel joins before CANCELED is published, so it owns that event.
+    const secondCancel = cancel(handler, executor);
+    const secondFails = expect(secondCancel).rejects.toThrow('store down');
+    await vi.waitFor(() => expect(executor.cancelCalls).toBe(2));
+    cancelGate.resolve();
+
+    await firstFails;
+    await secondFails;
   });
 
   it('closes a stream on a terminal update the store ignored, so the client sees the end', async () => {

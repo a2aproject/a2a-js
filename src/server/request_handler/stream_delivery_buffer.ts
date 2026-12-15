@@ -17,10 +17,6 @@ export class StreamDeliveryBuffer<T> {
     return this.consumerClosed;
   }
 
-  public isFinished(): boolean {
-    return this.finished;
-  }
-
   public pushValue(value: T): void {
     if (this.consumerClosed || this.finished) {
       return;

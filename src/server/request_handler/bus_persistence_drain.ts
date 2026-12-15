@@ -35,12 +35,17 @@ export interface DrainSubscriber {
   onFinish(): void;
 }
 
-/** The request joining a drain. Events published from then on are saved and pushed in its context. */
+/**
+ * The request joining a drain. Events published from then on are saved and
+ * pushed in its context, except for a cancel: it starts no turn of its own, so
+ * it keeps the context of the request already on the drain, if there is one.
+ */
 export interface ExecutionScopeInit {
   callContext: ServerCallContext;
   userMessage?: Message;
   /** Trims pushed Task payloads like the request's own responses. Unset pushes the full Task. */
   pushConfig?: SendMessageConfiguration;
+  isCancel?: boolean;
 }
 
 /** A request's place in a drain. */
@@ -150,7 +155,6 @@ interface ExecutionScope {
   readonly resultManager: ResultManager;
   readonly pushConfig?: SendMessageConfiguration;
   callerAttached: boolean;
-  error?: { cause: unknown };
 }
 
 function isTerminalUpdate(event: AgentExecutionEvent, ignored: boolean): boolean {
@@ -185,6 +189,8 @@ class BusPersistenceDrain {
   private readonly onFinished: (drain: BusPersistenceDrain) => void;
   private readonly inbox: AgentExecutionEvent[] = [];
   private readonly scopes: ExecutionScope[] = [];
+  /** Events that failed to save, by index, for `wait`. */
+  private readonly failures: { index: number; cause: unknown }[] = [];
   /** Each subscriber with the index of the first event it receives. */
   private readonly subscribers = new Map<DrainSubscriber, number>();
   private readonly settled: Promise<void>;
@@ -222,19 +228,18 @@ class BusPersistenceDrain {
   }
 
   addScope(init: ExecutionScopeInit): ExecutionScope {
-    const resultManager = new ResultManager(
-      this.dependencies.taskStore,
-      init.callContext,
-      this.dependencies.plugins
-    );
+    const running = init.isCancel ? this.scopes.at(-1) : undefined;
+    const resultManager =
+      running?.resultManager ??
+      new ResultManager(this.dependencies.taskStore, init.callContext, this.dependencies.plugins);
     if (init.userMessage) {
       resultManager.setContext(init.userMessage);
     }
     const scope: ExecutionScope = {
       fromIndex: this.publishedCount,
-      callContext: init.callContext,
+      callContext: running?.callContext ?? init.callContext,
       resultManager,
-      pushConfig: init.pushConfig,
+      pushConfig: running?.pushConfig ?? init.pushConfig,
       callerAttached: true,
     };
     this.scopes.push(scope);
@@ -270,8 +275,9 @@ class BusPersistenceDrain {
 
   async wait(scope: ExecutionScope): Promise<void> {
     await this.settled;
-    if (scope.error) {
-      throw scope.error.cause;
+    const failure = this.failures.find((failed) => failed.index >= scope.fromIndex);
+    if (failure) {
+      throw failure.cause;
     }
   }
 
@@ -421,8 +427,9 @@ class BusPersistenceDrain {
 
   /**
    * Reports a failed event to the subscribers whose slice includes it. When
-   * the request it belongs to is no longer waiting, saves a FAILED status
-   * instead, so the task does not stay in progress with nobody told.
+   * nobody is told, because the request it belongs to left and no subscriber
+   * gets it, saves a FAILED status instead, so the task does not stay in
+   * progress unnoticed.
    */
   private async fail(
     index: number,
@@ -430,15 +437,16 @@ class BusPersistenceDrain {
     processingError: unknown
   ): Promise<void> {
     console.error(`Event processing loop failed for task ${this.taskId}:`, processingError);
-    scope.error ??= { cause: processingError };
+    this.failures.push({ index, cause: processingError });
     // Decide first: a subscriber leaves its scope when it receives the error.
-    const unattended = !scope.callerAttached;
+    let notified = scope.callerAttached;
     for (const [subscriber, firstIndex] of [...this.subscribers]) {
       if (index >= firstIndex) {
         subscriber.onError(processingError);
+        notified = true;
       }
     }
-    if (unattended) {
+    if (!notified) {
       await this.persistFailedStatus(scope, processingError);
     }
   }

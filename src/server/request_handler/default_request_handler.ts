@@ -786,9 +786,6 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     let streamPattern = StreamPattern.UNDETERMINED;
     membership.listen({
       onEvent: (item: DrainItem) => {
-        if (deliveryBuffer.isConsumerClosed() || deliveryBuffer.isFinished()) {
-          return;
-        }
         try {
           streamPattern = this._advanceStreamPattern(item.stampedEvent, streamPattern);
         } catch (patternError) {
@@ -889,26 +886,31 @@ export class DefaultRequestHandler implements A2ARequestHandler {
       throw new TaskNotCancelableError(`Task not cancelable: ${params.id}`);
     }
 
-    const eventBus = this.eventBusManager.getByTaskId(taskId, context);
-    if (eventBus) {
-      if (!this.drains.hasJoinableDrain(eventBus)) {
-        // Nothing is draining the bus, so the task may have ended since the load
-        // above (e.g. a concurrent cancel): don't signal the executor again.
-        const refreshedTask = await this.taskStore.load(taskId, context);
-        if (!refreshedTask) {
-          throw new TaskNotFoundError(`Task not found: ${params.id}`);
-        }
-        const refreshedState = refreshedTask.status?.state;
-        if (refreshedState === TaskState.TASK_STATE_CANCELED) {
-          return refreshedTask;
-        }
-        if (refreshedState !== undefined && TERMINAL_STATE_LIST.includes(refreshedState)) {
-          throw new TaskNotCancelableError(`Task not cancelable: ${params.id}`);
-        }
+    let eventBus = this.eventBusManager.getByTaskId(taskId, context);
+    if (eventBus && !this.drains.hasJoinableDrain(eventBus)) {
+      // Nothing is draining the bus, so the task may have ended since the load
+      // above (e.g. a concurrent cancel): don't signal the executor again.
+      const refreshedTask = await this.taskStore.load(taskId, context);
+      if (!refreshedTask) {
+        throw new TaskNotFoundError(`Task not found: ${params.id}`);
       }
+      const refreshedState = refreshedTask.status?.state;
+      if (refreshedState === TaskState.TASK_STATE_CANCELED) {
+        return refreshedTask;
+      }
+      if (refreshedState !== undefined && TERMINAL_STATE_LIST.includes(refreshedState)) {
+        throw new TaskNotCancelableError(`Task not cancelable: ${params.id}`);
+      }
+      // The bus may have been settled during the load.
+      eventBus = this.eventBusManager.getByTaskId(taskId, context);
+    }
+    if (eventBus) {
       // Join the bus's drain, or start one, so the CANCELED transition is saved
       // once and in order with the events before it.
-      const membership = this.drains.join(eventBus, taskId, { callContext: context });
+      const membership = this.drains.join(eventBus, taskId, {
+        callContext: context,
+        isCancel: true,
+      });
       let canceledByServer: boolean;
       try {
         canceledByServer = await this._requestExecutorCancel(task, eventBus);
@@ -916,6 +918,11 @@ export class DefaultRequestHandler implements A2ARequestHandler {
         membership.leave();
         membership.abandon();
         throw cancelError;
+      }
+      if (!canceledByServer) {
+        // A cancel the executor only flagged published nothing: withdraw it, so
+        // the drain stops where it would have without it.
+        membership.abandon();
       }
       await membership.wait();
       membership.leave();
