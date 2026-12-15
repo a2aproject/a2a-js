@@ -22,7 +22,10 @@ const DATA_PART_COMPAT_FLAG = 'data_part_compat';
 
 function isPlainObject(value: unknown): value is { [k: string]: unknown } {
   return (
-    typeof value === 'object' && value !== null && !Array.isArray(value) && !Buffer.isBuffer(value)
+    typeof value === 'object' &&
+    value !== null &&
+    !Array.isArray(value) &&
+    !globalThis.Buffer?.isBuffer(value)
   );
 }
 

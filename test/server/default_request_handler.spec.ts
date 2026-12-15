@@ -4012,6 +4012,70 @@ describe('DefaultRequestHandler as A2ARequestHandler', () => {
     expect((mockAgentExecutor as MockAgentExecutor).cancelTask).not.toHaveBeenCalled();
   });
 
+  for (const interruptedState of [
+    TaskState.TASK_STATE_INPUT_REQUIRED,
+    TaskState.TASK_STATE_AUTH_REQUIRED,
+  ]) {
+    it(`cancelTask: cancels a task paused in ${TaskState[interruptedState]} when no execute() is running`, async () => {
+      // The bus stays alive after execute() returns in an interrupted state.
+      // An executor whose cancelTask only flags the task for its execute()
+      // loop (as the SDK samples do) publishes nothing then, and cancelTask
+      // used to wait on the drain forever.
+      const flagged = new Set<string>();
+      const executor: AgentExecutor = {
+        cancelTask: async (taskId) => {
+          flagged.add(taskId);
+        },
+        execute: async (ctx, bus) => {
+          bus.publish(
+            AgentEvent.task({
+              id: ctx.taskId,
+              contextId: ctx.contextId,
+              status: { state: TaskState.TASK_STATE_WORKING, message: undefined, timestamp: '' },
+              artifacts: [],
+              history: [],
+              metadata: {},
+            } as Task)
+          );
+          bus.publish(
+            AgentEvent.statusUpdate({
+              taskId: ctx.taskId,
+              contextId: ctx.contextId,
+              status: { state: interruptedState, message: undefined, timestamp: '' },
+              metadata: {},
+            })
+          );
+        },
+      };
+      handler = new DefaultRequestHandler(
+        testAgentCard,
+        mockTaskStore,
+        executor,
+        executionEventBusManager
+      );
+
+      const paused = (await handler.sendMessage(
+        { message: createTestMessage('msg-paused', 'pause') } as SendMessageRequest,
+        serverCallContext
+      )) as Task;
+      assert.equal(paused.status.state, interruptedState);
+      assert.isDefined(executionEventBusManager.getByTaskId(paused.id, serverCallContext));
+
+      const outcome = await Promise.race([
+        handler.cancelTask({ id: paused.id, tenant: '', metadata: {} }, serverCallContext),
+        new Promise<'timed out'>((resolve) => setTimeout(() => resolve('timed out'), 1000)),
+      ]);
+
+      assert.notEqual(outcome, 'timed out', 'cancelTask never resolved');
+      assert.equal((outcome as Task).status.state, TaskState.TASK_STATE_CANCELED);
+      expect(flagged.has(paused.id)).toBe(true);
+      const stored = await mockTaskStore.load(paused.id, serverCallContext);
+      assert.equal(stored!.status.state, TaskState.TASK_STATE_CANCELED);
+      // The task is terminal now, so its bus is released.
+      assert.isUndefined(executionEventBusManager.getByTaskId(paused.id, serverCallContext));
+    });
+  }
+
   it('cancelTask: does not clobber a task a concurrent executor just completed', async () => {
     // Regression: cancel used load→check→mutate→save with no lock, so a
     // COMPLETED status written by a racing executor between the check and
