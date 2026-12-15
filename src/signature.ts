@@ -87,6 +87,94 @@ export function generateAgentCardSignature(
   };
 }
 
+/**
+ * Maximum number of signature entries accepted on an Agent Card by default.
+ *
+ * High enough for multi-signature setups (such as key rotation or co-signing)
+ * while preventing an untrusted card from triggering unbounded key lookups
+ * and signature verifications.
+ */
+export const MAX_AGENT_CARD_SIGNATURES = 16;
+
+/**
+ * Default JWS `alg` header values permitted by {@link verifyAgentCardSignature}.
+ *
+ * Restricted to asymmetric public-key JWS algorithms supported by `jose` so
+ * symmetric MAC algorithms (`HS256`, `HS384`, `HS512`) cannot be accepted
+ * when verifying cards against a public key provider.
+ */
+export const DEFAULT_ALLOWED_ALGORITHMS: readonly string[] = Object.freeze([
+  'ES256',
+  'ES384',
+  'ES512',
+  'RS256',
+  'RS384',
+  'RS512',
+  'PS256',
+  'PS384',
+  'PS512',
+  'EdDSA',
+  'Ed25519',
+  'ML-DSA-44',
+  'ML-DSA-65',
+  'ML-DSA-87',
+]);
+
+const DEFAULT_ALLOWED_ALGORITHMS_LIST = [...DEFAULT_ALLOWED_ALGORITHMS];
+const DEFAULT_ALLOWED_ALGORITHMS_SET: ReadonlySet<string> = new Set(DEFAULT_ALLOWED_ALGORITHMS);
+
+/** Options for {@link verifyAgentCardSignature}. */
+export interface VerifyAgentCardSignatureOptions {
+  /**
+   * JWS `alg` header values permitted when verifying signatures.
+   *
+   * Defaults to {@link DEFAULT_ALLOWED_ALGORITHMS}.
+   */
+  algorithms?: readonly string[];
+
+  /**
+   * Maximum number of entries allowed in `agentCard.signatures`.
+   *
+   * Cards carrying more entries than this bound are rejected before
+   * canonicalization or key lookup. Defaults to
+   * {@link MAX_AGENT_CARD_SIGNATURES}.
+   */
+  maxSignatures?: number;
+}
+
+function resolveAllowedAlgorithms(algorithms?: readonly string[]): {
+  list: string[];
+  set: ReadonlySet<string>;
+} {
+  if (algorithms === undefined) {
+    return { list: DEFAULT_ALLOWED_ALGORITHMS_LIST, set: DEFAULT_ALLOWED_ALGORITHMS_SET };
+  }
+  if (!Array.isArray(algorithms) || algorithms.length === 0) {
+    throw new RangeError('algorithms must be a non-empty array of JWS algorithm names.');
+  }
+  const set = new Set<string>();
+  for (const alg of algorithms) {
+    if (typeof alg !== 'string' || alg.length === 0) {
+      throw new TypeError('algorithms entries must be non-empty strings.');
+    }
+    if (alg.toLowerCase() === 'none') {
+      throw new RangeError('Unsecured JWS algorithm "none" is not allowed.');
+    }
+    set.add(alg);
+  }
+  return { list: [...set], set };
+}
+
+function resolveMaxSignatures(maxSignatures?: number): number {
+  if (maxSignatures === undefined) {
+    return MAX_AGENT_CARD_SIGNATURES;
+  }
+  if (typeof maxSignatures !== 'number' || !Number.isInteger(maxSignatures) || maxSignatures < 1) {
+    throw new RangeError('maxSignatures must be a positive integer.');
+  }
+  return maxSignatures;
+}
+
 /** Verifies an agent card's signatures, throwing if none are valid. */
 export type AgentCardSignatureVerifier = (agentCard: AgentCard) => Promise<void>;
 
@@ -94,6 +182,11 @@ export type AgentCardSignatureVerifier = (agentCard: AgentCard) => Promise<void>
  * Creates an {@link AgentCardSignatureVerifier} that succeeds if at least
  * one signature on the card verifies against a key returned by
  * `retrievePublicKey(kid, jku)`.
+ *
+ * By default, only asymmetric JWS algorithms in
+ * {@link DEFAULT_ALLOWED_ALGORITHMS} are accepted and cards with more than
+ * {@link MAX_AGENT_CARD_SIGNATURES} entries are rejected before key lookup.
+ * Both defaults can be configured via `options`.
  *
  * Note that the payload is normalized by {@link canonicalizeAgentCard}, so
  * fields outside the v1.0 schema are not covered by the signature and a
@@ -111,11 +204,23 @@ export function verifyAgentCardSignature(
   retrievePublicKey: (
     kid: string,
     jku?: string
-  ) => Promise<jose.CryptoKey | jose.KeyObject | jose.JWK>
+  ) => Promise<jose.CryptoKey | jose.KeyObject | jose.JWK>,
+  options?: VerifyAgentCardSignatureOptions
 ): AgentCardSignatureVerifier {
+  const { list: allowedAlgorithmsList, set: allowedAlgorithms } = resolveAllowedAlgorithms(
+    options?.algorithms
+  );
+  const maxSignatures = resolveMaxSignatures(options?.maxSignatures);
+
   return async (agentCard: AgentCard): Promise<void> => {
     if (!agentCard.signatures?.length) {
       throw new Error('No signatures found on agent card to verify.');
+    }
+
+    if (agentCard.signatures.length > maxSignatures) {
+      throw new Error(
+        `Agent card has ${agentCard.signatures.length} signatures, exceeding the maximum allowed (${maxSignatures}).`
+      );
     }
 
     let canonicalPayload: string;
@@ -132,9 +237,30 @@ export function verifyAgentCardSignature(
 
     for (const signatureEntry of agentCard.signatures) {
       try {
+        if (
+          !signatureEntry ||
+          typeof signatureEntry.signature !== 'string' ||
+          !signatureEntry.signature
+        ) {
+          throw new Error('Missing required signature field');
+        }
+
         const protectedHeader = jose.decodeProtectedHeader(signatureEntry);
-        if (!protectedHeader.kid || !protectedHeader.typ || !protectedHeader.alg) {
+        if (
+          typeof protectedHeader.kid !== 'string' ||
+          !protectedHeader.kid ||
+          typeof protectedHeader.typ !== 'string' ||
+          !protectedHeader.typ ||
+          typeof protectedHeader.alg !== 'string' ||
+          !protectedHeader.alg
+        ) {
           throw new Error('Missing required header parameters (kid, typ, alg)');
+        }
+        if (protectedHeader.jku !== undefined && typeof protectedHeader.jku !== 'string') {
+          throw new Error('Invalid header parameter: jku must be a string');
+        }
+        if (!allowedAlgorithms.has(protectedHeader.alg)) {
+          throw new Error(`Signature algorithm "${protectedHeader.alg}" is not allowed`);
         }
 
         const publicKey = await retrievePublicKey(protectedHeader.kid, protectedHeader.jku);
@@ -145,7 +271,7 @@ export function verifyAgentCardSignature(
           header: signatureEntry.header as jose.JWSHeaderParameters,
         };
 
-        await jose.flattenedVerify(jws, publicKey);
+        await jose.flattenedVerify(jws, publicKey, { algorithms: allowedAlgorithmsList });
         return;
       } catch (error) {
         console.debug('Signature verification on entry was not successful:', signatureEntry, error);

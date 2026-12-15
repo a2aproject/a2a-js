@@ -5,9 +5,11 @@ import {
   verifyAgentCardSignature,
   canonicalizeAgentCard,
   CanonicalizationError,
+  DEFAULT_ALLOWED_ALGORITHMS,
+  MAX_AGENT_CARD_SIGNATURES,
   MAX_CANONICALIZATION_DEPTH,
 } from '../src/signature.js';
-import { AgentCard } from '../src/index.js';
+import { AgentCard, AgentCardSignature } from '../src/index.js';
 
 let mockAgentCard: AgentCard;
 let privateKey: jose.CryptoKey;
@@ -417,6 +419,300 @@ describe('Agent Card Signature', () => {
         'test-key-1',
         'https://example.com/.well-known/jwks.json'
       );
+    });
+
+    it.each(['HS256', 'HS384', 'HS512'] as const)(
+      'should reject symmetric %s signatures by default without calling retrievePublicKey',
+      async (symmetricAlg) => {
+        const octJwk: jose.JWK = {
+          kty: 'oct',
+          k: jose.base64url.encode(new Uint8Array(64).fill(7)),
+        };
+        const signer = generateAgentCardSignature(octJwk, {
+          alg: symmetricAlg,
+          kid: 'symmetric-key-1',
+          typ: 'JOSE',
+        });
+        const signedCard = await signer(mockAgentCard);
+
+        const symmetricKeyProvider = vi.fn(async () => octJwk);
+        const verifier = verifyAgentCardSignature(symmetricKeyProvider);
+
+        await expect(verifier(signedCard)).rejects.toThrow('No valid signatures found');
+        expect(symmetricKeyProvider).not.toHaveBeenCalled();
+      }
+    );
+
+    it('should reject unsecured alg "none" without calling retrievePublicKey', async () => {
+      const card: AgentCard = {
+        ...mockAgentCard,
+        signatures: [
+          {
+            protected: jose.base64url.encode(
+              new TextEncoder().encode(JSON.stringify({ alg: 'none', kid: 'key-1', typ: 'JOSE' }))
+            ),
+            signature: 'aa',
+            header: undefined,
+          },
+        ],
+      };
+
+      const verifier = verifyAgentCardSignature(mockRetrieveKey);
+      await expect(verifier(card)).rejects.toThrow('No valid signatures found');
+      expect(mockRetrieveKey).not.toHaveBeenCalled();
+    });
+
+    it.each(['RS256', 'PS256', 'EdDSA'] as const)(
+      'should verify %s asymmetric signatures with default options',
+      async (asymmetricAlg) => {
+        const pair = await jose.generateKeyPair(asymmetricAlg);
+        const signer = generateAgentCardSignature(pair.privateKey, {
+          alg: asymmetricAlg,
+          kid: `key-${asymmetricAlg}`,
+          typ: 'JOSE',
+        });
+        const signedCard = await signer(mockAgentCard);
+
+        const verifier = verifyAgentCardSignature(async () => pair.publicKey);
+        await expect(verifier(signedCard)).resolves.not.toThrow();
+      }
+    );
+
+    it('should enforce custom algorithms allowlist and skip key lookup for disallowed algorithms', async () => {
+      const rsaPair = await jose.generateKeyPair('RS256');
+      const rsaSigner = generateAgentCardSignature(rsaPair.privateKey, {
+        alg: 'RS256',
+        kid: 'rsa-key-1',
+        typ: 'JOSE',
+      });
+      const rsaSignedCard = await rsaSigner(mockAgentCard);
+
+      const rsaKeyProvider = vi.fn(async () => rsaPair.publicKey);
+      const es256OnlyVerifier = verifyAgentCardSignature(rsaKeyProvider, {
+        algorithms: ['ES256'],
+      });
+
+      await expect(es256OnlyVerifier(rsaSignedCard)).rejects.toThrow('No valid signatures found');
+      expect(rsaKeyProvider).not.toHaveBeenCalled();
+
+      const esSigner = generateAgentCardSignature(privateKey, {
+        alg: 'ES256',
+        kid: 'ec-key-1',
+        typ: 'JOSE',
+      });
+      const esSignedCard = await esSigner(mockAgentCard);
+      const ecOnlyVerifier = verifyAgentCardSignature(mockRetrieveKey, {
+        algorithms: ['ES256'],
+      });
+      await expect(ecOnlyVerifier(esSignedCard)).resolves.not.toThrow();
+    });
+
+    it('should skip disallowed algorithm entries and verify a later allowed signature in multi-sig cards', async () => {
+      const octJwk: jose.JWK = {
+        kty: 'oct',
+        k: jose.base64url.encode(new Uint8Array(32).fill(9)),
+      };
+      const hsSigner = generateAgentCardSignature(octJwk, {
+        alg: 'HS256',
+        kid: 'sym-key-1',
+        typ: 'JOSE',
+      });
+      const esSigner = generateAgentCardSignature(privateKey, {
+        alg: ALG,
+        kid: 'ec-key-1',
+        typ: 'JOSE',
+      });
+
+      const multiSigCard = await esSigner(await hsSigner(mockAgentCard));
+      const verifier = verifyAgentCardSignature(mockRetrieveKey);
+
+      await expect(verifier(multiSigCard)).resolves.not.toThrow();
+      expect(mockRetrieveKey).toHaveBeenCalledTimes(1);
+      expect(mockRetrieveKey).toHaveBeenCalledWith('ec-key-1', undefined);
+    });
+
+    it('should snapshot caller-provided algorithms array at verifier creation time', async () => {
+      const rsaPair = await jose.generateKeyPair('RS256');
+      const rsaSigner = generateAgentCardSignature(rsaPair.privateKey, {
+        alg: 'RS256',
+        kid: 'rsa-key-1',
+        typ: 'JOSE',
+      });
+      const rsaSignedCard = await rsaSigner(mockAgentCard);
+
+      const algorithms = ['ES256'];
+      const rsaKeyProvider = vi.fn(async () => rsaPair.publicKey);
+      const verifier = verifyAgentCardSignature(rsaKeyProvider, { algorithms });
+      algorithms.push('RS256');
+
+      await expect(verifier(rsaSignedCard)).rejects.toThrow('No valid signatures found');
+      expect(rsaKeyProvider).not.toHaveBeenCalled();
+    });
+
+    it('should accept a card at the default maximum signature count', async () => {
+      const signer = generateAgentCardSignature(privateKey, {
+        alg: ALG,
+        kid: 'valid-key',
+        typ: 'JOSE',
+      });
+      const signedCard = await signer(mockAgentCard);
+      const invalidEntries = Array.from(
+        { length: MAX_AGENT_CARD_SIGNATURES - 1 },
+        (): AgentCardSignature => ({
+          protected: 'invalid_value',
+          signature: 'invalid_value',
+          header: undefined,
+        })
+      );
+
+      const cardAtLimit: AgentCard = {
+        ...signedCard,
+        signatures: [...invalidEntries, ...signedCard.signatures],
+      };
+
+      const verifier = verifyAgentCardSignature(mockRetrieveKey);
+      await expect(verifier(cardAtLimit)).resolves.not.toThrow();
+    });
+
+    it('should reject a card exceeding the default maximum signature count before canonicalization or key lookup', async () => {
+      let deepParams: Record<string, unknown> = { x: 1 };
+      for (let i = 0; i < 5000; i++) {
+        deepParams = { a: deepParams };
+      }
+
+      const validHeader = jose.base64url.encode(
+        new TextEncoder().encode(JSON.stringify({ alg: ALG, kid: 'k', typ: 'JOSE' }))
+      );
+      const cardPastLimit: AgentCard = {
+        ...mockAgentCard,
+        capabilities: {
+          ...mockAgentCard.capabilities!,
+          extensions: [
+            {
+              uri: 'urn:example:extension',
+              description: 'Example',
+              required: false,
+              params: deepParams,
+            },
+          ],
+        },
+        signatures: Array.from(
+          { length: MAX_AGENT_CARD_SIGNATURES + 1 },
+          (): AgentCardSignature => ({
+            protected: validHeader,
+            signature: 'invalid',
+            header: undefined,
+          })
+        ),
+      };
+
+      const verifier = verifyAgentCardSignature(mockRetrieveKey);
+      await expect(verifier(cardPastLimit)).rejects.toThrow(
+        `exceeding the maximum allowed (${MAX_AGENT_CARD_SIGNATURES})`
+      );
+      expect(mockRetrieveKey).not.toHaveBeenCalled();
+    });
+
+    it('should enforce custom maxSignatures option', async () => {
+      const signer = generateAgentCardSignature(privateKey, {
+        alg: ALG,
+        kid: 'valid-key',
+        typ: 'JOSE',
+      });
+      const signedCard = await signer(mockAgentCard);
+      const invalidEntry: AgentCardSignature = {
+        protected: 'invalid_value',
+        signature: 'invalid_value',
+        header: undefined,
+      };
+
+      const verifier = verifyAgentCardSignature(mockRetrieveKey, { maxSignatures: 2 });
+
+      await expect(
+        verifier({ ...signedCard, signatures: [invalidEntry, ...signedCard.signatures] })
+      ).resolves.not.toThrow();
+
+      mockRetrieveKey.mockClear();
+      await expect(
+        verifier({
+          ...signedCard,
+          signatures: [invalidEntry, invalidEntry, ...signedCard.signatures],
+        })
+      ).rejects.toThrow('exceeding the maximum allowed (2)');
+      expect(mockRetrieveKey).not.toHaveBeenCalled();
+    });
+
+    it('should reject non-string protected header fields and empty signatures without calling retrievePublicKey', async () => {
+      const encodeHeader = (header: Record<string, unknown>) =>
+        jose.base64url.encode(new TextEncoder().encode(JSON.stringify(header)));
+
+      const card: AgentCard = {
+        ...mockAgentCard,
+        signatures: [
+          {
+            protected: encodeHeader({ alg: ALG, kid: 12345, typ: 'JOSE' }),
+            signature: 'aa',
+            header: undefined,
+          },
+          {
+            protected: encodeHeader({ alg: ALG, kid: 'k1', typ: true }),
+            signature: 'aa',
+            header: undefined,
+          },
+          {
+            protected: encodeHeader({ alg: [ALG], kid: 'k1', typ: 'JOSE' }),
+            signature: 'aa',
+            header: undefined,
+          },
+          {
+            protected: encodeHeader({ alg: ALG, kid: 'k1', typ: 'JOSE', jku: ['https://evil'] }),
+            signature: 'aa',
+            header: undefined,
+          },
+          {
+            protected: encodeHeader({ alg: ALG, kid: 'k1', typ: 'JOSE' }),
+            signature: '',
+            header: undefined,
+          },
+        ],
+      };
+
+      const verifier = verifyAgentCardSignature(mockRetrieveKey);
+      await expect(verifier(card)).rejects.toThrow('No valid signatures found');
+      expect(mockRetrieveKey).not.toHaveBeenCalled();
+    });
+
+    it('should validate options eagerly when creating a verifier', () => {
+      expect(DEFAULT_ALLOWED_ALGORITHMS).not.toContain('HS256');
+      expect(DEFAULT_ALLOWED_ALGORITHMS).not.toContain('none');
+
+      expect(() => verifyAgentCardSignature(mockRetrieveKey, { algorithms: [] })).toThrow(
+        RangeError
+      );
+      expect(() => verifyAgentCardSignature(mockRetrieveKey, { algorithms: ['none'] })).toThrow(
+        RangeError
+      );
+      expect(() => verifyAgentCardSignature(mockRetrieveKey, { algorithms: ['NONE'] })).toThrow(
+        RangeError
+      );
+      expect(() => verifyAgentCardSignature(mockRetrieveKey, { algorithms: [''] })).toThrow(
+        TypeError
+      );
+      expect(() => verifyAgentCardSignature(mockRetrieveKey, { maxSignatures: 0 })).toThrow(
+        RangeError
+      );
+      expect(() => verifyAgentCardSignature(mockRetrieveKey, { maxSignatures: -3 })).toThrow(
+        RangeError
+      );
+      expect(() => verifyAgentCardSignature(mockRetrieveKey, { maxSignatures: 1.5 })).toThrow(
+        RangeError
+      );
+      expect(() =>
+        verifyAgentCardSignature(mockRetrieveKey, { maxSignatures: Number.NaN })
+      ).toThrow(RangeError);
+      expect(() =>
+        verifyAgentCardSignature(mockRetrieveKey, { maxSignatures: Number.POSITIVE_INFINITY })
+      ).toThrow(RangeError);
     });
   });
 });

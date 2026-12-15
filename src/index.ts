@@ -21,8 +21,11 @@ export {
   verifyAgentCardSignature,
   canonicalizeAgentCard,
   CanonicalizationError,
+  DEFAULT_ALLOWED_ALGORITHMS,
+  MAX_AGENT_CARD_SIGNATURES,
   type AgentCardSignatureGenerator,
   type AgentCardSignatureVerifier,
+  type VerifyAgentCardSignatureOptions,
 } from './signature.js';
 
 export type SendMessageResult = Message | Task;
