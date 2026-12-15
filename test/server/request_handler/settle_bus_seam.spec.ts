@@ -318,6 +318,38 @@ describe('DefaultRequestHandler bus settle seam (ExecutionEventBusManager.settle
         await turns.followUpResult;
         await flushSettle();
       });
+
+      it('releases the bus when a later state follows the terminal one', async () => {
+        const eventBusManager = new DefaultExecutionEventBusManager();
+        const completed = deferred();
+        const finishFirst = deferred();
+        const secondStarted = deferred();
+        mockExecutor.execute
+          .mockImplementationOnce(async (ctx, bus) => {
+            publishTask(bus, ctx.taskId, ctx.contextId, TaskState.TASK_STATE_WORKING);
+            publishStatus(bus, ctx.taskId, ctx.contextId, TaskState.TASK_STATE_AUTH_REQUIRED);
+            await secondStarted.promise;
+            publishStatus(bus, ctx.taskId, ctx.contextId, TaskState.TASK_STATE_COMPLETED);
+            completed.resolve();
+            // Still running, e.g. cleaning up, when the follow-up publishes its state.
+            await finishFirst.promise;
+          })
+          .mockImplementationOnce(async (ctx, bus) => {
+            secondStarted.resolve();
+            await completed.promise;
+            publishStatus(bus, ctx.taskId, ctx.contextId, TaskState.TASK_STATE_INPUT_REQUIRED);
+          });
+        const handler = makeHandler(eventBusManager);
+        const task = (await handler.sendMessage(makeParams('msg-late-1'), serverContext)) as Task;
+        const followUp = makeParams('msg-late-2');
+        followUp.message!.taskId = task.id;
+        followUp.message!.contextId = task.contextId;
+        await handler.sendMessage(followUp, serverContext);
+
+        finishFirst.resolve();
+        await flushSettle();
+        expect(eventBusManager.getByTaskId(task.id)).toBeUndefined();
+      });
     });
   });
 

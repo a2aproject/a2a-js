@@ -377,11 +377,17 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     const listener = (event: AgentExecutionEvent): void => {
       if (event.kind === 'task') {
         onTaskEvent?.(event.data);
-        if (event.data.status?.state !== undefined) {
-          executionState.latestState = event.data.status.state;
-        }
-      } else if (event.kind === 'statusUpdate' && event.data.status?.state !== undefined) {
-        executionState.latestState = event.data.status.state;
+      }
+      const state =
+        event.kind === 'task' || event.kind === 'statusUpdate'
+          ? event.data.status?.state
+          : undefined;
+      // A terminal task is immutable, so a later state from another execution doesn't count.
+      const latestIsTerminal =
+        executionState.latestState !== undefined &&
+        TERMINAL_STATE_LIST.includes(executionState.latestState);
+      if (state !== undefined && !latestIsTerminal) {
+        executionState.latestState = state;
       }
     };
     eventBus.on('event', listener);
@@ -397,10 +403,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
       if (isTerminalState) {
         executionState.settled = true;
       }
-      if (
-        executionState.inFlightCount === 0 &&
-        this.activeExecutions.get(eventBus) === executionState
-      ) {
+      if (executionState.inFlightCount === 0) {
         this.activeExecutions.delete(eventBus);
       }
       if (shouldSettle) {
