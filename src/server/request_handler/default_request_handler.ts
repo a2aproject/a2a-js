@@ -134,9 +134,9 @@ export class DefaultRequestHandler implements A2ARequestHandler {
   private readonly plugins: PluginManager;
   private readonly activeDrains = new WeakMap<ExecutionEventBus, ActivePersistenceDrain>();
   private readonly busWatchers = new WeakMap<ExecutionEventBus, Set<BusWatcher>>();
-  // Number of `execute()` calls still running per bus. A bus kept alive for an
-  // interrupted task (INPUT_REQUIRED / AUTH_REQUIRED) has none.
-  private readonly runningExecutions = new WeakMap<ExecutionEventBus, number>();
+  // Executions still running on each bus. A bus kept alive for an interrupted
+  // task (INPUT_REQUIRED / AUTH_REQUIRED) has none.
+  private readonly activeExecutions = new WeakMap<ExecutionEventBus, ActiveBusExecution>();
 
   constructor(
     agentCard: AgentCard,
@@ -511,6 +511,63 @@ export class DefaultRequestHandler implements A2ARequestHandler {
   }
 
   /**
+   * Counts the executions running on `eventBus` and remembers the latest task
+   * state they published. Returns the release callback: the bus is settled
+   * once the last execution returns, or as soon as one ends the task, so an
+   * execution that returns early can't close a bus a later turn still uses.
+   */
+  private _attachExecutionTracker(
+    taskId: string,
+    eventBus: ExecutionEventBus,
+    context: ServerCallContext,
+    onTaskEvent?: (task: Task) => void
+  ): () => void {
+    let executionState = this.activeExecutions.get(eventBus);
+    if (!executionState) {
+      executionState = { inFlightCount: 0, latestState: undefined, settled: false };
+      this.activeExecutions.set(eventBus, executionState);
+    }
+    executionState.inFlightCount += 1;
+
+    const listener = (event: AgentExecutionEvent): void => {
+      if (event.kind === 'task') {
+        onTaskEvent?.(event.data);
+      }
+      const state =
+        event.kind === 'task' || event.kind === 'statusUpdate'
+          ? event.data.status?.state
+          : undefined;
+      // A terminal task is immutable, so a later state from another execution doesn't count.
+      const latestIsTerminal =
+        executionState.latestState !== undefined &&
+        TERMINAL_STATE_LIST.includes(executionState.latestState);
+      if (state !== undefined && !latestIsTerminal) {
+        executionState.latestState = state;
+      }
+    };
+    eventBus.on('event', listener);
+
+    return () => {
+      eventBus.off('event', listener);
+      executionState.inFlightCount -= 1;
+      const isTerminalState =
+        executionState.latestState !== undefined &&
+        TERMINAL_STATE_LIST.includes(executionState.latestState);
+      const shouldSettle =
+        !executionState.settled && (executionState.inFlightCount === 0 || isTerminalState);
+      if (isTerminalState) {
+        executionState.settled = true;
+      }
+      if (executionState.inFlightCount === 0) {
+        this.activeExecutions.delete(eventBus);
+      }
+      if (shouldSettle) {
+        this._settleBus(taskId, eventBus, executionState.latestState, context);
+      }
+    };
+  }
+
+  /**
    * Calls `execute` so that a synchronous throw, or a return value that is not
    * a promise, becomes a settled promise and reaches the callers' error and
    * bus-release paths.
@@ -519,17 +576,9 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     requestContext: RequestContext,
     eventBus: ExecutionEventBus
   ): Promise<void> {
-    this.runningExecutions.set(eventBus, (this.runningExecutions.get(eventBus) ?? 0) + 1);
     return new Promise<void>((resolve) =>
       resolve(this.agentExecutor.execute(requestContext, eventBus))
-    ).finally(() => {
-      const running = (this.runningExecutions.get(eventBus) ?? 1) - 1;
-      if (running > 0) {
-        this.runningExecutions.set(eventBus, running);
-      } else {
-        this.runningExecutions.delete(eventBus);
-      }
-    });
+    );
   }
 
   /**
@@ -548,7 +597,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     // Track the last task state on the bus directly: the consumer loop
     // that drains into `ResultManager` runs in a separate microtask, so
     // by the time `.finally()` runs the ResultManager's view may lag.
-    const stateTracker = trackLatestTaskState(eventBus);
+    const releaseExecution = this._attachExecutionTracker(taskId, eventBus, requestContext.context);
     this._startExecution(requestContext, eventBus)
       .catch((err: unknown) => {
         // Promises can reject with any value, so coerce defensively
@@ -603,16 +652,11 @@ export class DefaultRequestHandler implements A2ARequestHandler {
           })
         );
       })
-      .finally(() => {
-        // Close the bus for terminal tasks; keep it alive for
-        // INPUT_REQUIRED / AUTH_REQUIRED so follow-up sends and
-        // resubscribers can still attach.
-        this._settleBus(taskId, eventBus, stateTracker(), requestContext.context);
-      });
+      .finally(releaseExecution);
   }
 
   /**
-   * Settles the event bus once the executor returns. Terminal states
+   * Settles the event bus once the last execution on it returns. Terminal states
    * (and the bare-Message stream pattern) close the bus immediately;
    * states configured in `keepBusAliveStates` keep it alive so follow-up
    * sends and resubscribers can still attach.
@@ -656,7 +700,15 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     requestContext: RequestContext
   ): void {
     const finalMessageForAgent = requestContext.userMessage;
-    const snapshotTracker = trackLatestTaskAndState(eventBus);
+    let latestTask: Task | undefined;
+    const releaseExecution = this._attachExecutionTracker(
+      taskId,
+      eventBus,
+      requestContext.context,
+      (task) => {
+        latestTask = task;
+      }
+    );
     this._startExecution(requestContext, eventBus)
       .catch((err: unknown) => {
         const errorMessage = extractErrorMessage(err);
@@ -665,7 +717,6 @@ export class DefaultRequestHandler implements A2ARequestHandler {
           err
         );
 
-        const latestTask = snapshotTracker().task;
         const errorTaskId = latestTask?.id ?? requestContext.taskId;
         const errorContextId = latestTask?.contextId ?? finalMessageForAgent.contextId!;
 
@@ -740,9 +791,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
         };
         eventBus.publish(AgentEvent.statusUpdate(errorTaskStatus));
       })
-      .finally(() => {
-        this._settleBus(taskId, eventBus, snapshotTracker().state, requestContext.context);
-      });
+      .finally(releaseExecution);
   }
 
   async sendMessage(
@@ -1113,7 +1162,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     } finally {
       eventBus.off('event', listener);
     }
-    if (terminalPublished || this.runningExecutions.has(eventBus)) {
+    if (terminalPublished || this.activeExecutions.has(eventBus)) {
       return false;
     }
     eventBus.publish(AgentEvent.statusUpdate(this._canceledStatusUpdate(task)));
@@ -1564,72 +1613,10 @@ export class DefaultRequestHandler implements A2ARequestHandler {
 
 export type ExtendedAgentCardProvider = (context: ServerCallContext) => Promise<AgentCard>;
 
-/**
- * Subscribes a lightweight listener on `bus` that records the most-recent
- * task state published. Returns a thunk to invoke in the executor's
- * `.finally` block to detach the listener and read the last seen state.
- * Used by `_runExecutor` to decide whether to tear down the bus after
- * `execute()` returns.
- */
-function trackLatestTaskState(bus: ExecutionEventBus): () => TaskState | undefined {
-  let lastState: TaskState | undefined;
-  const listener = (event: AgentExecutionEvent) => {
-    if (event.kind === 'task' && event.data.status?.state !== undefined) {
-      lastState = event.data.status.state;
-    } else if (event.kind === 'statusUpdate' && event.data.status?.state !== undefined) {
-      lastState = event.data.status.state;
-    }
-  };
-  bus.on('event', listener);
-  // Without detaching, long-lived buses kept alive for INPUT_REQUIRED /
-  // AUTH_REQUIRED would accumulate a listener per executor turn.
-  return () => {
-    bus.off('event', listener);
-    return lastState;
-  };
-}
-
-interface LatestTaskSnapshot {
-  /** Most-recent `Task` event published, or `undefined`. */
-  task: Task | undefined;
-  /**
-   * Most-recent task state observed on the bus (from a `Task` or
-   * `TaskStatusUpdateEvent`, whichever is newer). May be ahead of
-   * `task.status.state`.
-   */
-  state: TaskState | undefined;
-}
-
-/**
- * Like {@link trackLatestTaskState} but also records the most-recent
- * `Task` event. Used by `_runStreamExecutor` to decide both whether to
- * settle the bus and whether to synthesize a Task event before the
- * terminal statusUpdate on the error path. Reading state from
- * `ResultManager` here would be unsafe because its consumer loop runs in
- * a separate microtask: an executor that synchronously publishes a Task
- * and then throws would appear to have published nothing.
- *
- * The returned thunk must be invoked exactly once in a `.finally` block
- * so the listener is removed even if the executor threw.
- */
-function trackLatestTaskAndState(bus: ExecutionEventBus): () => LatestTaskSnapshot {
-  let lastTask: Task | undefined;
-  let lastState: TaskState | undefined;
-  const listener = (event: AgentExecutionEvent) => {
-    if (event.kind === 'task') {
-      lastTask = event.data;
-      if (event.data.status?.state !== undefined) {
-        lastState = event.data.status.state;
-      }
-    } else if (event.kind === 'statusUpdate' && event.data.status?.state !== undefined) {
-      lastState = event.data.status.state;
-    }
-  };
-  bus.on('event', listener);
-  return () => {
-    bus.off('event', listener);
-    return { task: lastTask, state: lastState };
-  };
+interface ActiveBusExecution {
+  inFlightCount: number;
+  latestState: TaskState | undefined;
+  settled: boolean;
 }
 
 /** A resubscriber watching a bus that requests on this handler may be draining. */
