@@ -1066,6 +1066,12 @@ export class DefaultRequestHandler implements A2ARequestHandler {
                 deliveryBuffer.pushValue(frame);
               }
             },
+            onPendingSave: (item) => {
+              const frame = toResubscribeFrame(item, taskId);
+              if (frame?.generation !== undefined) {
+                deliveryBuffer.pushValue({ ...frame, pendingAtAttach: true });
+              }
+            },
             onError: (processingError: unknown) => {
               deliveryBuffer.pushError(processingError);
               deliveryBuffer.finish();
@@ -1105,6 +1111,11 @@ export class DefaultRequestHandler implements A2ARequestHandler {
       // generation: a store that drops it gives every event the same one.
       let lastEmittedGeneration = snapshotGeneration;
       for await (const frame of deliveryBuffer.items()) {
+        // An earlier publication may already be in the snapshot. Without both
+        // generations we cannot safely replay it (especially an appended chunk).
+        if (frame.pendingAtAttach && snapshotGeneration === undefined) {
+          continue;
+        }
         if (frame.generation !== undefined && lastEmittedGeneration !== undefined) {
           if (frame.generation <= lastEmittedGeneration) {
             continue;
@@ -1195,6 +1206,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
 export type ExtendedAgentCardProvider = (context: ServerCallContext) => Promise<AgentCard>;
 
 interface ResubscribeFrame {
+  pendingAtAttach?: boolean;
   response: StreamResponse;
   /** Server-assigned generation; unset for events forwarded without a drain. */
   generation: number | undefined;

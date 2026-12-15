@@ -29,6 +29,8 @@ export interface DrainItem {
 
 export interface DrainSubscriber {
   onEvent(item: DrainItem): void;
+  /** An earlier publication finished saving after the subscriber joined. */
+  onPendingSave?(item: DrainItem): void;
   /** Processing an event in this subscriber's slice failed. */
   onError(error: unknown): void;
   /** The drain stopped; nothing more will be delivered. */
@@ -185,6 +187,7 @@ export class DrainRegistry {
     const unsubscribe = drain.subscribe(
       {
         onEvent: (item) => observation.observer.onEvent(item),
+        onPendingSave: (item) => observation.observer.onPendingSave?.(item),
         onError: (processingError) => {
           observation.observer.onError(processingError);
           this.endObservation(eventBus, observation, false);
@@ -338,11 +341,7 @@ class BusPersistenceDrain {
     return this.wasAbandoned;
   }
 
-  /**
-   * Index the next published event will get. A resubscriber starts here, as
-   * an `ExecutionEventQueue` attached now would. Events published but not yet
-   * saved when it loads its snapshot are missed, as on a queue.
-   */
+  /** Boundary between pending saves and new publications for a resubscriber. */
   get nextEventIndex(): number {
     return this.publishedCount;
   }
@@ -510,8 +509,13 @@ class BusPersistenceDrain {
 
   private fanOut(item: DrainItem): void {
     for (const [subscriber, firstIndex] of [...this.subscribers]) {
-      if (item.index >= firstIndex && this.subscribers.has(subscriber)) {
+      if (!this.subscribers.has(subscriber)) {
+        continue;
+      }
+      if (item.index >= firstIndex) {
         subscriber.onEvent(item);
+      } else {
+        subscriber.onPendingSave?.(item);
       }
     }
   }
