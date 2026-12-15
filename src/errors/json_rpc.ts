@@ -9,9 +9,11 @@
 import type { JSONRPCError, JSONRPCErrorResponse } from '../core.js';
 import {
   A2A_ERROR_CLASSES,
+  A2A_ERROR_DOMAIN,
   A2A_ERROR_SPECS,
   A2AError,
   type A2AErrorOptions,
+  ERROR_INFO_TYPE,
   type ErrorDetail,
 } from './base.js';
 
@@ -31,6 +33,7 @@ export const A2A_ERROR_CODE = {
   EXTENDED_CARD_NOT_CONFIGURED: -32007,
   EXTENSION_SUPPORT_REQUIRED: -32008,
   VERSION_NOT_SUPPORTED: -32009,
+  TASK_GENERATION_MISMATCH: -32010,
 } as const;
 
 /**
@@ -46,6 +49,7 @@ export const JSON_RPC_ERROR_CODE: Readonly<Record<string, number>> = Object.free
   ExtendedAgentCardNotConfiguredError: A2A_ERROR_CODE.EXTENDED_CARD_NOT_CONFIGURED,
   ExtensionSupportRequiredError: A2A_ERROR_CODE.EXTENSION_SUPPORT_REQUIRED,
   VersionNotSupportedError: A2A_ERROR_CODE.VERSION_NOT_SUPPORTED,
+  TaskGenerationMismatchError: A2A_ERROR_CODE.TASK_GENERATION_MISMATCH,
   RequestMalformedError: A2A_ERROR_CODE.INVALID_PARAMS,
 });
 
@@ -136,6 +140,11 @@ export type JsonRpcExtensionSupportRequiredError = InstanceType<
 export const JsonRpcVersionNotSupportedError = makeJsonRpc('VersionNotSupportedError');
 export type JsonRpcVersionNotSupportedError = InstanceType<typeof JsonRpcVersionNotSupportedError>;
 
+export const JsonRpcTaskGenerationMismatchError = makeJsonRpc('TaskGenerationMismatchError');
+export type JsonRpcTaskGenerationMismatchError = InstanceType<
+  typeof JsonRpcTaskGenerationMismatchError
+>;
+
 export const JsonRpcRequestMalformedError = makeJsonRpc('RequestMalformedError');
 export type JsonRpcRequestMalformedError = InstanceType<typeof JsonRpcRequestMalformedError>;
 
@@ -152,6 +161,7 @@ export const JSON_RPC_ERROR_CLASSES: Readonly<
   ExtendedAgentCardNotConfiguredError: JsonRpcExtendedAgentCardNotConfiguredError,
   ExtensionSupportRequiredError: JsonRpcExtensionSupportRequiredError,
   VersionNotSupportedError: JsonRpcVersionNotSupportedError,
+  TaskGenerationMismatchError: JsonRpcTaskGenerationMismatchError,
   RequestMalformedError: JsonRpcRequestMalformedError,
 });
 
@@ -225,9 +235,26 @@ export function fromJsonRpcErrorResponse(response: JSONRPCErrorResponse): JsonRp
   if (semanticName) {
     return new JSON_RPC_ERROR_CLASSES[semanticName]({
       message: response.error.message,
+      metadata: errorInfoMetadata(response.error.data),
       envelopeCode: response.error.code,
       data: response.error.data,
     });
   }
   return new JsonRpcTransportError(response);
+}
+
+/** `metadata` of the A2A `ErrorInfo` in an envelope's `error.data`, if there is one. */
+function errorInfoMetadata(data: JSONRPCError['data']): Record<string, string> | undefined {
+  if (!Array.isArray(data)) return undefined;
+  for (const detail of data as Array<Record<string, unknown>>) {
+    if (
+      detail?.['@type'] === ERROR_INFO_TYPE &&
+      detail.domain === A2A_ERROR_DOMAIN &&
+      detail.metadata &&
+      typeof detail.metadata === 'object'
+    ) {
+      return detail.metadata as Record<string, string>;
+    }
+  }
+  return undefined;
 }

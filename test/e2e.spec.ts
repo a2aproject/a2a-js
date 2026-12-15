@@ -25,17 +25,23 @@ import {
   TaskNotCancelableError,
   UnsupportedOperationError,
   ExtensionSupportRequiredError,
+  TaskGenerationMismatchError,
 } from '../src/errors/index.js';
 import { agentCardHandler } from '../src/server/express/agent_card_handler.js';
 import { jsonRpcHandler } from '../src/server/express/json_rpc_handler.js';
 import { restHandler } from '../src/server/express/rest_handler.js';
 import { ClientFactory, ClientFactoryOptions } from '../src/client/factory.js';
-import type { Client } from '../src/client/multitransport-client.js';
+import { Client } from '../src/client/multitransport-client.js';
+import { JsonRpcTransport } from '../src/client/transports/json_rpc_transport.js';
+import { RestTransport } from '../src/client/transports/rest_transport.js';
 import { Server } from 'http';
 import { AddressInfo } from 'net';
 import { UserBuilder } from '../src/server/express/common.js';
 import { A2AService, grpcService } from '../src/server/grpc/index.js';
-import { GrpcTransportFactory } from '../src/client/transports/grpc/grpc_transport.js';
+import {
+  GrpcTransport,
+  GrpcTransportFactory,
+} from '../src/client/transports/grpc/grpc_transport.js';
 import { ServiceParameters, withA2AVersion } from '../src/client/service-parameters.js';
 
 class TestAgentExecutor implements AgentExecutor {
@@ -638,6 +644,93 @@ describe('Client E2E tests', () => {
               metadata: {},
             })
           ).rejects.toThrow(ExtensionSupportRequiredError);
+        });
+
+        it('should return TaskGenerationMismatchError for a stale ifGenerationMatch', async () => {
+          agentCard.supportedInterfaces![0].protocolVersion = '1.1';
+          agentExecutor.execute = async (rc: RequestContext, bus: ExecutionEventBus) => {
+            if (!rc.task) {
+              bus.publish(
+                AgentEvent.task({
+                  id: rc.taskId,
+                  contextId: rc.contextId,
+                  status: {
+                    state: TaskState.TASK_STATE_SUBMITTED,
+                    message: undefined,
+                    timestamp: undefined,
+                  },
+                  artifacts: [],
+                  history: [],
+                  metadata: {},
+                })
+              );
+            }
+            bus.publish(
+              AgentEvent.statusUpdate({
+                taskId: rc.taskId,
+                contextId: rc.contextId,
+                status: {
+                  state: TaskState.TASK_STATE_INPUT_REQUIRED,
+                  message: undefined,
+                  timestamp: undefined,
+                },
+                metadata: {},
+              })
+            );
+          };
+          // The factory negotiates down to this SDK's default version, so build
+          // the client from a transport created at 1.1.
+          const iface = agentCard.supportedInterfaces![0];
+          const transport =
+            transportConfig.name === 'GRPC'
+              ? new GrpcTransport({ endpoint: iface.url, protocolVersion: '1.1' })
+              : transportConfig.name === 'REST'
+                ? new RestTransport({ endpoint: iface.url, protocolVersion: '1.1' })
+                : new JsonRpcTransport({ endpoint: iface.url, protocolVersion: '1.1' });
+          const client = new Client(transport, agentCard);
+          const followUp = (ifGenerationMatch: number | undefined) =>
+            client.sendMessage({
+              tenant: '',
+              message: {
+                ...createTestMessage(`m-${ifGenerationMatch}`, 'more'),
+                taskId: task.id,
+                contextId: task.contextId,
+              },
+              configuration: {
+                acceptedOutputModes: [],
+                taskPushNotificationConfig: undefined,
+                returnImmediately: false,
+                ifGenerationMatch,
+              },
+              metadata: {},
+            });
+          const task = (await client.sendMessage({
+            tenant: '',
+            message: createTestMessage('start', 'start'),
+            configuration: undefined,
+            metadata: {},
+          })) as Task;
+          const second = (await followUp(task.generation)) as Task;
+
+          const stale = followUp(task.generation);
+
+          await expect(stale).rejects.toThrow(TaskGenerationMismatchError);
+          await expect(stale).rejects.toMatchObject({
+            reason: 'TASK_GENERATION_MISMATCH',
+            metadata: {
+              taskId: task.id,
+              expectedGeneration: String(task.generation),
+              currentGeneration: String(second.generation),
+            },
+          });
+          const wire = await stale.catch((error: unknown) => error);
+          if (transportConfig.name === 'GRPC') {
+            expect(wire).toMatchObject({ status: grpc.status.ABORTED });
+          } else if (transportConfig.name === 'REST') {
+            expect(wire).toMatchObject({ statusCode: 409 });
+          } else {
+            expect(wire).toMatchObject({ envelopeCode: -32010 });
+          }
         });
       });
     });

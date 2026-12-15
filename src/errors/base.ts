@@ -184,6 +184,11 @@ const specs: A2AErrorSpec[] = [
     defaultMessage: 'Version not supported',
   },
   {
+    name: 'TaskGenerationMismatchError',
+    reason: 'TASK_GENERATION_MISMATCH',
+    defaultMessage: 'Task generation mismatch',
+  },
+  {
     name: 'RequestMalformedError',
     reason: 'INVALID_PARAMS',
     defaultMessage: 'Request malformed',
@@ -261,6 +266,11 @@ export type ExtensionSupportRequiredError = InstanceType<typeof ExtensionSupport
 export const VersionNotSupportedError = makeSemantic(A2A_ERROR_SPECS.VersionNotSupportedError);
 export type VersionNotSupportedError = InstanceType<typeof VersionNotSupportedError>;
 
+export const TaskGenerationMismatchError = makeSemantic(
+  A2A_ERROR_SPECS.TaskGenerationMismatchError
+);
+export type TaskGenerationMismatchError = InstanceType<typeof TaskGenerationMismatchError>;
+
 export const RequestMalformedError = makeSemantic(A2A_ERROR_SPECS.RequestMalformedError);
 export type RequestMalformedError = InstanceType<typeof RequestMalformedError>;
 
@@ -278,6 +288,7 @@ export const A2A_ERROR_CLASSES: Readonly<Record<string, A2AErrorClass>> = Object
   ExtendedAgentCardNotConfiguredError,
   ExtensionSupportRequiredError,
   VersionNotSupportedError,
+  TaskGenerationMismatchError,
   RequestMalformedError,
 });
 
