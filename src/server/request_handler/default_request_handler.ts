@@ -1284,8 +1284,18 @@ export class DefaultRequestHandler implements A2ARequestHandler {
       // Skip events the snapshot already reflects, and repeated generations
       // from unchanged Task echoes (§3.2.7). Only when the snapshot has a
       // generation: a store that drops it gives every event the same one.
+      // Events published before `_watchBus` attached (`preAttach`) are only
+      // delivered when both the snapshot and frame have a generation and the
+      // frame's generation is strictly higher, and end the stream only if
+      // delivered.
       let lastEmittedGeneration = snapshotGeneration;
       for await (const frame of deliveryBuffer.items()) {
+        if (
+          frame.preAttach &&
+          (lastEmittedGeneration === undefined || frame.generation === undefined)
+        ) {
+          continue;
+        }
         if (frame.generation !== undefined && lastEmittedGeneration !== undefined) {
           if (frame.generation <= lastEmittedGeneration) {
             continue;
@@ -1293,6 +1303,9 @@ export class DefaultRequestHandler implements A2ARequestHandler {
           lastEmittedGeneration = frame.generation;
         }
         yield frame.response;
+        if (frame.stopsStream) {
+          break;
+        }
       }
     } finally {
       deliveryBuffer?.closeConsumer();
@@ -1356,6 +1369,18 @@ export class DefaultRequestHandler implements A2ARequestHandler {
       onSaved: (published, stamped, currentTask) => {
         const count = unsaved.get(published);
         if (count === undefined) {
+          // Event was published before `_watchBus` attached, but finished
+          // saving after. Buffer it without finishing the stream so
+          // `resubscribe` can drop it if the snapshot already reflects it
+          // and end the stream only if it is actually delivered.
+          const frame = toResubscribeFrame(taskId, published, { stamped, currentTask });
+          if (frame) {
+            deliveryBuffer.pushValue({
+              ...frame,
+              preAttach: true,
+              stopsStream: isStreamStopEvent(published),
+            });
+          }
           return;
         }
         if (count > 1) {
@@ -1648,6 +1673,10 @@ interface ResubscribeFrame {
   response: StreamResponse;
   /** Server-assigned generation; unset for events delivered as published. */
   generation: number | undefined;
+  /** True when saved after `_watchBus` attached for an event published before attach. */
+  preAttach?: boolean;
+  /** True when delivering this `preAttach` frame ends the resubscribe stream. */
+  stopsStream?: boolean;
 }
 
 /**

@@ -590,6 +590,287 @@ describe('DefaultRequestHandler.resubscribe (§3.1.6)', () => {
       // Only the running request saves COMPLETED.
       expect(saveSpy.mock.calls.length - savesBefore).toBe(1);
     });
+
+    it('delivers an in-flight non-terminal event published before resubscribe attaches', async () => {
+      const submittedSaved = deferred();
+      const workingSaveEntered = deferred();
+      const releaseWorkingSave = deferred();
+      const workingSaved = deferred();
+      const publishWorking = deferred();
+      const publishCompleted = deferred();
+      const finish = deferred();
+
+      let saveCount = 0;
+      const realSave = taskStore.save.bind(taskStore);
+      vi.spyOn(taskStore, 'save').mockImplementation(async (task, context) => {
+        saveCount++;
+        if (saveCount === 2) {
+          workingSaveEntered.resolve();
+          await releaseWorkingSave.promise;
+        }
+        await realSave(task, context);
+        if (saveCount === 1) {
+          submittedSaved.resolve();
+        } else if (saveCount === 2) {
+          workingSaved.resolve();
+        }
+      });
+
+      const ids = { taskId: '', contextId: '' };
+      mockExecutor.execute.mockImplementation(async (requestContext, bus) => {
+        ids.taskId = requestContext.taskId;
+        ids.contextId = requestContext.contextId;
+        bus.publish(
+          AgentEvent.task(makeTask(ids.taskId, TaskState.TASK_STATE_SUBMITTED, ids.contextId))
+        );
+        await publishWorking.promise;
+        bus.publish(statusEvent(ids.taskId, ids.contextId, TaskState.TASK_STATE_WORKING));
+        await publishCompleted.promise;
+        bus.publish(statusEvent(ids.taskId, ids.contextId, TaskState.TASK_STATE_COMPLETED));
+        await finish.promise;
+      });
+
+      const sending = collect(
+        handler.sendMessageStream(
+          {
+            message: userMessage('msg-inflight-working'),
+            tenant: '',
+            configuration: undefined,
+            metadata: {},
+          },
+          serverContext
+        )
+      );
+      await submittedSaved.promise;
+
+      publishWorking.resolve();
+      await workingSaveEntered.promise;
+
+      // Attach resubscribe while WORKING is mid-save, so the snapshot is still SUBMITTED.
+      const resubscribe = handler.resubscribe({ id: ids.taskId, tenant: '' }, serverContext);
+      const snapshot = (await resubscribe.next()).value as StreamResponse;
+      expect((snapshot.payload!.value as Task).status?.state).toBe(TaskState.TASK_STATE_SUBMITTED);
+
+      const remaining = collect(resubscribe);
+      releaseWorkingSave.resolve();
+      await workingSaved.promise;
+      publishCompleted.resolve();
+      finish.resolve();
+
+      const frames = await remaining;
+      await sending;
+
+      const snapshotGeneration = frameGeneration(snapshot)!;
+      expect(
+        frames.map((frame) => (frame.payload!.value as TaskStatusUpdateEvent).status?.state)
+      ).toEqual([TaskState.TASK_STATE_WORKING, TaskState.TASK_STATE_COMPLETED]);
+      expect(frames.map(frameGeneration)).toEqual([snapshotGeneration + 1, snapshotGeneration + 2]);
+    });
+
+    it('delivers an in-flight terminal event published before resubscribe attaches and ends the stream', async () => {
+      const submittedSaved = deferred();
+      const completedSaveEntered = deferred();
+      const releaseCompletedSave = deferred();
+      const publishCompleted = deferred();
+      const finish = deferred();
+
+      let saveCount = 0;
+      const realSave = taskStore.save.bind(taskStore);
+      vi.spyOn(taskStore, 'save').mockImplementation(async (task, context) => {
+        saveCount++;
+        if (saveCount === 2) {
+          completedSaveEntered.resolve();
+          await releaseCompletedSave.promise;
+        }
+        await realSave(task, context);
+        if (saveCount === 1) {
+          submittedSaved.resolve();
+        }
+      });
+
+      const ids = { taskId: '', contextId: '' };
+      mockExecutor.execute.mockImplementation(async (requestContext, bus) => {
+        ids.taskId = requestContext.taskId;
+        ids.contextId = requestContext.contextId;
+        bus.publish(
+          AgentEvent.task(makeTask(ids.taskId, TaskState.TASK_STATE_SUBMITTED, ids.contextId))
+        );
+        await publishCompleted.promise;
+        bus.publish(statusEvent(ids.taskId, ids.contextId, TaskState.TASK_STATE_COMPLETED));
+        // Keep the executor open so the bus stays registered until after resubscribe closes.
+        await finish.promise;
+      });
+
+      const sending = collect(
+        handler.sendMessageStream(
+          {
+            message: userMessage('msg-inflight-completed'),
+            tenant: '',
+            configuration: undefined,
+            metadata: {},
+          },
+          serverContext
+        )
+      );
+      await submittedSaved.promise;
+
+      publishCompleted.resolve();
+      await completedSaveEntered.promise;
+
+      const resubscribe = handler.resubscribe({ id: ids.taskId, tenant: '' }, serverContext);
+      const snapshot = (await resubscribe.next()).value as StreamResponse;
+      expect((snapshot.payload!.value as Task).status?.state).toBe(TaskState.TASK_STATE_SUBMITTED);
+
+      const remaining = collect(resubscribe);
+      releaseCompletedSave.resolve();
+
+      // Must deliver COMPLETED and end the stream even while the executor is still running.
+      const frames = await remaining;
+      finish.resolve();
+      await sending;
+
+      const snapshotGeneration = frameGeneration(snapshot)!;
+      expect((await taskStore.load(ids.taskId, serverContext))?.status?.state).toBe(
+        TaskState.TASK_STATE_COMPLETED
+      );
+      expect(
+        frames.map((frame) => (frame.payload!.value as TaskStatusUpdateEvent).status?.state)
+      ).toEqual([TaskState.TASK_STATE_COMPLETED]);
+      expect(frames.map(frameGeneration)).toEqual([snapshotGeneration + 1]);
+    });
+
+    it('does not close the stream when a pre-attach stop event is already reflected in the snapshot', async () => {
+      const inputRequiredStored = deferred();
+      const releaseInputRequiredSave = deferred();
+      const realSave = taskStore.save.bind(taskStore);
+      let saveCount = 0;
+      vi.spyOn(taskStore, 'save').mockImplementation(async (task, context) => {
+        saveCount++;
+        await realSave(task, context);
+        if (saveCount === 2) {
+          // Persisted before resubscribe loads the snapshot, while _reportSaved waits.
+          inputRequiredStored.resolve();
+          await releaseInputRequiredSave.promise;
+        }
+      });
+
+      const ids = { taskId: '', contextId: '' };
+      let turn = 0;
+      mockExecutor.execute.mockImplementation(async (requestContext, bus) => {
+        turn++;
+        if (turn === 1) {
+          ids.taskId = requestContext.taskId;
+          ids.contextId = requestContext.contextId;
+          bus.publish(
+            AgentEvent.task(makeTask(ids.taskId, TaskState.TASK_STATE_SUBMITTED, ids.contextId))
+          );
+          bus.publish(statusEvent(ids.taskId, ids.contextId, TaskState.TASK_STATE_INPUT_REQUIRED));
+          return;
+        }
+        bus.publish(statusEvent(ids.taskId, ids.contextId, TaskState.TASK_STATE_WORKING));
+        bus.publish(statusEvent(ids.taskId, ids.contextId, TaskState.TASK_STATE_COMPLETED));
+      });
+
+      const turn1 = handler.sendMessage(
+        { message: userMessage('msg-turn1'), tenant: '', configuration: undefined, metadata: {} },
+        serverContext
+      );
+      await inputRequiredStored.promise;
+
+      const resubscribe = handler.resubscribe({ id: ids.taskId, tenant: '' }, serverContext);
+      const snapshot = (await resubscribe.next()).value as StreamResponse;
+      expect((snapshot.payload!.value as Task).status?.state).toBe(
+        TaskState.TASK_STATE_INPUT_REQUIRED
+      );
+
+      const remaining = collect(resubscribe);
+      releaseInputRequiredSave.resolve();
+      await turn1;
+
+      const turn2 = handler.sendMessage(
+        {
+          message: {
+            ...userMessage('msg-turn2'),
+            taskId: ids.taskId,
+            contextId: ids.contextId,
+          },
+          tenant: '',
+          configuration: undefined,
+          metadata: {},
+        },
+        serverContext
+      );
+
+      const frames = await remaining;
+      await turn2;
+
+      expect(
+        frames.map((frame) => (frame.payload!.value as TaskStatusUpdateEvent).status?.state)
+      ).toEqual([TaskState.TASK_STATE_WORKING, TaskState.TASK_STATE_COMPLETED]);
+    });
+
+    it('does not duplicate a pre-attach event when the store does not keep generation', async () => {
+      const generationDroppingStore = new GenerationDroppingTaskStore();
+      const localHandler = new DefaultRequestHandler(
+        agentCard,
+        generationDroppingStore,
+        mockExecutor,
+        new DefaultExecutionEventBusManager()
+      );
+
+      const workingStored = deferred();
+      const releaseWorkingSave = deferred();
+      const publishCompleted = deferred();
+      const realSave = generationDroppingStore.save.bind(generationDroppingStore);
+      let saveCount = 0;
+      vi.spyOn(generationDroppingStore, 'save').mockImplementation(async (task, context) => {
+        saveCount++;
+        await realSave(task, context);
+        if (saveCount === 2) {
+          workingStored.resolve();
+          await releaseWorkingSave.promise;
+        }
+      });
+
+      const ids = { taskId: '', contextId: '' };
+      mockExecutor.execute.mockImplementation(async (requestContext, bus) => {
+        ids.taskId = requestContext.taskId;
+        ids.contextId = requestContext.contextId;
+        bus.publish(
+          AgentEvent.task(makeTask(ids.taskId, TaskState.TASK_STATE_SUBMITTED, ids.contextId))
+        );
+        bus.publish(statusEvent(ids.taskId, ids.contextId, TaskState.TASK_STATE_WORKING));
+        await publishCompleted.promise;
+        bus.publish(statusEvent(ids.taskId, ids.contextId, TaskState.TASK_STATE_COMPLETED));
+      });
+
+      const sending = localHandler.sendMessage(
+        {
+          message: userMessage('msg-no-gen-preattach'),
+          tenant: '',
+          configuration: undefined,
+          metadata: {},
+        },
+        serverContext
+      );
+      await workingStored.promise;
+
+      const resubscribe = localHandler.resubscribe({ id: ids.taskId, tenant: '' }, serverContext);
+      const snapshot = (await resubscribe.next()).value as StreamResponse;
+      expect((snapshot.payload!.value as Task).status?.state).toBe(TaskState.TASK_STATE_WORKING);
+      expect(frameGeneration(snapshot)).toBeUndefined();
+
+      const remaining = collect(resubscribe);
+      releaseWorkingSave.resolve();
+      publishCompleted.resolve();
+
+      const frames = await remaining;
+      await sending;
+
+      expect(
+        frames.map((frame) => (frame.payload!.value as TaskStatusUpdateEvent).status?.state)
+      ).toEqual([TaskState.TASK_STATE_COMPLETED]);
+    });
   });
 });
 
