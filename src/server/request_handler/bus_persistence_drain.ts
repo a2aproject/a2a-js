@@ -14,7 +14,7 @@ import type { PluginManager } from '../../plugins/types.js';
 
 /** One processed bus event, delivered to every subscriber whose slice includes it. */
 export interface DrainItem {
-  /** Position of the event in publish order on the drain's bus; -1 for a raw bus event. */
+  /** Position of the event in publish order on the drain's bus. */
   index: number;
   /** The event as saved, carrying server-assigned fields such as `generation`. */
   stampedEvent: AgentExecutionEvent;
@@ -25,24 +25,29 @@ export interface DrainItem {
   currentTask: Task | undefined;
   /** A status or artifact update that was dropped without being saved. */
   ignored: boolean;
+  /** A later request joined while this event was waiting to be saved. */
+  hasFollowUp: boolean;
 }
 
 export interface DrainSubscriber {
   onEvent(item: DrainItem): void;
-  /** An earlier publication finished saving after the subscriber joined. */
-  onPendingSave?(item: DrainItem): void;
   /** Processing an event in this subscriber's slice failed. */
   onError(error: unknown): void;
   /** The drain stopped; nothing more will be delivered. */
   onFinish(): void;
 }
 
-/** The request joining a drain. Events published from then on are saved and pushed in its context. */
+/**
+ * The request joining a drain. Events published from then on are saved and
+ * pushed in its context, except for a cancel: it starts no turn of its own, so
+ * it keeps the context of the request already on the drain, if there is one.
+ */
 export interface ExecutionScopeInit {
   callContext: ServerCallContext;
   userMessage?: Message;
   /** Trims pushed Task payloads like the request's own responses. Unset pushes the full Task. */
   pushConfig?: SendMessageConfiguration;
+  isCancel?: boolean;
 }
 
 /** A request's place in a drain. */
@@ -51,8 +56,12 @@ export interface DrainMembership {
   listen(subscriber: DrainSubscriber): void;
   /** Stops delivery: the request has its result, or its caller went away. */
   leave(): void;
-  /** Withdraws a join that published nothing, such as a cancel the executor refused. */
-  abandon(): void;
+  /**
+   * Withdraws a join that published nothing, such as a cancel the executor
+   * refused. With `keepIfAlone`, a request alone on the drain stays, so the
+   * drain still saves what a running execution publishes next.
+   */
+  abandon(keepIfAlone?: boolean): void;
   /** Resolves when the drain stops; rejects if one of this request's events failed to save. */
   wait(): Promise<void>;
 }
@@ -66,6 +75,10 @@ export interface DrainDependencies {
     streamResponse: StreamResponse,
     task?: Task
   ): Promise<void>;
+  /** Called after the store saved or ignored an event, with the event as published. */
+  onSaved(eventBus: ExecutionEventBus, published: AgentExecutionEvent, item: DrainItem): void;
+  /** Called when a drain on `eventBus` stops. */
+  onDrainEnded(eventBus: ExecutionEventBus): void;
 }
 
 /**
@@ -93,14 +106,10 @@ export function toClonedStreamResponse(item: DrainItem): StreamResponse {
   }
 }
 
-/**
- * Owns a handler's drains: at most one drain per bus that requests can join,
- * and the resubscribers watching each bus.
- */
+/** Owns a handler's drains: at most one drain per bus that requests can join. */
 export class DrainRegistry {
   private readonly dependencies: DrainDependencies;
   private readonly drains = new WeakMap<ExecutionEventBus, BusPersistenceDrain>();
-  private readonly observations = new WeakMap<ExecutionEventBus, Set<Observation>>();
 
   constructor(dependencies: DrainDependencies) {
     this.dependencies = dependencies;
@@ -111,22 +120,24 @@ export class DrainRegistry {
     return this.drains.get(eventBus)?.joinable === true;
   }
 
+  /** Whether a drain on `eventBus` is still saving events. */
+  isDraining(eventBus: ExecutionEventBus): boolean {
+    return this.drains.has(eventBus);
+  }
+
   /** Joins the bus's drain, starting one when none can be joined. */
   join(eventBus: ExecutionEventBus, taskId: string, init: ExecutionScopeInit): DrainMembership {
     let drain = this.drains.get(eventBus);
-    const startsDrain = !drain?.joinable;
-    if (!drain || startsDrain) {
+    if (!drain?.joinable) {
       drain = new BusPersistenceDrain(eventBus, taskId, this.dependencies, (finishedDrain) => {
         if (this.drains.get(eventBus) === finishedDrain) {
           this.drains.delete(eventBus);
         }
+        this.dependencies.onDrainEnded(eventBus);
       });
       this.drains.set(eventBus, drain);
     }
     const scope = drain.addScope(init);
-    if (startsDrain) {
-      this.handOverObservations(eventBus, drain);
-    }
 
     const joinedDrain = drain;
     let unsubscribe = (): void => {};
@@ -138,125 +149,10 @@ export class DrainRegistry {
         unsubscribe();
         scope.callerAttached = false;
       },
-      abandon: () => joinedDrain.abandonScope(scope),
+      abandon: (keepIfAlone) => joinedDrain.abandonScope(scope, keepIfAlone),
       wait: () => joinedDrain.wait(scope),
     };
   }
-
-  /**
-   * Delivers a bus's events to a resubscriber without saving anything. While a
-   * drain runs, the resubscriber gets its processed events, following each new
-   * drain the bus gets; with none running, it gets the raw bus events.
-   */
-  observe(eventBus: ExecutionEventBus, observer: DrainSubscriber): () => void {
-    const observation: Observation = { observer, subscriptions: new Map(), closed: false };
-    let observations = this.observations.get(eventBus);
-    if (!observations) {
-      observations = new Set();
-      this.observations.set(eventBus, observations);
-    }
-    observations.add(observation);
-    this.attach(eventBus, observation);
-    return () => this.endObservation(eventBus, observation, false);
-  }
-
-  private attach(eventBus: ExecutionEventBus, observation: Observation): void {
-    const drain = this.drains.get(eventBus);
-    if (drain) {
-      this.subscribeObservation(eventBus, observation, drain, drain.nextEventIndex);
-    } else {
-      this.forwardRawEvents(eventBus, observation);
-    }
-  }
-
-  /** Moves raw observers onto a new drain, and adds it for observers of a drain that is retiring. */
-  private handOverObservations(eventBus: ExecutionEventBus, drain: BusPersistenceDrain): void {
-    for (const observation of this.observations.get(eventBus) ?? []) {
-      observation.subscriptions.get(RAW)?.();
-      observation.subscriptions.delete(RAW);
-      this.subscribeObservation(eventBus, observation, drain, 0);
-    }
-  }
-
-  private subscribeObservation(
-    eventBus: ExecutionEventBus,
-    observation: Observation,
-    drain: BusPersistenceDrain,
-    firstIndex: number
-  ): void {
-    const unsubscribe = drain.subscribe(
-      {
-        onEvent: (item) => observation.observer.onEvent(item),
-        onPendingSave: (item) => observation.observer.onPendingSave?.(item),
-        onError: (processingError) => {
-          observation.observer.onError(processingError);
-          this.endObservation(eventBus, observation, false);
-        },
-        onFinish: () => {
-          observation.subscriptions.delete(drain);
-          if (observation.subscriptions.size > 0) {
-            return;
-          }
-          if (drain.abandoned) {
-            this.attach(eventBus, observation);
-          } else {
-            this.endObservation(eventBus, observation, true);
-          }
-        },
-      },
-      firstIndex
-    );
-    observation.subscriptions.set(drain, unsubscribe);
-  }
-
-  /** Forwards bus events as published, ending like an `ExecutionEventQueue` does. */
-  private forwardRawEvents(eventBus: ExecutionEventBus, observation: Observation): void {
-    const onEvent = (event: AgentExecutionEvent): void => {
-      observation.observer.onEvent({
-        index: -1,
-        stampedEvent: event,
-        currentTask: undefined,
-        ignored: false,
-      });
-      if (isStreamStopEvent(event)) {
-        this.endObservation(eventBus, observation, true);
-      }
-    };
-    const onFinished = (): void => this.endObservation(eventBus, observation, true);
-    eventBus.on('event', onEvent);
-    eventBus.on('finished', onFinished);
-    observation.subscriptions.set(RAW, () => {
-      eventBus.off('event', onEvent);
-      eventBus.off('finished', onFinished);
-    });
-  }
-
-  private endObservation(
-    eventBus: ExecutionEventBus,
-    observation: Observation,
-    notify: boolean
-  ): void {
-    if (observation.closed) {
-      return;
-    }
-    observation.closed = true;
-    for (const unsubscribe of observation.subscriptions.values()) {
-      unsubscribe();
-    }
-    observation.subscriptions.clear();
-    this.observations.get(eventBus)?.delete(observation);
-    if (notify) {
-      observation.observer.onFinish();
-    }
-  }
-}
-
-const RAW = 'raw';
-
-interface Observation {
-  readonly observer: DrainSubscriber;
-  readonly subscriptions: Map<BusPersistenceDrain | typeof RAW, () => void>;
-  closed: boolean;
 }
 
 interface ExecutionScope {
@@ -265,7 +161,6 @@ interface ExecutionScope {
   readonly resultManager: ResultManager;
   readonly pushConfig?: SendMessageConfiguration;
   callerAttached: boolean;
-  error?: { cause: unknown };
 }
 
 function isTerminalUpdate(event: AgentExecutionEvent, ignored: boolean): boolean {
@@ -300,6 +195,8 @@ class BusPersistenceDrain {
   private readonly onFinished: (drain: BusPersistenceDrain) => void;
   private readonly inbox: AgentExecutionEvent[] = [];
   private readonly scopes: ExecutionScope[] = [];
+  /** Events that failed to save, by index, for `wait`. */
+  private readonly failures: { index: number; cause: unknown }[] = [];
   /** Each subscriber with the index of the first event it receives. */
   private readonly subscribers = new Map<DrainSubscriber, number>();
   private readonly settled: Promise<void>;
@@ -310,7 +207,6 @@ class BusPersistenceDrain {
   private lastStopIndex = -1;
   private busFinished = false;
   private retired = false;
-  private wasAbandoned = false;
   private finished = false;
   private wakeRun?: () => void;
 
@@ -337,29 +233,19 @@ class BusPersistenceDrain {
     return !this.retired && !this.busFinished;
   }
 
-  get abandoned(): boolean {
-    return this.wasAbandoned;
-  }
-
-  /** Boundary between pending saves and new publications for a resubscriber. */
-  get nextEventIndex(): number {
-    return this.publishedCount;
-  }
-
   addScope(init: ExecutionScopeInit): ExecutionScope {
-    const resultManager = new ResultManager(
-      this.dependencies.taskStore,
-      init.callContext,
-      this.dependencies.plugins
-    );
+    const running = init.isCancel ? this.scopes.at(-1) : undefined;
+    const resultManager =
+      running?.resultManager ??
+      new ResultManager(this.dependencies.taskStore, init.callContext, this.dependencies.plugins);
     if (init.userMessage) {
       resultManager.setContext(init.userMessage);
     }
     const scope: ExecutionScope = {
       fromIndex: this.publishedCount,
-      callContext: init.callContext,
+      callContext: running?.callContext ?? init.callContext,
       resultManager,
-      pushConfig: init.pushConfig,
+      pushConfig: running?.pushConfig ?? init.pushConfig,
       callerAttached: true,
     };
     this.scopes.push(scope);
@@ -374,9 +260,12 @@ class BusPersistenceDrain {
     };
   }
 
-  abandonScope(scope: ExecutionScope): void {
+  abandonScope(scope: ExecutionScope, keepIfAlone = false): void {
     // Once something was published, the scope's context applies to it.
     if (this.publishedCount !== scope.fromIndex) {
+      return;
+    }
+    if (keepIfAlone && this.scopes.length === 1) {
       return;
     }
     const position = this.scopes.indexOf(scope);
@@ -386,7 +275,6 @@ class BusPersistenceDrain {
     this.lastJoinIndex = this.scopes.at(-1)?.fromIndex ?? 0;
     if (this.scopes.length === 0) {
       // Nothing was published, so `run` is idle: finish now, before the caller resumes.
-      this.wasAbandoned = true;
       this.finish();
     } else if (this.lastJoinIndex <= this.lastStopIndex) {
       // The withdrawn scope was the only reason to continue past the last stop event.
@@ -396,8 +284,9 @@ class BusPersistenceDrain {
 
   async wait(scope: ExecutionScope): Promise<void> {
     await this.settled;
-    if (scope.error) {
-      throw scope.error.cause;
+    const failure = this.failures.find((failed) => failed.index >= scope.fromIndex);
+    if (failure) {
+      throw failure.cause;
     }
   }
 
@@ -445,6 +334,7 @@ class BusPersistenceDrain {
           stampedEvent,
           currentTask: scope.resultManager.getCurrentTask(),
           ignored: isIgnoredUpdate(event, stampedEvent),
+          hasFollowUp: this.lastJoinIndex > index,
         };
         // Copy the push payload and deliver in the same tick, before the task can change.
         const pushPayload =
@@ -452,6 +342,7 @@ class BusPersistenceDrain {
             ? undefined
             : this.pushPayload(item, scope);
         this.fanOut(item);
+        this.dependencies.onSaved(this.eventBus, event, item);
         if (pushPayload) {
           await this.push(scope, pushPayload);
         }
@@ -509,13 +400,8 @@ class BusPersistenceDrain {
 
   private fanOut(item: DrainItem): void {
     for (const [subscriber, firstIndex] of [...this.subscribers]) {
-      if (!this.subscribers.has(subscriber)) {
-        continue;
-      }
-      if (item.index >= firstIndex) {
+      if (item.index >= firstIndex && this.subscribers.has(subscriber)) {
         subscriber.onEvent(item);
-      } else {
-        subscriber.onPendingSave?.(item);
       }
     }
   }
@@ -551,8 +437,9 @@ class BusPersistenceDrain {
 
   /**
    * Reports a failed event to the subscribers whose slice includes it. When
-   * the request it belongs to is no longer waiting, saves a FAILED status
-   * instead, so the task does not stay in progress with nobody told.
+   * nobody is told, because the request it belongs to left and no subscriber
+   * gets it, saves a FAILED status instead, so the task does not stay in
+   * progress unnoticed.
    */
   private async fail(
     index: number,
@@ -560,15 +447,16 @@ class BusPersistenceDrain {
     processingError: unknown
   ): Promise<void> {
     console.error(`Event processing loop failed for task ${this.taskId}:`, processingError);
-    scope.error ??= { cause: processingError };
+    this.failures.push({ index, cause: processingError });
     // Decide first: a subscriber leaves its scope when it receives the error.
-    const unattended = !scope.callerAttached;
+    let notified = scope.callerAttached;
     for (const [subscriber, firstIndex] of [...this.subscribers]) {
       if (index >= firstIndex) {
         subscriber.onError(processingError);
+        notified = true;
       }
     }
-    if (unattended) {
+    if (!notified) {
       await this.persistFailedStatus(scope, processingError);
     }
   }
