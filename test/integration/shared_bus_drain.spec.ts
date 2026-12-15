@@ -724,6 +724,39 @@ describe('shared persistence drain', () => {
     expect((outcome as Error).message).toContain('Task not cancelable');
   });
 
+  it('a cancel the executor only flags, after a failed save stopped the drain, saves the CANCELED that follows', async () => {
+    let failNextWorking = true;
+    const taskStore = new HookedTaskStore(async (task) => {
+      if (failNextWorking && task.status?.state === TaskState.TASK_STATE_WORKING) {
+        failNextWorking = false;
+        throw new Error('transient store error');
+      }
+    });
+    const flagged = deferred();
+    const executor = new ScriptedExecutor(async (bus, ctx) => {
+      bus.publish(taskEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_SUBMITTED));
+      bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_WORKING));
+      // Like the cancellable-agent sample: the turn checks its flag between steps.
+      await flagged.promise;
+      await sleep(5);
+      bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_CANCELED));
+    });
+    executor.cancelTask = async () => {
+      executor.cancelCalls += 1;
+      flagged.resolve();
+    };
+    const handler = makeHandler(executor, { taskStore });
+
+    const stream = handler.sendMessageStream(makeParams('flag-after-failure-1'), serverContext);
+    await stream.next();
+    // The stream gets the error, so nothing saves FAILED, and the turn keeps running.
+    await expect(stream.next()).rejects.toThrow('transient store error');
+
+    const outcome = await settlesWithin(cancel(handler, executor), 2_000);
+    expect(outcome).not.toBe('pending');
+    expect((outcome as Task).status?.state).toBe(TaskState.TASK_STATE_CANCELED);
+  });
+
   it("a cancel that joins a running turn leaves the turn's events in the turn's context", async () => {
     const savedBy: string[] = [];
     const taskStore = new ContextRecordingTaskStore(savedBy);

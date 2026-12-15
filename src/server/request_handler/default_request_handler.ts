@@ -920,9 +920,10 @@ export class DefaultRequestHandler implements A2ARequestHandler {
         throw cancelError;
       }
       if (!canceledByServer) {
-        // A cancel the executor only flagged published nothing: withdraw it, so
-        // the drain stops where it would have without it.
-        membership.abandon();
+        // A cancel the executor only flagged published nothing yet: withdraw it, so
+        // the drain stops where it would have without it. Alone on the drain, it
+        // stays, to save what the running execution publishes in response.
+        membership.abandon(true);
       }
       await membership.wait();
       membership.leave();

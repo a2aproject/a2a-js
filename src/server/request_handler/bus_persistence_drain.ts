@@ -54,8 +54,12 @@ export interface DrainMembership {
   listen(subscriber: DrainSubscriber): void;
   /** Stops delivery: the request has its result, or its caller went away. */
   leave(): void;
-  /** Withdraws a join that published nothing, such as a cancel the executor refused. */
-  abandon(): void;
+  /**
+   * Withdraws a join that published nothing, such as a cancel the executor
+   * refused. With `keepIfAlone`, a request alone on the drain stays, so the
+   * drain still saves what a running execution publishes next.
+   */
+  abandon(keepIfAlone?: boolean): void;
   /** Resolves when the drain stops; rejects if one of this request's events failed to save. */
   wait(): Promise<void>;
 }
@@ -143,7 +147,7 @@ export class DrainRegistry {
         unsubscribe();
         scope.callerAttached = false;
       },
-      abandon: () => joinedDrain.abandonScope(scope),
+      abandon: (keepIfAlone) => joinedDrain.abandonScope(scope, keepIfAlone),
       wait: () => joinedDrain.wait(scope),
     };
   }
@@ -254,9 +258,12 @@ class BusPersistenceDrain {
     };
   }
 
-  abandonScope(scope: ExecutionScope): void {
+  abandonScope(scope: ExecutionScope, keepIfAlone = false): void {
     // Once something was published, the scope's context applies to it.
     if (this.publishedCount !== scope.fromIndex) {
+      return;
+    }
+    if (keepIfAlone && this.scopes.length === 1) {
       return;
     }
     const position = this.scopes.indexOf(scope);
