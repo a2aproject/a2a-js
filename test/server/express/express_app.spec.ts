@@ -688,6 +688,78 @@ describe('A2AExpressApp', () => {
       };
       assert.deepEqual(response.body, expectedErrorResponse);
     });
+
+    it('should return a JSON-RPC invalid request error instead of HTML when payload exceeds default limit', async () => {
+      const rpcApp = express();
+      rpcApp.use(
+        jsonRpcHandler({
+          requestHandler: mockRequestHandler,
+          userBuilder: UserBuilder.noAuthentication,
+        })
+      );
+
+      const largeBody = createRpcRequest('1', 'SendMessage', {
+        text: 'a'.repeat(150_000),
+      });
+      const response = await request(rpcApp)
+        .post('/')
+        .set('A2A-Version', '1.0')
+        .set('Content-Type', 'application/json')
+        .send(largeBody)
+        .expect(200);
+
+      assert.include(response.headers['content-type'], 'application/json');
+      assert.deepEqual(response.body, {
+        jsonrpc: '2.0',
+        id: null,
+        error: {
+          code: A2A_ERROR_CODE.INVALID_REQUEST,
+          message: 'Payload too large.',
+        },
+      });
+      expect(handleStub).not.toHaveBeenCalled();
+    });
+
+    it('should allow configuring the JSON body limit via jsonLimit', async () => {
+      handleStub.mockResolvedValue({ jsonrpc: '2.0', id: '1', result: { ok: true } });
+
+      const largeApp = express();
+      largeApp.use(
+        jsonRpcHandler({
+          requestHandler: mockRequestHandler,
+          userBuilder: UserBuilder.noAuthentication,
+          jsonLimit: '1mb',
+        })
+      );
+
+      const largeBody = createRpcRequest('1', 'SendMessage', {
+        text: 'a'.repeat(150_000),
+      });
+      await request(largeApp).post('/').set('A2A-Version', '1.0').send(largeBody).expect(200);
+      expect(handleStub).toHaveBeenCalledExactlyOnceWith(largeBody, expect.anything());
+
+      const smallApp = express();
+      smallApp.use(
+        jsonRpcHandler({
+          requestHandler: mockRequestHandler,
+          userBuilder: UserBuilder.noAuthentication,
+          jsonLimit: '1kb',
+        })
+      );
+
+      const smallOverLimit = createRpcRequest('2', 'SendMessage', {
+        text: 'b'.repeat(2_000),
+      });
+      const rejected = await request(smallApp)
+        .post('/')
+        .set('A2A-Version', '1.0')
+        .send(smallOverLimit)
+        .expect(200);
+
+      assert.equal(rejected.body.error.code, A2A_ERROR_CODE.INVALID_REQUEST);
+      assert.equal(rejected.body.error.message, 'Payload too large.');
+      assert.isNull(rejected.body.id);
+    });
   });
 
   describe('A2A-Version header validation', () => {

@@ -8,6 +8,18 @@ export const UserBuilder = {
 };
 
 /**
+ * Returns `true` when `err` is a `body-parser` / `raw-body` payload size
+ * limit error (`type: 'entity.too.large'`).
+ */
+export function isPayloadTooLargeError(err: unknown): boolean {
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    (err as { type?: unknown }).type === 'entity.too.large'
+  );
+}
+
+/**
  * Wraps an `AsyncIterator` in an `AsyncGenerator` that explicitly
  * propagates `.return()` back to the underlying iterator when the
  * generator is disposed (consumer `break`/`throw`/early `return`).
