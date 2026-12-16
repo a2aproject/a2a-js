@@ -1,13 +1,16 @@
 import { describe, it, expect } from 'vitest';
 import {
   GetTaskRequest,
+  ListTasksRequest,
   Part,
   SendMessageRequest,
   StreamRequest,
   StreamResponse,
   Task,
   TaskStatus,
+  TaskMessageUpdateEvent,
   TaskStatusUpdateEvent,
+  TaskView,
 } from '../src/index.js';
 
 /**
@@ -174,6 +177,55 @@ describe('proto3 JSON conformance', () => {
         ).toBeNaN();
       }
       expect(GetTaskRequest.fromJSON({ id: 't', timelineLength: '0' }).timelineLength).toBe(0);
+    });
+
+    it('round-trips the task model timestamps', () => {
+      const task = {
+        id: 't',
+        artifacts: [{ artifactId: 'a', updatedAt: '2026-01-02T03:04:05Z' }],
+        timeline: [
+          {
+            status: { state: 'TASK_STATE_WORKING' },
+            generation: '1',
+            timestamp: '2026-01-02T03:04:05Z',
+          },
+        ],
+        generation: '1',
+        updatedAt: '2026-01-02T03:04:05Z',
+        createdAt: '2026-01-01T00:00:00Z',
+      };
+      expect(Task.toJSON(Task.fromJSON(task))).toEqual(task);
+      const status = { taskId: 't', generation: '2', timestamp: '2026-01-02T03:04:06Z' };
+      expect(TaskStatusUpdateEvent.toJSON(TaskStatusUpdateEvent.fromJSON(status))).toEqual(status);
+      const message = { taskId: 't', generation: '3', timestamp: '2026-01-02T03:04:07Z' };
+      expect(TaskMessageUpdateEvent.toJSON(TaskMessageUpdateEvent.fromJSON(message))).toEqual(
+        message
+      );
+      expect(Task.fromJSON({ id: 't', updated_at: 'x', created_at: 'y' })).toMatchObject({
+        updatedAt: 'x',
+        createdAt: 'y',
+      });
+    });
+
+    it('round-trips the task view, by name or number, and omits it when unspecified', () => {
+      const send = { configuration: { taskView: 'TASK_VIEW_SUMMARY' } };
+      expect(SendMessageRequest.toJSON(SendMessageRequest.fromJSON(send))).toEqual(send);
+      expect(GetTaskRequest.fromJSON({ id: 't', view: 1 }).view).toBe(TaskView.TASK_VIEW_FULL);
+      expect(
+        GetTaskRequest.toJSON(GetTaskRequest.fromJSON({ id: 't', view: 'TASK_VIEW_FULL' }))
+      ).toEqual({ id: 't', view: 'TASK_VIEW_FULL' });
+      expect(ListTasksRequest.toJSON({ ...ListTasksRequest.fromJSON({}), view: 0 })).toEqual({});
+      expect(
+        SendMessageRequest.fromJSON({ configuration: { task_view: 2 } }).configuration?.taskView
+      ).toBe(TaskView.TASK_VIEW_SUMMARY);
+    });
+
+    it('sends a stream request message as `request`', () => {
+      const live = { request: { message: { messageId: 'm' } } };
+      expect(StreamRequest.toJSON(StreamRequest.fromJSON(live))).toEqual(live);
+      expect(
+        StreamRequest.fromJSON({ sendMessage: { message: { messageId: 'm' } } }).payload
+      ).toBeUndefined();
     });
   });
 });
