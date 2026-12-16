@@ -188,7 +188,7 @@ describe('A2AExpressApp', () => {
     it('should return agent card on GET /.well-known/agent-card.json', async () => {
       const response = await request(expressApp).get(`/${AGENT_CARD_PATH}`).expect(200);
 
-      assert.deepEqual(response.body, testAgentCard);
+      assert.deepEqual(response.body, AgentCard.toJSON(testAgentCard));
       expect(mockRequestHandler.getAgentCard as Mock).toHaveBeenCalledTimes(1);
     });
 
@@ -199,7 +199,7 @@ describe('A2AExpressApp', () => {
 
       const response = await request(customExpressApp).get(`/${customPath}`).expect(200);
 
-      assert.deepEqual(response.body, testAgentCard);
+      assert.deepEqual(response.body, AgentCard.toJSON(testAgentCard));
     });
 
     it('should handle errors when getting agent card', async () => {
