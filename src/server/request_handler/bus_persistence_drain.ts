@@ -52,7 +52,10 @@ export interface DrainMembership {
   listen(subscriber: DrainSubscriber): void;
   /** Stops delivery: the request has its result, or its caller went away. */
   leave(): void;
-  /** Withdraws a join that published nothing, such as a cancel the executor refused. */
+  /**
+   * Withdraws a join, such as a cancel the executor refused. A join whose
+   * slice already got events can't be withdrawn: it stops extending the drain.
+   */
   abandon(): void;
   /**
    * Keeps the request on the drain without extending it past a stop event,
