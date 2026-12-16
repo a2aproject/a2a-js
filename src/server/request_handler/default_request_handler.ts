@@ -59,6 +59,7 @@ import {
   isStreamStopEvent,
   applyHistoryLengthSemantics,
   AUTH_REQUIRED_STATE_LIST,
+  INPUT_REQUIRED_STATE_LIST,
   INTERRUPTED_STATE_LIST,
   TERMINAL_STATE_LIST,
   VALID_TASK_STATE_LIST,
@@ -401,17 +402,74 @@ export class DefaultRequestHandler implements A2ARequestHandler {
       onProcessingError?: (error: unknown) => void;
       /**
        * Fires (at most once) the first time the queue yields a
-       * `statusUpdate` whose state is in
-       * {@link AUTH_REQUIRED_STATE_LIST}. The callback receives a deep
-       * snapshot of the current Task. The drain loop continues
-       * iterating after invocation so the agent can resume publishing
-       * on the same bus once the credential is injected out-of-band.
+       * `statusUpdate` — or a `task` event when the request did not start
+       * from a task already in {@link AUTH_REQUIRED_STATE_LIST} — whose
+       * state is in {@link AUTH_REQUIRED_STATE_LIST}, or once the executor
+       * settles while still in {@link AUTH_REQUIRED_STATE_LIST}. The
+       * callback receives a deep snapshot of the current Task. The drain
+       * loop continues iterating after invocation so the agent can resume
+       * publishing on the same bus once the credential is injected
+       * out-of-band.
        */
       authRequiredSnapshotResolver?: (snapshot: Task) => void;
+      /**
+       * State of the stored task loaded for this request, if any. When the
+       * task was already in {@link AUTH_REQUIRED_STATE_LIST}, a `task`
+       * event in that state is not treated as an inline snapshot trigger
+       * so a blocking follow-up turn republishing the loaded task can run
+       * to completion.
+       */
+      initialTaskState?: TaskState;
+      /**
+       * Registers a callback invoked if the executor settles with the bus
+       * still in {@link AUTH_REQUIRED_STATE_LIST}, passing the number of
+       * bus events observed up to settlement so the snapshot resolves only
+       * after those events have been processed.
+       */
+      registerAuthRequiredSettlement?: (notify: (eventCount: number) => void) => void;
     }
   ): Promise<void> {
     let firstResultSent = false;
     let authRequiredSnapshotSent = false;
+    let eventsProcessed = 0;
+    let settledAuthRequiredEventCount: number | undefined;
+    let drainEnded = false;
+    const startedInAuthRequired =
+      options?.initialTaskState !== undefined &&
+      AUTH_REQUIRED_STATE_LIST.includes(options.initialTaskState);
+
+    const resolveAuthRequiredSnapshot = (): void => {
+      if (!options?.authRequiredSnapshotResolver || authRequiredSnapshotSent || drainEnded) {
+        return;
+      }
+      const currentResult = resultManager.getFinalResult();
+      if (
+        currentResult &&
+        isTask(currentResult) &&
+        currentResult.status &&
+        AUTH_REQUIRED_STATE_LIST.includes(currentResult.status.state)
+      ) {
+        // Deep-clone so the continuing drain can't mutate the
+        // snapshot the caller has already received.
+        options.authRequiredSnapshotResolver(structuredClone(currentResult));
+        authRequiredSnapshotSent = true;
+        // The caller has been handed a result (the snapshot).
+        // Setting `firstResultSent` routes any subsequent drain
+        // error to the "first result already sent" branch in
+        // `_handleProcessingError`, which persists a FAILED
+        // status update via ResultManager instead of re-throwing
+        // into the unattended background drain.
+        firstResultSent = true;
+      }
+    };
+
+    options?.registerAuthRequiredSettlement?.((eventCount) => {
+      settledAuthRequiredEventCount = eventCount;
+      if (eventsProcessed >= eventCount) {
+        resolveAuthRequiredSnapshot();
+      }
+    });
+
     try {
       for await (const published of eventQueue.events()) {
         const event = await resultManager.processEvent(published);
@@ -428,6 +486,8 @@ export class DefaultRequestHandler implements A2ARequestHandler {
           console.error(`Error sending push notification: ${error}`);
         }
 
+        eventsProcessed += 1;
+
         if (options?.firstResultResolver && !firstResultSent) {
           const firstResult = resultManager.getFinalResult();
           if (firstResult) {
@@ -440,27 +500,22 @@ export class DefaultRequestHandler implements A2ARequestHandler {
         // the current Task, but DO NOT break out of the loop — the
         // queue keeps yielding past AUTH_REQUIRED so the executor can
         // resume publishing once the credential arrives out-of-band.
+        // Skip inline snapshots on `task` events when the request
+        // resumed a task already in AUTH_REQUIRED so a follow-up turn
+        // republishing `requestContext.task` does not return a stale
+        // snapshot before advancing the task.
+        const isInlineAuthRequiredEvent =
+          event.kind === 'statusUpdate' || (event.kind === 'task' && !startedInAuthRequired);
         if (
           options?.authRequiredSnapshotResolver &&
           !authRequiredSnapshotSent &&
-          event.kind === 'statusUpdate' &&
-          event.data.status &&
-          AUTH_REQUIRED_STATE_LIST.includes(event.data.status.state)
+          ((isInlineAuthRequiredEvent &&
+            event.data.status &&
+            AUTH_REQUIRED_STATE_LIST.includes(event.data.status.state)) ||
+            (settledAuthRequiredEventCount !== undefined &&
+              eventsProcessed >= settledAuthRequiredEventCount))
         ) {
-          const currentTask = resultManager.getCurrentTask();
-          if (currentTask) {
-            // Deep-clone so the continuing drain can't mutate the
-            // snapshot the caller has already received.
-            options.authRequiredSnapshotResolver(structuredClone(currentTask));
-            authRequiredSnapshotSent = true;
-            // The caller has been handed a result (the snapshot).
-            // Setting `firstResultSent` routes any subsequent drain
-            // error to the "first result already sent" branch in
-            // `_handleProcessingError`, which persists a FAILED
-            // status update via ResultManager instead of re-throwing
-            // into the unattended background drain.
-            firstResultSent = true;
-          }
+          resolveAuthRequiredSnapshot();
         }
       }
       // Non-blocking contract guard: if the caller wired a
@@ -475,6 +530,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
         );
       }
     } catch (error) {
+      drainEnded = true;
       options?.onProcessingError?.(error);
       console.error(`Event processing loop failed for task ${taskId}:`, error);
       // Must be awaited: `_handleProcessingError` re-throws in the blocking
@@ -489,6 +545,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
         options?.firstResultRejector
       );
     } finally {
+      drainEnded = true;
       // Detach this queue from the bus; the bus itself is cleaned up
       // when the executor settles (see `_runExecutor` / `_runStreamExecutor`).
       eventQueue.stop();
@@ -515,13 +572,16 @@ export class DefaultRequestHandler implements A2ARequestHandler {
    * state they published. Returns the release callback: the bus is settled
    * once the last execution returns, or as soon as one ends the task, so an
    * execution that returns early can't close a bus a later turn still uses.
+   * The release callback also returns the last state and event count observed
+   * during this execution so callers can stop this request's queue or settle
+   * an `AUTH_REQUIRED` snapshot after `execute()` returns.
    */
   private _attachExecutionTracker(
     taskId: string,
     eventBus: ExecutionEventBus,
     context: ServerCallContext,
     onTaskEvent?: (task: Task) => void
-  ): () => void {
+  ): () => LatestTaskStateSummary {
     let executionState = this.activeExecutions.get(eventBus);
     if (!executionState) {
       executionState = { inFlightCount: 0, latestState: undefined, settled: false };
@@ -529,7 +589,10 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     }
     executionState.inFlightCount += 1;
 
+    let observedState: TaskState | undefined;
+    let eventCount = 0;
     const listener = (event: AgentExecutionEvent): void => {
+      eventCount += 1;
       if (event.kind === 'task') {
         onTaskEvent?.(event.data);
       }
@@ -537,6 +600,9 @@ export class DefaultRequestHandler implements A2ARequestHandler {
         event.kind === 'task' || event.kind === 'statusUpdate'
           ? event.data.status?.state
           : undefined;
+      if (state !== undefined) {
+        observedState = state;
+      }
       // A terminal task is immutable, so a later state from another execution doesn't count.
       const latestIsTerminal =
         executionState.latestState !== undefined &&
@@ -564,6 +630,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
       if (shouldSettle) {
         this._settleBus(taskId, eventBus, executionState.latestState, context);
       }
+      return { state: isTerminalState ? executionState.latestState : observedState, eventCount };
     };
   }
 
@@ -592,7 +659,9 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     taskId: string,
     eventBus: ExecutionEventBus,
     requestContext: RequestContext,
-    finalMessageForAgent: Message
+    finalMessageForAgent: Message,
+    eventQueue: ExecutionEventQueue,
+    onAuthRequiredSettled?: (eventCount: number) => void
   ): void {
     // Track the last task state on the bus directly: the consumer loop
     // that drains into `ResultManager` runs in a separate microtask, so
@@ -652,7 +721,13 @@ export class DefaultRequestHandler implements A2ARequestHandler {
           })
         );
       })
-      .finally(releaseExecution);
+      .finally(() => {
+        const { state: lastState, eventCount } = releaseExecution();
+        stopQueueOnInputRequired(eventQueue, lastState);
+        if (lastState !== undefined && AUTH_REQUIRED_STATE_LIST.includes(lastState)) {
+          onAuthRequiredSettled?.(eventCount);
+        }
+      });
   }
 
   /**
@@ -697,7 +772,8 @@ export class DefaultRequestHandler implements A2ARequestHandler {
   private _runStreamExecutor(
     taskId: string,
     eventBus: ExecutionEventBus,
-    requestContext: RequestContext
+    requestContext: RequestContext,
+    eventQueue: ExecutionEventQueue
   ): void {
     const finalMessageForAgent = requestContext.userMessage;
     let latestTask: Task | undefined;
@@ -791,7 +867,10 @@ export class DefaultRequestHandler implements A2ARequestHandler {
         };
         eventBus.publish(AgentEvent.statusUpdate(errorTaskStatus));
       })
-      .finally(releaseExecution);
+      .finally(() => {
+        const { state: lastState } = releaseExecution();
+        stopQueueOnInputRequired(eventQueue, lastState);
+      });
   }
 
   async sendMessage(
@@ -830,12 +909,18 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     if (isBlocking) {
       // Blocking mode normally resolves after the full event drain
       // finishes. AUTH_REQUIRED is the exception: the caller is handed
-      // a snapshot as soon as the AUTH_REQUIRED status update is
-      // observed, and the drain detaches into the background so the
-      // executor can keep publishing on the same bus.
+      // a snapshot as soon as the AUTH_REQUIRED status update (or an
+      // initial AUTH_REQUIRED task event) is observed, and the drain
+      // detaches into the background so the executor can keep
+      // publishing on the same bus.
       return new Promise<Message | Task>((resolve, reject) => {
+        let onExecutorSettledInAuthRequired: ((eventCount: number) => void) | undefined;
         const { promise: pending } = this._registerActiveDrain(eventBus, (recordError) =>
           this._processEvents(taskId, resultManager, eventBus, eventQueue, context, {
+            initialTaskState: requestContext.task?.status?.state,
+            registerAuthRequiredSettlement: (notify) => {
+              onExecutorSettledInAuthRequired = notify;
+            },
             authRequiredSnapshotResolver: (snapshot) => {
               applyHistoryLengthSemantics(snapshot, historyLengthConfig ?? {});
               resolve(snapshot);
@@ -855,7 +940,14 @@ export class DefaultRequestHandler implements A2ARequestHandler {
         // executor's lifecycle, not the consumer's, so a `tasks/resubscribe`
         // arriving after the consumer settles can still find the bus while
         // the executor is still publishing.
-        this._runExecutor(taskId, eventBus, requestContext, finalMessageForAgent);
+        this._runExecutor(
+          taskId,
+          eventBus,
+          requestContext,
+          finalMessageForAgent,
+          eventQueue,
+          (eventCount) => onExecutorSettledInAuthRequired?.(eventCount)
+        );
         pending
           .then(() => {
             const finalResult = resultManager.getFinalResult();
@@ -892,7 +984,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
             onProcessingError: recordError,
           })
         );
-        this._runExecutor(taskId, eventBus, requestContext, finalMessageForAgent);
+        this._runExecutor(taskId, eventBus, requestContext, finalMessageForAgent, eventQueue);
       });
     }
   }
@@ -988,7 +1080,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     // executor's lifecycle, not the consumer's, so a client that
     // disconnects this stream early can still attach via
     // `tasks/resubscribe` while the executor keeps running.
-    this._runStreamExecutor(taskId, eventBus, requestContext);
+    this._runStreamExecutor(taskId, eventBus, requestContext, eventQueue);
 
     try {
       for await (const streamResponse of deliveryBuffer.items()) {
@@ -1612,6 +1704,29 @@ export class DefaultRequestHandler implements A2ARequestHandler {
 }
 
 export type ExtendedAgentCardProvider = (context: ServerCallContext) => Promise<AgentCard>;
+
+/**
+ * Stops only this request's queue when the executor settles in INPUT_REQUIRED.
+ * Status updates already terminate `ExecutionEventQueue.events()`, whereas a
+ * `Task` event cannot terminate the queue inline without cutting off follow-up
+ * turns that republish the loaded task before emitting `WORKING`. Already
+ * queued events still drain while the underlying bus stays registered.
+ */
+function stopQueueOnInputRequired(
+  eventQueue: ExecutionEventQueue,
+  lastState: TaskState | undefined
+): void {
+  if (lastState !== undefined && INPUT_REQUIRED_STATE_LIST.includes(lastState)) {
+    eventQueue.stop();
+  }
+}
+
+interface LatestTaskStateSummary {
+  /** Most-recent task state observed during this execution, or `undefined`. */
+  state: TaskState | undefined;
+  /** Number of bus events observed while tracking this execution. */
+  eventCount: number;
+}
 
 interface ActiveBusExecution {
   inFlightCount: number;
