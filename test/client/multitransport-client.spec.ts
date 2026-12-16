@@ -1612,7 +1612,7 @@ describe('Client', () => {
       expect(transport.getTask).toHaveBeenCalledExactlyOnceWith(params, defaultVersionOptions);
     });
 
-    it('should use transport version even when user provides A2A-Version', async () => {
+    it('should replace all case variants of A2A-Version with the transport version', async () => {
       const task: Task = {
         id: '123',
         contextId: 'ctx1',
@@ -1628,13 +1628,20 @@ describe('Client', () => {
       transport.getTask.mockResolvedValue(task);
 
       const params = { tenant: '', id: '123', historyLength: 0 };
-      const options: RequestOptions = {
-        serviceParameters: { [A2A_VERSION_HEADER]: '0.3' },
-      };
-      await client.getTask(params, options);
+      const serviceParameters = Object.freeze({
+        [A2A_VERSION_HEADER]: '0.3',
+        'a2a-version': '0.3',
+        'A2A-VERSION': '0.3',
+        'X-Request-Id': 'abc',
+      });
+      await client.getTask(params, { serviceParameters });
 
-      // Transport's protocolVersion always takes precedence.
-      expect(transport.getTask).toHaveBeenCalledExactlyOnceWith(params, defaultVersionOptions);
+      expect(transport.getTask).toHaveBeenCalledExactlyOnceWith(params, {
+        serviceParameters: {
+          [A2A_VERSION_HEADER]: transport.protocolVersion,
+          'X-Request-Id': 'abc',
+        },
+      });
     });
   });
 
