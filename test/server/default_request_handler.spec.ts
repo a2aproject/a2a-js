@@ -32,6 +32,7 @@ import {
   SendMessageRequest,
   Role,
   TaskStatusUpdateEvent,
+  TaskArtifactUpdateEvent,
   DeleteTaskPushNotificationConfigRequest,
   TaskPushNotificationConfig,
   Message,
@@ -5278,6 +5279,146 @@ describe('DefaultRequestHandler as A2ARequestHandler', () => {
         serverCallContext
       );
       expect(result).toBeDefined();
+    });
+  });
+
+  describe('userArtifacts capability validation (§3.3.4)', () => {
+    const clientArtifact = (taskId = ''): TaskArtifactUpdateEvent => ({
+      taskId,
+      contextId: '',
+      artifact: {
+        artifactId: 'client-artifact-1',
+        name: '',
+        description: '',
+        parts: [
+          {
+            content: { $case: 'text', value: 'client artifact' },
+            filename: '',
+            mediaType: 'text/plain',
+            metadata: undefined,
+          },
+        ],
+        metadata: {},
+        extensions: [],
+      },
+      append: false,
+      lastChunk: true,
+      metadata: {},
+    });
+
+    /** A one-part message with the given client-written artifacts in `artifactUpdates`. */
+    const messageWithArtifacts = (artifactUpdates: TaskArtifactUpdateEvent[]): SendMessageRequest =>
+      ({
+        tenant: '',
+        metadata: {},
+        message: {
+          messageId: `msg-user-artifacts-${artifactUpdates.length}`,
+          role: Role.ROLE_USER,
+          parts: [
+            {
+              content: { $case: 'text', value: 'test' },
+              filename: '',
+              mediaType: 'text/plain',
+              metadata: undefined,
+            },
+          ],
+          contextId: '',
+          taskId: '',
+          extensions: [],
+          metadata: {},
+        },
+        artifactUpdates,
+      }) as SendMessageRequest;
+
+    /** An update to an existing task that carries artifacts and no `message` (§3.2.1). */
+    const artifactsOnly = (taskId: string): SendMessageRequest =>
+      ({
+        tenant: '',
+        metadata: {},
+        message: undefined,
+        artifactUpdates: [clientArtifact(taskId)],
+      }) as SendMessageRequest;
+
+    const handlerWithCard = (userArtifacts: boolean | undefined): DefaultRequestHandler =>
+      new DefaultRequestHandler(
+        { ...testAgentCard, capabilities: { ...testAgentCard.capabilities, userArtifacts } },
+        mockTaskStore,
+        mockAgentExecutor,
+        new DefaultExecutionEventBusManager()
+      );
+
+    beforeEach(() => {
+      (mockAgentExecutor as MockAgentExecutor).execute.mockImplementation(async (ctx, bus) => {
+        bus.publish(
+          AgentEvent.message({
+            messageId: 'msg-user-artifacts-reply',
+            role: Role.ROLE_AGENT,
+            parts: [],
+            contextId: ctx.contextId,
+            taskId: ctx.taskId,
+            extensions: [],
+            metadata: {},
+            referenceTaskIds: [],
+          })
+        );
+        bus.finished();
+      });
+    });
+
+    it.each([
+      ['not declared', undefined],
+      ['false', false],
+    ])('rejects artifactUpdates when userArtifacts is %s', async (_label, userArtifacts) => {
+      await expect(
+        handlerWithCard(userArtifacts).sendMessage(
+          messageWithArtifacts([clientArtifact()]),
+          serverCallContext
+        )
+      ).rejects.toThrow(UnsupportedOperationError);
+      expect((mockAgentExecutor as MockAgentExecutor).execute).not.toHaveBeenCalled();
+    });
+
+    it('rejects on the streaming path as well', async () => {
+      const generator = handler.sendMessageStream(
+        messageWithArtifacts([clientArtifact()]),
+        serverCallContext
+      );
+      await expect(generator.next()).rejects.toThrow(UnsupportedOperationError);
+      expect((mockAgentExecutor as MockAgentExecutor).execute).not.toHaveBeenCalled();
+    });
+
+    it('rejects an artifact-only update to an existing task and leaves the task unchanged', async () => {
+      const task = { ...createTestTask('task-user-artifacts'), generation: 3 };
+      await mockTaskStore.save(task, serverCallContext);
+      const before = structuredClone(await mockTaskStore.load(task.id, serverCallContext));
+
+      await expect(handler.sendMessage(artifactsOnly(task.id), serverCallContext)).rejects.toThrow(
+        UnsupportedOperationError
+      );
+      await expect(
+        handler.sendMessageStream(artifactsOnly(task.id), serverCallContext).next()
+      ).rejects.toThrow(UnsupportedOperationError);
+
+      expect(await mockTaskStore.load(task.id, serverCallContext)).toEqual(before);
+      expect((mockAgentExecutor as MockAgentExecutor).execute).not.toHaveBeenCalled();
+    });
+
+    it('accepts an empty artifactUpdates list', async () => {
+      const result = await handler.sendMessage(messageWithArtifacts([]), serverCallContext);
+      expect((result as Message).messageId).toBe('msg-user-artifacts-reply');
+    });
+
+    it('passes artifactUpdates to the executor when the card declares userArtifacts', async () => {
+      const result = await handlerWithCard(true).sendMessage(
+        messageWithArtifacts([clientArtifact()]),
+        serverCallContext
+      );
+      expect((result as Message).messageId).toBe('msg-user-artifacts-reply');
+      const [requestContext] = (mockAgentExecutor as MockAgentExecutor).execute.mock.calls[0];
+      expect(requestContext.request.artifactUpdates).toHaveLength(1);
+      expect(requestContext.request.artifactUpdates?.[0].artifact?.artifactId).toBe(
+        'client-artifact-1'
+      );
     });
   });
 

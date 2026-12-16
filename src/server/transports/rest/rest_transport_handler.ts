@@ -60,6 +60,11 @@ export class RestTransportHandler {
 
   private validateSendMessageRequest(params: SendMessageRequest): void {
     if (!params.message) {
+      // An update to an existing task may omit `message` (§3.2.1); the request
+      // handler decides how to answer it, starting with the userArtifacts check.
+      if (params.artifactUpdates?.length) {
+        return;
+      }
       throw new RequestMalformedError('message is required');
     }
     if (!params.message.messageId) {

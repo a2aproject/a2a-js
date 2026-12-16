@@ -201,6 +201,19 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     return agentCard;
   }
 
+  /**
+   * §3.3.4: without the userArtifacts capability, a request that carries
+   * artifactUpdates fails with UnsupportedOperationError. Checked before the
+   * message checks, because an update to an existing task may omit `message`.
+   */
+  private _rejectUnsupportedArtifactUpdates(request: SendMessageRequest): void {
+    if (request.artifactUpdates?.length && !this.agentCard.capabilities?.userArtifacts) {
+      throw new UnsupportedOperationError(
+        'This agent does not accept client-written artifacts (capabilities.userArtifacts is not set).'
+      );
+    }
+  }
+
   private _validateInputModes(message: Message, agentCard: AgentCard): void {
     const supportedModes = agentCard.defaultInputModes ?? [];
     if (!this.validateInputModes || supportedModes.length === 0) {
@@ -798,6 +811,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     params: SendMessageRequest,
     context: ServerCallContext
   ): Promise<Message | Task> {
+    this._rejectUnsupportedArtifactUpdates(params);
     const incomingMessage = params.message;
     if (!incomingMessage?.messageId) {
       throw new RequestMalformedError('message.messageId is required.');
@@ -904,6 +918,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     if (!this.agentCard.capabilities?.streaming) {
       throw new UnsupportedOperationError('Streaming is not supported.');
     }
+    this._rejectUnsupportedArtifactUpdates(params);
 
     const incomingMessage = params.message;
     if (!incomingMessage?.messageId) {
