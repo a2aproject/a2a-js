@@ -216,8 +216,11 @@ class BusPersistenceDrain {
   private publishedCount = 0;
   private dispatchedCount = 0;
   private lastJoinIndex = 0;
-  /** `fromIndex` of the last scope `scopeFor` dropped that kept the drain going. */
-  private passedJoinIndex = 0;
+  /**
+   * Scopes `scopeFor` dropped while they kept the drain going, back to the last
+   * turn's: a cancel among them can still stop extending it.
+   */
+  private passedScopes: ExecutionScope[] = [];
   /** Set while the last event the drain handled failed to save. */
   private trailingFailure?: { index: number; cause: unknown };
   /** Index of the last event the drain could have stopped at: a stop event or a failed save; -1 before any. */
@@ -285,8 +288,10 @@ class BusPersistenceDrain {
   }
 
   abandonScope(scope: ExecutionScope): void {
-    // Once something was published, the scope's context applies to it.
+    // Once something was published, the scope's context applies to it, but it
+    // no longer keeps the drain going.
     if (this.publishedCount !== scope.fromIndex) {
+      this.stopExtending(scope);
       return;
     }
     const position = this.scopes.indexOf(scope);
@@ -325,8 +330,8 @@ class BusPersistenceDrain {
 
   /** Recomputes the last join that keeps the drain going, and retires it if none does past the last stop. */
   private stopExtendingIfUnneeded(): void {
-    let lastExtending = this.passedJoinIndex;
-    for (const remaining of this.scopes) {
+    let lastExtending = 0;
+    for (const remaining of [...this.passedScopes, ...this.scopes]) {
       if (remaining.extendsDrain) {
         lastExtending = remaining.fromIndex;
       }
@@ -450,9 +455,10 @@ class BusPersistenceDrain {
   /** The latest scope that joined at or before `index`; older ones are no longer needed. */
   private scopeFor(index: number): ExecutionScope {
     while (this.scopes.length > 1 && this.scopes[1].fromIndex <= index) {
-      const passed = this.scopes.shift();
-      if (passed?.extendsDrain) {
-        this.passedJoinIndex = passed.fromIndex;
+      const passed = this.scopes.shift()!;
+      if (passed.extendsDrain) {
+        // A turn never stops extending, so the scopes before it no longer count.
+        this.passedScopes = passed.owner === passed ? [passed] : [...this.passedScopes, passed];
       }
     }
     return this.scopes[0];

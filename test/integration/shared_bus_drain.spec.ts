@@ -895,6 +895,121 @@ describe('shared persistence drain', () => {
     );
   });
 
+  it('two flag-only cancels that joined while INPUT_REQUIRED saved do not hang after the turn publishes more', async () => {
+    const inputSaving = deferred();
+    const saveGate = deferred();
+    const taskStore = new HookedTaskStore(async (task) => {
+      if (task.status?.state === TaskState.TASK_STATE_INPUT_REQUIRED) {
+        inputSaving.resolve();
+        await saveGate.promise;
+      }
+    });
+    const publishArtifact = deferred();
+    const finishTurn = deferred();
+    const executor = new ScriptedExecutor(async (bus, ctx) => {
+      bus.publish(taskEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_SUBMITTED));
+      bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_INPUT_REQUIRED));
+      await publishArtifact.promise;
+      bus.publish(artifactChunk(ctx.taskId, ctx.contextId, 'late', false));
+      await finishTurn.promise;
+    });
+    // Both calls only flag the turn; the first returns after the turn's artifact is saved.
+    const firstCancelGate = deferred();
+    executor.cancelTask = async () => {
+      executor.cancelCalls += 1;
+      if (executor.cancelCalls === 1) {
+        await firstCancelGate.promise;
+      }
+    };
+    const artifactSaved = deferred();
+    const plugin: A2APlugin = {
+      name: 'artifact-saved',
+      onTaskEvent: (info) => {
+        if (info.event?.kind === 'artifactUpdate') {
+          artifactSaved.resolve();
+        }
+      },
+    };
+    const handler = makeHandler(executor, { taskStore, plugins: [plugin] });
+
+    const sending = handler.sendMessage(makeParams('two-flags-1'), serverContext);
+    await inputSaving.promise;
+    const firstCancel = cancel(handler, executor).catch((cancelError: Error) => cancelError);
+    const secondCancel = cancel(handler, executor).catch((cancelError: Error) => cancelError);
+    await vi.waitFor(() => expect(executor.cancelCalls).toBe(2));
+    saveGate.resolve();
+    await sending;
+    // The artifact is saved while the first cancel's executor call is still running.
+    publishArtifact.resolve();
+    await artifactSaved.promise;
+    firstCancelGate.resolve();
+    finishTurn.resolve();
+
+    const outcomes = await settlesWithin(Promise.all([firstCancel, secondCancel]), 2_000);
+    expect(outcomes).not.toBe('pending');
+    // Nothing was canceled: the task stays at INPUT_REQUIRED, as on main.
+    for (const outcome of outcomes as Error[]) {
+      expect(outcome.message).toContain('Task not cancelable');
+    }
+  });
+
+  it('a refused cancel whose slice got an event stops keeping the drain going', async () => {
+    const inputSaving = deferred();
+    const saveGate = deferred();
+    const taskStore = new HookedTaskStore(async (task) => {
+      if (task.status?.state === TaskState.TASK_STATE_INPUT_REQUIRED) {
+        inputSaving.resolve();
+        await saveGate.promise;
+      }
+    });
+    const publishArtifact = deferred();
+    const finishTurn = deferred();
+    const executor = new ScriptedExecutor(async (bus, ctx) => {
+      bus.publish(taskEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_SUBMITTED));
+      bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_INPUT_REQUIRED));
+      await publishArtifact.promise;
+      bus.publish(artifactChunk(ctx.taskId, ctx.contextId, 'late', false));
+      await finishTurn.promise;
+    });
+    // The first call only flags the turn; the second is refused after the artifact.
+    const refuseSecond = deferred();
+    executor.cancelTask = async () => {
+      executor.cancelCalls += 1;
+      if (executor.cancelCalls === 2) {
+        await refuseSecond.promise;
+        throw new Error('cancel refused');
+      }
+    };
+    const artifactSaved = deferred();
+    const plugin: A2APlugin = {
+      name: 'artifact-saved',
+      onTaskEvent: (info) => {
+        if (info.event?.kind === 'artifactUpdate') {
+          artifactSaved.resolve();
+        }
+      },
+    };
+    const handler = makeHandler(executor, { taskStore, plugins: [plugin] });
+
+    const sending = handler.sendMessage(makeParams('refused-late-1'), serverContext);
+    await inputSaving.promise;
+    const firstCancel = cancel(handler, executor).catch((cancelError: Error) => cancelError);
+    const secondCancel = cancel(handler, executor);
+    const secondRefused = expect(secondCancel).rejects.toThrow('cancel refused');
+    await vi.waitFor(() => expect(executor.cancelCalls).toBe(2));
+    saveGate.resolve();
+    await sending;
+    publishArtifact.resolve();
+    await artifactSaved.promise;
+    refuseSecond.resolve();
+    await secondRefused;
+    finishTurn.resolve();
+
+    const outcome = await settlesWithin(firstCancel, 2_000);
+    expect(outcome).not.toBe('pending');
+    expect((outcome as Error).message).toContain('Task not cancelable');
+  });
+
   it('a flag-only cancel waiting on a fresh drain keeps it when a second cancel is refused', async () => {
     let failNextWorking = true;
     const taskStore = new HookedTaskStore(async (task) => {
