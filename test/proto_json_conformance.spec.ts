@@ -1,6 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import {
+  Artifact,
   GetTaskRequest,
+  Message,
   Part,
   SendMessageRequest,
   StreamRequest,
@@ -83,9 +85,50 @@ describe('proto3 JSON conformance', () => {
 
     // Part.data is a google.protobuf.Value, and null is a Value. Dropping it
     // turns a data part carrying null into a part with no content at all.
-    it.fails('keeps the data arm when the value is null', () => {
-      const out = Part.toJSON(Part.fromJSON({ data: null, mediaType: 'application/json' })) as any;
+    it('keeps the data arm when the value is null', () => {
+      const part = Part.fromJSON({ data: null, mediaType: 'application/json' });
+      expect(part.content).toEqual({ $case: 'data', value: null });
+      const out = Part.toJSON(part) as any;
       expect(out).toHaveProperty('data', null);
+      expect(out.mediaType).toBe('application/json');
+    });
+
+    it('round-trips other data Value shapes and leaves empty parts unset', () => {
+      for (const value of [0, false, '', { nested: 'obj' }, [1, null, true]]) {
+        const part = Part.fromJSON({ data: value, mediaType: 'application/json' });
+        expect(part.content).toEqual({ $case: 'data', value });
+        expect((Part.toJSON(part) as any).data).toEqual(value);
+      }
+
+      const empty = Part.fromJSON({ mediaType: 'application/json' });
+      expect(empty.content).toBeUndefined();
+      expect(Part.toJSON(empty)).toEqual({ mediaType: 'application/json' });
+    });
+
+    it('keeps data: null parts inside Message, Artifact, and Task', () => {
+      const msgOut = Message.toJSON(
+        Message.fromJSON({
+          messageId: 'm1',
+          role: 'ROLE_USER',
+          parts: [{ data: null, mediaType: 'application/json' }],
+        })
+      ) as any;
+      expect(msgOut.parts[0]).toEqual({ data: null, mediaType: 'application/json' });
+
+      const artifactOut = Artifact.toJSON(
+        Artifact.fromJSON({ artifactId: 'a1', parts: [{ data: null }] })
+      ) as any;
+      expect(artifactOut.parts[0]).toEqual({ data: null });
+
+      const taskOut = Task.toJSON(
+        Task.fromJSON({
+          id: 't1',
+          history: [{ messageId: 'm1', parts: [{ data: null }] }],
+          artifacts: [{ artifactId: 'a1', parts: [{ data: null }] }],
+        })
+      ) as any;
+      expect(taskOut.history[0].parts[0]).toEqual({ data: null });
+      expect(taskOut.artifacts[0].parts[0]).toEqual({ data: null });
     });
 
     // More than one member of a oneof is malformed input. Right now whichever
