@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { A2AServiceService, SendMessageResponse } from '../../../src/grpc/pb/a2a.js';
-import { Role } from '../../../src/index.js';
+import { Role, TaskState } from '../../../src/index.js';
 
 describe('gRPC protobuf serialization', () => {
   it('preserves null values in task metadata', () => {
@@ -10,7 +10,11 @@ describe('gRPC protobuf serialization', () => {
         value: {
           id: 'task-1',
           contextId: 'context-1',
-          status: undefined,
+          status: {
+            state: TaskState.TASK_STATE_UNSPECIFIED,
+            message: undefined,
+            timestamp: undefined,
+          },
           artifacts: [],
           history: [],
           metadata: {
@@ -35,7 +39,11 @@ describe('gRPC protobuf serialization', () => {
         value: {
           id: 'task-1',
           contextId: 'context-1',
-          status: undefined,
+          status: {
+            state: TaskState.TASK_STATE_UNSPECIFIED,
+            message: undefined,
+            timestamp: undefined,
+          },
           artifacts: [
             {
               artifactId: 'a',
@@ -77,7 +85,11 @@ describe('gRPC protobuf serialization', () => {
         value: {
           id: 'task-1',
           contextId: 'context-1',
-          status: undefined,
+          status: {
+            state: TaskState.TASK_STATE_UNSPECIFIED,
+            message: undefined,
+            timestamp: undefined,
+          },
           artifacts: [],
           history: [],
           metadata: undefined,
@@ -85,5 +97,49 @@ describe('gRPC protobuf serialization', () => {
       },
     };
     expect(roundTrip(v10)).toEqual(v10);
+  });
+
+  it('encodes minimal Task and Message payloads with omitted optional fields', () => {
+    const minimalTaskResponse: SendMessageResponse = {
+      payload: {
+        $case: 'task',
+        value: {
+          id: 'task-minimal',
+          status: { state: TaskState.TASK_STATE_WORKING },
+        },
+      },
+    };
+    const decodedTask = A2AServiceService.sendMessage.responseDeserialize(
+      A2AServiceService.sendMessage.responseSerialize(minimalTaskResponse)
+    );
+    expect(decodedTask.payload?.$case).toBe('task');
+    if (decodedTask.payload?.$case === 'task') {
+      expect(decodedTask.payload.value.id).toBe('task-minimal');
+      expect(decodedTask.payload.value.status.state).toBe(TaskState.TASK_STATE_WORKING);
+      expect(decodedTask.payload.value.artifacts).toEqual([]);
+      expect(decodedTask.payload.value.history).toEqual([]);
+    }
+
+    const minimalMessageResponse: SendMessageResponse = {
+      payload: {
+        $case: 'message',
+        value: {
+          messageId: 'msg-minimal',
+          role: Role.ROLE_AGENT,
+          parts: [{ content: { $case: 'text', value: 'hello' } }],
+        },
+      },
+    };
+    const decodedMessage = A2AServiceService.sendMessage.responseDeserialize(
+      A2AServiceService.sendMessage.responseSerialize(minimalMessageResponse)
+    );
+    expect(decodedMessage.payload?.$case).toBe('message');
+    if (decodedMessage.payload?.$case === 'message') {
+      expect(decodedMessage.payload.value.messageId).toBe('msg-minimal');
+      expect(decodedMessage.payload.value.parts[0].content).toEqual({
+        $case: 'text',
+        value: 'hello',
+      });
+    }
   });
 });

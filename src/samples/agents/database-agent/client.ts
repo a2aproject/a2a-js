@@ -46,9 +46,9 @@ async function main() {
       console.log(`[Client] Task found in persistent storage!`);
       console.log(`[Client]   ID:         ${task.id}`);
       console.log(`[Client]   State:      ${stateStr}`);
-      console.log(`[Client]   Messages:   ${task.history.length}`);
-      console.log(`[Client]   Artifacts:  ${task.artifacts.length}`);
-      printArtifacts(task.artifacts);
+      console.log(`[Client]   Messages:   ${(task.history ?? []).length}`);
+      console.log(`[Client]   Artifacts:  ${(task.artifacts ?? []).length}`);
+      printArtifacts(task.artifacts ?? []);
 
       // Also query the push notification configs from DatabasePushNotificationStore
       const pushResponse = await client.listTaskPushNotificationConfig({
@@ -57,8 +57,9 @@ async function main() {
         pageSize: 10,
         pageToken: '',
       });
-      console.log(`[Client] Push Notification Configs: ${pushResponse.configs.length}`);
-      for (const config of pushResponse.configs) {
+      const pushConfigs = pushResponse.configs ?? [];
+      console.log(`[Client] Push Notification Configs: ${pushConfigs.length}`);
+      for (const config of pushConfigs) {
         console.log(`[Client]   Config ID:  ${config.id}`);
         console.log(`[Client]   Target URL: ${config.url}`);
       }
@@ -115,9 +116,9 @@ async function main() {
     console.log(`[Client] Task created and completed:`);
     console.log(`[Client]   ID:         ${result.id}`);
     console.log(`[Client]   State:      ${stateStr}`);
-    console.log(`[Client]   Messages:   ${result.history.length}`);
-    console.log(`[Client]   Artifacts:  ${result.artifacts.length}`);
-    printArtifacts(result.artifacts);
+    console.log(`[Client]   Messages:   ${(result.history ?? []).length}`);
+    console.log(`[Client]   Artifacts:  ${(result.artifacts ?? []).length}`);
+    printArtifacts(result.artifacts ?? []);
     console.log(
       `[Client]   Push Config: Registered for ${params.configuration?.taskPushNotificationConfig?.url}`
     );

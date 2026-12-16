@@ -101,7 +101,7 @@ function createBaseSendMessageConfiguration(): SendMessageConfiguration {
 
 export const SendMessageConfiguration: MessageFns<SendMessageConfiguration> = {
   encode(message: SendMessageConfiguration, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
-    for (const v of message.acceptedOutputModes) {
+    for (const v of message.acceptedOutputModes ?? []) {
       writer.uint32(10).string(v!);
     }
     if (message.taskPushNotificationConfig !== undefined) {
@@ -113,7 +113,7 @@ export const SendMessageConfiguration: MessageFns<SendMessageConfiguration> = {
     if (message.timelineLength !== undefined) {
       writer.uint32(48).int32(message.timelineLength);
     }
-    if (message.returnImmediately !== false) {
+    if (message.returnImmediately !== undefined && message.returnImmediately !== false) {
       writer.uint32(32).bool(message.returnImmediately);
     }
     if (message.ifGenerationMatch !== undefined) {
@@ -134,7 +134,7 @@ export const SendMessageConfiguration: MessageFns<SendMessageConfiguration> = {
             break;
           }
 
-          message.acceptedOutputModes.push(reader.string());
+          (message.acceptedOutputModes ??= []).push(reader.string());
           continue;
         }
         case 2: {
@@ -191,7 +191,7 @@ function createBaseTask(): Task {
   return {
     id: "",
     contextId: "",
-    status: undefined,
+    status: createBaseTaskStatus(),
     artifacts: [],
     history: [],
     metadata: undefined
@@ -203,16 +203,16 @@ export const Task: MessageFns<Task> = {
     if (message.id !== "") {
       writer.uint32(10).string(message.id);
     }
-    if (message.contextId !== "") {
+    if (message.contextId !== undefined && message.contextId !== "") {
       writer.uint32(18).string(message.contextId);
     }
     if (message.status !== undefined) {
       TaskStatus.encode(message.status, writer.uint32(26).fork()).join();
     }
-    for (const v of message.artifacts) {
+    for (const v of message.artifacts ?? []) {
       Artifact.encode(v!, writer.uint32(34).fork()).join();
     }
-    for (const v of message.history) {
+    for (const v of message.history ?? []) {
       Message.encode(v!, writer.uint32(42).fork()).join();
     }
     for (const v of message.timeline ?? []) {
@@ -263,7 +263,7 @@ export const Task: MessageFns<Task> = {
             break;
           }
 
-          message.artifacts.push(Artifact.decode(reader, reader.uint32()));
+          (message.artifacts ??= []).push(Artifact.decode(reader, reader.uint32()));
           continue;
         }
         case 5: {
@@ -271,7 +271,7 @@ export const Task: MessageFns<Task> = {
             break;
           }
 
-          message.history.push(Message.decode(reader, reader.uint32()));
+          (message.history ??= []).push(Message.decode(reader, reader.uint32()));
           continue;
         }
         case 8: {
@@ -390,10 +390,10 @@ export const Part: MessageFns<Part> = {
     if (message.metadata !== undefined) {
       Struct.encode(Struct.wrap(message.metadata), writer.uint32(42).fork()).join();
     }
-    if (message.filename !== "") {
+    if (message.filename !== undefined && message.filename !== "") {
       writer.uint32(50).string(message.filename);
     }
-    if (message.mediaType !== "") {
+    if (message.mediaType !== undefined && message.mediaType !== "") {
       writer.uint32(58).string(message.mediaType);
     }
     return writer;
@@ -490,10 +490,10 @@ export const Message: MessageFns<Message> = {
     if (message.messageId !== "") {
       writer.uint32(10).string(message.messageId);
     }
-    if (message.contextId !== "") {
+    if (message.contextId !== undefined && message.contextId !== "") {
       writer.uint32(18).string(message.contextId);
     }
-    if (message.taskId !== "") {
+    if (message.taskId !== undefined && message.taskId !== "") {
       writer.uint32(26).string(message.taskId);
     }
     if (message.role !== 0) {
@@ -505,10 +505,10 @@ export const Message: MessageFns<Message> = {
     if (message.metadata !== undefined) {
       Struct.encode(Struct.wrap(message.metadata), writer.uint32(50).fork()).join();
     }
-    for (const v of message.extensions) {
+    for (const v of message.extensions ?? []) {
       writer.uint32(58).string(v!);
     }
-    for (const v of message.referenceTaskIds) {
+    for (const v of message.referenceTaskIds ?? []) {
       writer.uint32(66).string(v!);
     }
     return writer;
@@ -574,7 +574,7 @@ export const Message: MessageFns<Message> = {
             break;
           }
 
-          message.extensions.push(reader.string());
+          (message.extensions ??= []).push(reader.string());
           continue;
         }
         case 8: {
@@ -582,7 +582,7 @@ export const Message: MessageFns<Message> = {
             break;
           }
 
-          message.referenceTaskIds.push(reader.string());
+          (message.referenceTaskIds ??= []).push(reader.string());
           continue;
         }
       }
@@ -611,10 +611,10 @@ export const Artifact: MessageFns<Artifact> = {
     if (message.artifactId !== "") {
       writer.uint32(10).string(message.artifactId);
     }
-    if (message.name !== "") {
+    if (message.name !== undefined && message.name !== "") {
       writer.uint32(18).string(message.name);
     }
-    if (message.description !== "") {
+    if (message.description !== undefined && message.description !== "") {
       writer.uint32(26).string(message.description);
     }
     for (const v of message.parts) {
@@ -623,7 +623,7 @@ export const Artifact: MessageFns<Artifact> = {
     if (message.metadata !== undefined) {
       Struct.encode(Struct.wrap(message.metadata), writer.uint32(42).fork()).join();
     }
-    for (const v of message.extensions) {
+    for (const v of message.extensions ?? []) {
       writer.uint32(50).string(v!);
     }
     if (message.startGeneration !== undefined && message.startGeneration !== 0) {
@@ -690,7 +690,7 @@ export const Artifact: MessageFns<Artifact> = {
             break;
           }
 
-          message.extensions.push(reader.string());
+          (message.extensions ??= []).push(reader.string());
           continue;
         }
         case 7: {
@@ -870,7 +870,7 @@ export const TaskMessageUpdateEvent: MessageFns<TaskMessageUpdateEvent> = {
 };
 
 function createBaseTaskStatusUpdateEvent(): TaskStatusUpdateEvent {
-  return { taskId: "", contextId: "", status: undefined, metadata: undefined };
+  return { taskId: "", contextId: "", status: createBaseTaskStatus(), metadata: undefined };
 }
 
 export const TaskStatusUpdateEvent: MessageFns<TaskStatusUpdateEvent> = {
@@ -954,7 +954,7 @@ function createBaseTaskArtifactUpdateEvent(): TaskArtifactUpdateEvent {
   return {
     taskId: "",
     contextId: "",
-    artifact: undefined,
+    artifact: createBaseArtifact(),
     append: false,
     lastChunk: false,
     metadata: undefined
@@ -972,10 +972,10 @@ export const TaskArtifactUpdateEvent: MessageFns<TaskArtifactUpdateEvent> = {
     if (message.artifact !== undefined) {
       Artifact.encode(message.artifact, writer.uint32(26).fork()).join();
     }
-    if (message.append !== false) {
+    if (message.append !== undefined && message.append !== false) {
       writer.uint32(32).bool(message.append);
     }
-    if (message.lastChunk !== false) {
+    if (message.lastChunk !== undefined && message.lastChunk !== false) {
       writer.uint32(40).bool(message.lastChunk);
     }
     if (message.metadata !== undefined) {
@@ -1069,7 +1069,7 @@ export const AuthenticationInfo: MessageFns<AuthenticationInfo> = {
     if (message.scheme !== "") {
       writer.uint32(10).string(message.scheme);
     }
-    if (message.credentials !== "") {
+    if (message.credentials !== undefined && message.credentials !== "") {
       writer.uint32(18).string(message.credentials);
     }
     return writer;
@@ -1120,7 +1120,7 @@ export const AgentInterface: MessageFns<AgentInterface> = {
     if (message.protocolBinding !== "") {
       writer.uint32(18).string(message.protocolBinding);
     }
-    if (message.tenant !== "") {
+    if (message.tenant !== undefined && message.tenant !== "") {
       writer.uint32(26).string(message.tenant);
     }
     if (message.protocolVersion !== "") {
@@ -1186,7 +1186,7 @@ function createBaseAgentCard(): AgentCard {
     provider: undefined,
     version: "",
     documentationUrl: undefined,
-    capabilities: undefined,
+    capabilities: createBaseAgentCapabilities(),
     securitySchemes: {},
     securityRequirements: [],
     defaultInputModes: [],
@@ -1220,10 +1220,10 @@ export const AgentCard: MessageFns<AgentCard> = {
     if (message.capabilities !== undefined) {
       AgentCapabilities.encode(message.capabilities, writer.uint32(58).fork()).join();
     }
-    globalThis.Object.entries(message.securitySchemes).forEach(([key, value]: [string, SecurityScheme]) => {
+    globalThis.Object.entries(message.securitySchemes ?? {}).forEach(([key, value]: [string, SecurityScheme]) => {
       AgentCard_SecuritySchemesEntry.encode({ key: key as any, value }, writer.uint32(66).fork()).join();
     });
-    for (const v of message.securityRequirements) {
+    for (const v of message.securityRequirements ?? []) {
       SecurityRequirement.encode(v!, writer.uint32(74).fork()).join();
     }
     for (const v of message.defaultInputModes) {
@@ -1235,7 +1235,7 @@ export const AgentCard: MessageFns<AgentCard> = {
     for (const v of message.skills) {
       AgentSkill.encode(v!, writer.uint32(98).fork()).join();
     }
-    for (const v of message.signatures) {
+    for (const v of message.signatures ?? []) {
       AgentCardSignature.encode(v!, writer.uint32(106).fork()).join();
     }
     if (message.iconUrl !== undefined) {
@@ -1314,7 +1314,7 @@ export const AgentCard: MessageFns<AgentCard> = {
 
           const entry8 = AgentCard_SecuritySchemesEntry.decode(reader, reader.uint32());
           if (entry8.value !== undefined) {
-            message.securitySchemes[entry8.key] = entry8.value;
+            (message.securitySchemes ??= {})[entry8.key] = entry8.value;
           }
           continue;
         }
@@ -1323,7 +1323,7 @@ export const AgentCard: MessageFns<AgentCard> = {
             break;
           }
 
-          message.securityRequirements.push(SecurityRequirement.decode(reader, reader.uint32()));
+          (message.securityRequirements ??= []).push(SecurityRequirement.decode(reader, reader.uint32()));
           continue;
         }
         case 10: {
@@ -1355,7 +1355,7 @@ export const AgentCard: MessageFns<AgentCard> = {
             break;
           }
 
-          message.signatures.push(AgentCardSignature.decode(reader, reader.uint32()));
+          (message.signatures ??= []).push(AgentCardSignature.decode(reader, reader.uint32()));
           continue;
         }
         case 14: {
@@ -1490,7 +1490,7 @@ export const AgentCapabilities: MessageFns<AgentCapabilities> = {
     if (message.pushNotifications !== undefined) {
       writer.uint32(16).bool(message.pushNotifications);
     }
-    for (const v of message.extensions) {
+    for (const v of message.extensions ?? []) {
       AgentExtension.encode(v!, writer.uint32(26).fork()).join();
     }
     if (message.extendedAgentCard !== undefined) {
@@ -1530,7 +1530,7 @@ export const AgentCapabilities: MessageFns<AgentCapabilities> = {
             break;
           }
 
-          message.extensions.push(AgentExtension.decode(reader, reader.uint32()));
+          (message.extensions ??= []).push(AgentExtension.decode(reader, reader.uint32()));
           continue;
         }
         case 4: {
@@ -1565,13 +1565,13 @@ function createBaseAgentExtension(): AgentExtension {
 
 export const AgentExtension: MessageFns<AgentExtension> = {
   encode(message: AgentExtension, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
-    if (message.uri !== "") {
+    if (message.uri !== undefined && message.uri !== "") {
       writer.uint32(10).string(message.uri);
     }
-    if (message.description !== "") {
+    if (message.description !== undefined && message.description !== "") {
       writer.uint32(18).string(message.description);
     }
-    if (message.required !== false) {
+    if (message.required !== undefined && message.required !== false) {
       writer.uint32(24).bool(message.required);
     }
     if (message.params !== undefined) {
@@ -1656,16 +1656,16 @@ export const AgentSkill: MessageFns<AgentSkill> = {
     for (const v of message.tags) {
       writer.uint32(34).string(v!);
     }
-    for (const v of message.examples) {
+    for (const v of message.examples ?? []) {
       writer.uint32(42).string(v!);
     }
-    for (const v of message.inputModes) {
+    for (const v of message.inputModes ?? []) {
       writer.uint32(50).string(v!);
     }
-    for (const v of message.outputModes) {
+    for (const v of message.outputModes ?? []) {
       writer.uint32(58).string(v!);
     }
-    for (const v of message.securityRequirements) {
+    for (const v of message.securityRequirements ?? []) {
       SecurityRequirement.encode(v!, writer.uint32(66).fork()).join();
     }
     return writer;
@@ -1715,7 +1715,7 @@ export const AgentSkill: MessageFns<AgentSkill> = {
             break;
           }
 
-          message.examples.push(reader.string());
+          (message.examples ??= []).push(reader.string());
           continue;
         }
         case 6: {
@@ -1723,7 +1723,7 @@ export const AgentSkill: MessageFns<AgentSkill> = {
             break;
           }
 
-          message.inputModes.push(reader.string());
+          (message.inputModes ??= []).push(reader.string());
           continue;
         }
         case 7: {
@@ -1731,7 +1731,7 @@ export const AgentSkill: MessageFns<AgentSkill> = {
             break;
           }
 
-          message.outputModes.push(reader.string());
+          (message.outputModes ??= []).push(reader.string());
           continue;
         }
         case 8: {
@@ -1739,7 +1739,7 @@ export const AgentSkill: MessageFns<AgentSkill> = {
             break;
           }
 
-          message.securityRequirements.push(SecurityRequirement.decode(reader, reader.uint32()));
+          (message.securityRequirements ??= []).push(SecurityRequirement.decode(reader, reader.uint32()));
           continue;
         }
       }
@@ -1817,19 +1817,19 @@ function createBaseTaskPushNotificationConfig(): TaskPushNotificationConfig {
 
 export const TaskPushNotificationConfig: MessageFns<TaskPushNotificationConfig> = {
   encode(message: TaskPushNotificationConfig, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
-    if (message.tenant !== "") {
+    if (message.tenant !== undefined && message.tenant !== "") {
       writer.uint32(10).string(message.tenant);
     }
-    if (message.id !== "") {
+    if (message.id !== undefined && message.id !== "") {
       writer.uint32(18).string(message.id);
     }
-    if (message.taskId !== "") {
+    if (message.taskId !== undefined && message.taskId !== "") {
       writer.uint32(26).string(message.taskId);
     }
     if (message.url !== "") {
       writer.uint32(34).string(message.url);
     }
-    if (message.token !== "") {
+    if (message.token !== undefined && message.token !== "") {
       writer.uint32(42).string(message.token);
     }
     if (message.authentication !== undefined) {
@@ -1920,7 +1920,7 @@ function createBaseStringList(): StringList {
 
 export const StringList: MessageFns<StringList> = {
   encode(message: StringList, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
-    for (const v of message.list) {
+    for (const v of message.list ?? []) {
       writer.uint32(10).string(v!);
     }
     return writer;
@@ -1938,7 +1938,7 @@ export const StringList: MessageFns<StringList> = {
             break;
           }
 
-          message.list.push(reader.string());
+          (message.list ??= []).push(reader.string());
           continue;
         }
       }
@@ -1957,7 +1957,7 @@ function createBaseSecurityRequirement(): SecurityRequirement {
 
 export const SecurityRequirement: MessageFns<SecurityRequirement> = {
   encode(message: SecurityRequirement, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
-    globalThis.Object.entries(message.schemes).forEach(([key, value]: [string, StringList]) => {
+    globalThis.Object.entries(message.schemes ?? {}).forEach(([key, value]: [string, StringList]) => {
       SecurityRequirement_SchemesEntry.encode({ key: key as any, value }, writer.uint32(10).fork()).join();
     });
     return writer;
@@ -1977,7 +1977,7 @@ export const SecurityRequirement: MessageFns<SecurityRequirement> = {
 
           const entry1 = SecurityRequirement_SchemesEntry.decode(reader, reader.uint32());
           if (entry1.value !== undefined) {
-            message.schemes[entry1.key] = entry1.value;
+            (message.schemes ??= {})[entry1.key] = entry1.value;
           }
           continue;
         }
@@ -2143,7 +2143,7 @@ function createBaseAPIKeySecurityScheme(): APIKeySecurityScheme {
 
 export const APIKeySecurityScheme: MessageFns<APIKeySecurityScheme> = {
   encode(message: APIKeySecurityScheme, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
-    if (message.description !== "") {
+    if (message.description !== undefined && message.description !== "") {
       writer.uint32(10).string(message.description);
     }
     if (message.location !== "") {
@@ -2202,13 +2202,13 @@ function createBaseHTTPAuthSecurityScheme(): HTTPAuthSecurityScheme {
 
 export const HTTPAuthSecurityScheme: MessageFns<HTTPAuthSecurityScheme> = {
   encode(message: HTTPAuthSecurityScheme, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
-    if (message.description !== "") {
+    if (message.description !== undefined && message.description !== "") {
       writer.uint32(10).string(message.description);
     }
     if (message.scheme !== "") {
       writer.uint32(18).string(message.scheme);
     }
-    if (message.bearerFormat !== "") {
+    if (message.bearerFormat !== undefined && message.bearerFormat !== "") {
       writer.uint32(26).string(message.bearerFormat);
     }
     return writer;
@@ -2256,18 +2256,18 @@ export const HTTPAuthSecurityScheme: MessageFns<HTTPAuthSecurityScheme> = {
 };
 
 function createBaseOAuth2SecurityScheme(): OAuth2SecurityScheme {
-  return { description: "", flows: undefined, oauth2MetadataUrl: "" };
+  return { description: "", flows: createBaseOAuthFlows(), oauth2MetadataUrl: "" };
 }
 
 export const OAuth2SecurityScheme: MessageFns<OAuth2SecurityScheme> = {
   encode(message: OAuth2SecurityScheme, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
-    if (message.description !== "") {
+    if (message.description !== undefined && message.description !== "") {
       writer.uint32(10).string(message.description);
     }
     if (message.flows !== undefined) {
       OAuthFlows.encode(message.flows, writer.uint32(18).fork()).join();
     }
-    if (message.oauth2MetadataUrl !== "") {
+    if (message.oauth2MetadataUrl !== undefined && message.oauth2MetadataUrl !== "") {
       writer.uint32(26).string(message.oauth2MetadataUrl);
     }
     return writer;
@@ -2320,7 +2320,7 @@ function createBaseOpenIdConnectSecurityScheme(): OpenIdConnectSecurityScheme {
 
 export const OpenIdConnectSecurityScheme: MessageFns<OpenIdConnectSecurityScheme> = {
   encode(message: OpenIdConnectSecurityScheme, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
-    if (message.description !== "") {
+    if (message.description !== undefined && message.description !== "") {
       writer.uint32(10).string(message.description);
     }
     if (message.openIdConnectUrl !== "") {
@@ -2368,7 +2368,7 @@ function createBaseMutualTlsSecurityScheme(): MutualTlsSecurityScheme {
 
 export const MutualTlsSecurityScheme: MessageFns<MutualTlsSecurityScheme> = {
   encode(message: MutualTlsSecurityScheme, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
-    if (message.description !== "") {
+    if (message.description !== undefined && message.description !== "") {
       writer.uint32(10).string(message.description);
     }
     return writer;
@@ -2500,13 +2500,13 @@ export const AuthorizationCodeOAuthFlow: MessageFns<AuthorizationCodeOAuthFlow> 
     if (message.tokenUrl !== "") {
       writer.uint32(18).string(message.tokenUrl);
     }
-    if (message.refreshUrl !== "") {
+    if (message.refreshUrl !== undefined && message.refreshUrl !== "") {
       writer.uint32(26).string(message.refreshUrl);
     }
     globalThis.Object.entries(message.scopes).forEach(([key, value]: [string, string]) => {
       AuthorizationCodeOAuthFlow_ScopesEntry.encode({ key: key as any, value }, writer.uint32(34).fork()).join();
     });
-    if (message.pkceRequired !== false) {
+    if (message.pkceRequired !== undefined && message.pkceRequired !== false) {
       writer.uint32(40).bool(message.pkceRequired);
     }
     return writer;
@@ -2629,7 +2629,7 @@ export const ClientCredentialsOAuthFlow: MessageFns<ClientCredentialsOAuthFlow> 
     if (message.tokenUrl !== "") {
       writer.uint32(10).string(message.tokenUrl);
     }
-    if (message.refreshUrl !== "") {
+    if (message.refreshUrl !== undefined && message.refreshUrl !== "") {
       writer.uint32(18).string(message.refreshUrl);
     }
     globalThis.Object.entries(message.scopes).forEach(([key, value]: [string, string]) => {
@@ -2736,13 +2736,13 @@ function createBaseImplicitOAuthFlow(): ImplicitOAuthFlow {
 
 export const ImplicitOAuthFlow: MessageFns<ImplicitOAuthFlow> = {
   encode(message: ImplicitOAuthFlow, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
-    if (message.authorizationUrl !== "") {
+    if (message.authorizationUrl !== undefined && message.authorizationUrl !== "") {
       writer.uint32(10).string(message.authorizationUrl);
     }
-    if (message.refreshUrl !== "") {
+    if (message.refreshUrl !== undefined && message.refreshUrl !== "") {
       writer.uint32(18).string(message.refreshUrl);
     }
-    globalThis.Object.entries(message.scopes).forEach(([key, value]: [string, string]) => {
+    globalThis.Object.entries(message.scopes ?? {}).forEach(([key, value]: [string, string]) => {
       ImplicitOAuthFlow_ScopesEntry.encode({ key: key as any, value }, writer.uint32(26).fork()).join();
     });
     return writer;
@@ -2778,7 +2778,7 @@ export const ImplicitOAuthFlow: MessageFns<ImplicitOAuthFlow> = {
 
           const entry3 = ImplicitOAuthFlow_ScopesEntry.decode(reader, reader.uint32());
           if (entry3.value !== undefined) {
-            message.scopes[entry3.key] = entry3.value;
+            (message.scopes ??= {})[entry3.key] = entry3.value;
           }
           continue;
         }
@@ -2846,13 +2846,13 @@ function createBasePasswordOAuthFlow(): PasswordOAuthFlow {
 
 export const PasswordOAuthFlow: MessageFns<PasswordOAuthFlow> = {
   encode(message: PasswordOAuthFlow, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
-    if (message.tokenUrl !== "") {
+    if (message.tokenUrl !== undefined && message.tokenUrl !== "") {
       writer.uint32(10).string(message.tokenUrl);
     }
-    if (message.refreshUrl !== "") {
+    if (message.refreshUrl !== undefined && message.refreshUrl !== "") {
       writer.uint32(18).string(message.refreshUrl);
     }
-    globalThis.Object.entries(message.scopes).forEach(([key, value]: [string, string]) => {
+    globalThis.Object.entries(message.scopes ?? {}).forEach(([key, value]: [string, string]) => {
       PasswordOAuthFlow_ScopesEntry.encode({ key: key as any, value }, writer.uint32(26).fork()).join();
     });
     return writer;
@@ -2888,7 +2888,7 @@ export const PasswordOAuthFlow: MessageFns<PasswordOAuthFlow> = {
 
           const entry3 = PasswordOAuthFlow_ScopesEntry.decode(reader, reader.uint32());
           if (entry3.value !== undefined) {
-            message.scopes[entry3.key] = entry3.value;
+            (message.scopes ??= {})[entry3.key] = entry3.value;
           }
           continue;
         }
@@ -2962,7 +2962,7 @@ export const DeviceCodeOAuthFlow: MessageFns<DeviceCodeOAuthFlow> = {
     if (message.tokenUrl !== "") {
       writer.uint32(18).string(message.tokenUrl);
     }
-    if (message.refreshUrl !== "") {
+    if (message.refreshUrl !== undefined && message.refreshUrl !== "") {
       writer.uint32(26).string(message.refreshUrl);
     }
     globalThis.Object.entries(message.scopes).forEach(([key, value]: [string, string]) => {
@@ -3077,7 +3077,7 @@ function createBaseSendMessageRequest(): SendMessageRequest {
 
 export const SendMessageRequest: MessageFns<SendMessageRequest> = {
   encode(message: SendMessageRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
-    if (message.tenant !== "") {
+    if (message.tenant !== undefined && message.tenant !== "") {
       writer.uint32(10).string(message.tenant);
     }
     if (message.message !== undefined) {
@@ -3158,7 +3158,7 @@ function createBaseStreamRequest(): StreamRequest {
 
 export const StreamRequest: MessageFns<StreamRequest> = {
   encode(message: StreamRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
-    if (message.tenant !== "") {
+    if (message.tenant !== undefined && message.tenant !== "") {
       writer.uint32(10).string(message.tenant);
     }
     switch (message.payload?.$case) {
@@ -3219,7 +3219,7 @@ function createBaseGetTaskRequest(): GetTaskRequest {
 
 export const GetTaskRequest: MessageFns<GetTaskRequest> = {
   encode(message: GetTaskRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
-    if (message.tenant !== "") {
+    if (message.tenant !== undefined && message.tenant !== "") {
       writer.uint32(10).string(message.tenant);
     }
     if (message.id !== "") {
@@ -3310,19 +3310,19 @@ function createBaseListTasksRequest(): ListTasksRequest {
 
 export const ListTasksRequest: MessageFns<ListTasksRequest> = {
   encode(message: ListTasksRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
-    if (message.tenant !== "") {
+    if (message.tenant !== undefined && message.tenant !== "") {
       writer.uint32(10).string(message.tenant);
     }
-    if (message.contextId !== "") {
+    if (message.contextId !== undefined && message.contextId !== "") {
       writer.uint32(18).string(message.contextId);
     }
-    if (message.status !== 0) {
+    if (message.status !== undefined && message.status !== 0) {
       writer.uint32(24).int32(message.status);
     }
     if (message.pageSize !== undefined) {
       writer.uint32(32).int32(message.pageSize);
     }
-    if (message.pageToken !== "") {
+    if (message.pageToken !== undefined && message.pageToken !== "") {
       writer.uint32(42).string(message.pageToken);
     }
     if (message.historyLength !== undefined) {
@@ -3505,7 +3505,7 @@ function createBaseCancelTaskRequest(): CancelTaskRequest {
 
 export const CancelTaskRequest: MessageFns<CancelTaskRequest> = {
   encode(message: CancelTaskRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
-    if (message.tenant !== "") {
+    if (message.tenant !== undefined && message.tenant !== "") {
       writer.uint32(10).string(message.tenant);
     }
     if (message.id !== "") {
@@ -3564,7 +3564,7 @@ function createBaseGetTaskPushNotificationConfigRequest(): GetTaskPushNotificati
 
 export const GetTaskPushNotificationConfigRequest: MessageFns<GetTaskPushNotificationConfigRequest> = {
   encode(message: GetTaskPushNotificationConfigRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
-    if (message.tenant !== "") {
+    if (message.tenant !== undefined && message.tenant !== "") {
       writer.uint32(10).string(message.tenant);
     }
     if (message.taskId !== "") {
@@ -3623,7 +3623,7 @@ function createBaseDeleteTaskPushNotificationConfigRequest(): DeleteTaskPushNoti
 
 export const DeleteTaskPushNotificationConfigRequest: MessageFns<DeleteTaskPushNotificationConfigRequest> = {
   encode(message: DeleteTaskPushNotificationConfigRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
-    if (message.tenant !== "") {
+    if (message.tenant !== undefined && message.tenant !== "") {
       writer.uint32(10).string(message.tenant);
     }
     if (message.taskId !== "") {
@@ -3682,7 +3682,7 @@ function createBaseSubscribeToTaskRequest(): SubscribeToTaskRequest {
 
 export const SubscribeToTaskRequest: MessageFns<SubscribeToTaskRequest> = {
   encode(message: SubscribeToTaskRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
-    if (message.tenant !== "") {
+    if (message.tenant !== undefined && message.tenant !== "") {
       writer.uint32(10).string(message.tenant);
     }
     if (message.id !== "") {
@@ -3741,16 +3741,16 @@ function createBaseListTaskPushNotificationConfigsRequest(): ListTaskPushNotific
 
 export const ListTaskPushNotificationConfigsRequest: MessageFns<ListTaskPushNotificationConfigsRequest> = {
   encode(message: ListTaskPushNotificationConfigsRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
-    if (message.tenant !== "") {
+    if (message.tenant !== undefined && message.tenant !== "") {
       writer.uint32(34).string(message.tenant);
     }
     if (message.taskId !== "") {
       writer.uint32(10).string(message.taskId);
     }
-    if (message.pageSize !== 0) {
+    if (message.pageSize !== undefined && message.pageSize !== 0) {
       writer.uint32(16).int32(message.pageSize);
     }
-    if (message.pageToken !== "") {
+    if (message.pageToken !== undefined && message.pageToken !== "") {
       writer.uint32(26).string(message.pageToken);
     }
     return writer;
@@ -3811,7 +3811,7 @@ function createBaseGetExtendedAgentCardRequest(): GetExtendedAgentCardRequest {
 
 export const GetExtendedAgentCardRequest: MessageFns<GetExtendedAgentCardRequest> = {
   encode(message: GetExtendedAgentCardRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
-    if (message.tenant !== "") {
+    if (message.tenant !== undefined && message.tenant !== "") {
       writer.uint32(10).string(message.tenant);
     }
     return writer;
@@ -3992,7 +3992,7 @@ function createBaseStreamError(): StreamError {
 
 export const StreamError: MessageFns<StreamError> = {
   encode(message: StreamError, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
-    if (message.taskId !== "") {
+    if (message.taskId !== undefined && message.taskId !== "") {
       writer.uint32(10).string(message.taskId);
     }
     if (message.code !== "") {
@@ -4001,7 +4001,7 @@ export const StreamError: MessageFns<StreamError> = {
     if (message.message !== "") {
       writer.uint32(26).string(message.message);
     }
-    if (message.referenceId !== "") {
+    if (message.referenceId !== undefined && message.referenceId !== "") {
       writer.uint32(34).string(message.referenceId);
     }
     if (message.metadata !== undefined) {
@@ -4073,10 +4073,10 @@ function createBaseListTaskPushNotificationConfigsResponse(): ListTaskPushNotifi
 
 export const ListTaskPushNotificationConfigsResponse: MessageFns<ListTaskPushNotificationConfigsResponse> = {
   encode(message: ListTaskPushNotificationConfigsResponse, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
-    for (const v of message.configs) {
+    for (const v of message.configs ?? []) {
       TaskPushNotificationConfig.encode(v!, writer.uint32(10).fork()).join();
     }
-    if (message.nextPageToken !== "") {
+    if (message.nextPageToken !== undefined && message.nextPageToken !== "") {
       writer.uint32(18).string(message.nextPageToken);
     }
     return writer;
@@ -4094,7 +4094,7 @@ export const ListTaskPushNotificationConfigsResponse: MessageFns<ListTaskPushNot
             break;
           }
 
-          message.configs.push(TaskPushNotificationConfig.decode(reader, reader.uint32()));
+          (message.configs ??= []).push(TaskPushNotificationConfig.decode(reader, reader.uint32()));
           continue;
         }
         case 2: {

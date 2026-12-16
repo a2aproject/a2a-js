@@ -134,7 +134,11 @@ export function callerScope(
  * Scope and identity fields are used as storage keys. They must be strings.
  * '' is a valid one.
  */
-export function requireKey(subject: string, field: string, value: string): void {
+export function requireKey(
+  subject: string,
+  field: string,
+  value: string | undefined
+): asserts value is string {
   if (typeof value !== 'string') {
     throw new Error(`${subject} has no ${field}`);
   }

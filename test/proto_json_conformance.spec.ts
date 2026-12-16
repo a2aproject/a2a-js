@@ -6,6 +6,7 @@ import {
   StreamRequest,
   StreamResponse,
   Task,
+  TaskState,
   TaskStatus,
   TaskStatusUpdateEvent,
 } from '../src/index.js';
@@ -117,7 +118,7 @@ describe('proto3 JSON conformance', () => {
       const task: Task = {
         id: 't',
         contextId: 'c',
-        status: undefined,
+        status: { state: TaskState.TASK_STATE_UNSPECIFIED },
         artifacts: [],
         history: [],
         metadata: undefined,

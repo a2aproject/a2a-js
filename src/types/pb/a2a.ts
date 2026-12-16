@@ -64,12 +64,12 @@ export interface SendMessageConfiguration {
    * A list of media types the client is prepared to accept for response parts.
    * Agents SHOULD use this to tailor their output.
    */
-  acceptedOutputModes: string[];
+  acceptedOutputModes?: string[];
   /**
    * Configuration for the agent to send push notifications for task updates.
    * Task id should be empty when sending this configuration in a `SendMessage` request.
    */
-  taskPushNotificationConfig:
+  taskPushNotificationConfig?:
     | TaskPushNotificationConfig
     | undefined;
   /**
@@ -100,7 +100,7 @@ export interface SendMessageConfiguration {
    * terminal (`COMPLETED`, `FAILED`, `CANCELED`, `REJECTED`) or interrupted
    * (`INPUT_REQUIRED`, `AUTH_REQUIRED`) state before returning.
    */
-  returnImmediately: boolean;
+  returnImmediately?: boolean;
   /**
    * Optional. If set, the server MUST reject the request with an appropriate
    * error (HTTP 409 Conflict / gRPC ABORTED) if the task's
@@ -127,13 +127,11 @@ export interface Task {
    * Unique identifier (e.g. UUID) for the contextual collection of interactions
    * (tasks and messages).
    */
-  contextId: string;
+  contextId?: string;
   /** The current status of a `Task`, including `state` and a `message`. */
-  status:
-    | TaskStatus
-    | undefined;
+  status: TaskStatus;
   /** A set of output artifacts for a `Task`. */
-  artifacts: Artifact[];
+  artifacts?: Artifact[];
   /**
    * protolint:disable REPEATED_FIELD_NAMES_PLURALIZED
    * Deprecated: read the task `timeline` instead, which records the interaction
@@ -143,7 +141,7 @@ export interface Task {
    *
    * @deprecated
    */
-  history: Message[];
+  history?: Message[];
   /**
    * Optional. The coherent, generation-ordered record of the interaction: agent
    * status entries and client messages. Each status entry corresponds to a
@@ -155,7 +153,7 @@ export interface Task {
    * protolint:enable REPEATED_FIELD_NAMES_PLURALIZED
    * A key/value object to store custom metadata about a task.
    */
-  metadata:
+  metadata?:
     | { [key: string]: any }
     | undefined;
   /**
@@ -175,14 +173,14 @@ export interface TaskStatus {
   /** The current state of this task. */
   state: TaskState;
   /** A message associated with the status. */
-  message:
+  message?:
     | Message
     | undefined;
   /**
    * ISO 8601 Timestamp when the status was recorded.
    * Example: "2023-10-27T10:00:00Z"
    */
-  timestamp: string | undefined;
+  timestamp?: string | undefined;
 }
 
 /**
@@ -206,16 +204,16 @@ export interface Part {
     { $case: "data"; value: any | undefined }
     | undefined;
   /** Optional. metadata associated with this part. */
-  metadata:
+  metadata?:
     | { [key: string]: any }
     | undefined;
   /** An optional `filename` for the file (e.g., "document.pdf"). */
-  filename: string;
+  filename?: string;
   /**
    * The `media_type` (MIME type) of the part content (e.g., "text/plain", "application/json", "image/png").
    * This field is available for all part types.
    */
-  mediaType: string;
+  mediaType?: string;
 }
 
 /**
@@ -230,21 +228,21 @@ export interface Message {
   /** The unique identifier (e.g. UUID) of the message. This is created by the message creator. */
   messageId: string;
   /** Optional. The context id of the message. If set, the message will be associated with the given context. */
-  contextId: string;
+  contextId?: string;
   /** Optional. The task id of the message. If set, the message will be associated with the given task. */
-  taskId: string;
+  taskId?: string;
   /** Identifies the sender of the message. */
   role: Role;
   /** Parts is the container of the message content. */
   parts: Part[];
   /** Optional. Any metadata to provide along with the message. */
-  metadata:
+  metadata?:
     | { [key: string]: any }
     | undefined;
   /** The URIs of extensions that are present or contributed to this Message. */
-  extensions: string[];
+  extensions?: string[];
   /** A list of task IDs that this message references for additional context. */
-  referenceTaskIds: string[];
+  referenceTaskIds?: string[];
 }
 
 /** Artifacts represent task outputs. */
@@ -252,17 +250,17 @@ export interface Artifact {
   /** Unique identifier (e.g. UUID) for the artifact. It must be unique within a task. */
   artifactId: string;
   /** A human readable name for the artifact. */
-  name: string;
+  name?: string;
   /** Optional. A human readable description of the artifact. */
-  description: string;
+  description?: string;
   /** The content of the artifact. Must contain at least one part. */
   parts: Part[];
   /** Optional. Metadata included with the artifact. */
-  metadata:
+  metadata?:
     | { [key: string]: any }
     | undefined;
   /** The URIs of extensions that are present or contributed to this Artifact. */
-  extensions: string[];
+  extensions?: string[];
   /** Optional. The task `generation` at which this artifact first appeared. */
   startGeneration?: number;
   /**
@@ -329,7 +327,7 @@ export interface TaskMessageUpdateEvent {
     | Message
     | undefined;
   /** Optional. Metadata associated with the message update. */
-  metadata:
+  metadata?:
     | { [key: string]: any }
     | undefined;
   /**
@@ -346,11 +344,9 @@ export interface TaskStatusUpdateEvent {
   /** The ID of the context that the task belongs to. */
   contextId: string;
   /** The new status of the task. */
-  status:
-    | TaskStatus
-    | undefined;
+  status: TaskStatus;
   /** Optional. Metadata associated with the task update. */
-  metadata:
+  metadata?:
     | { [key: string]: any }
     | undefined;
   /**
@@ -368,18 +364,16 @@ export interface TaskArtifactUpdateEvent {
   /** The ID of the context that this task belongs to. */
   contextId: string;
   /** The artifact that was generated or updated. */
-  artifact:
-    | Artifact
-    | undefined;
+  artifact: Artifact;
   /**
    * If true, the content of this artifact should be appended to a previously
    * sent artifact with the same ID.
    */
-  append: boolean;
+  append?: boolean;
   /** If true, this is the final chunk of the artifact. */
-  lastChunk: boolean;
+  lastChunk?: boolean;
   /** Optional. Metadata associated with the artifact update. */
-  metadata:
+  metadata?:
     | { [key: string]: any }
     | undefined;
   /**
@@ -399,7 +393,7 @@ export interface AuthenticationInfo {
    */
   scheme: string;
   /** Push Notification credentials. Format depends on the scheme (e.g., token for Bearer). */
-  credentials: string;
+  credentials?: string;
 }
 
 /**
@@ -427,7 +421,7 @@ export interface AgentInterface {
    * interpreting the value and routing requests accordingly; the protocol
    * does not define its format or semantics.
    */
-  tenant: string;
+  tenant?: string;
   /**
    * The version of the A2A protocol this interface exposes.
    * Use the latest supported minor version per major version.
@@ -457,7 +451,7 @@ export interface AgentCard {
   /** Ordered list of supported interfaces. The first entry is preferred. */
   supportedInterfaces: AgentInterface[];
   /** The service provider of the agent. */
-  provider:
+  provider?:
     | AgentProvider
     | undefined;
   /**
@@ -470,13 +464,11 @@ export interface AgentCard {
     | string
     | undefined;
   /** A2A Capability set supported by the agent. */
-  capabilities:
-    | AgentCapabilities
-    | undefined;
+  capabilities: AgentCapabilities;
   /** The security scheme details used for authenticating with this agent. */
-  securitySchemes: { [key: string]: SecurityScheme };
+  securitySchemes?: { [key: string]: SecurityScheme };
   /** Security requirements for contacting the agent. */
-  securityRequirements: SecurityRequirement[];
+  securityRequirements?: SecurityRequirement[];
   /**
    * protolint:enable REPEATED_FIELD_NAMES_PLURALIZED
    * The set of interaction modes that the agent supports across all skills.
@@ -492,7 +484,7 @@ export interface AgentCard {
    */
   skills: AgentSkill[];
   /** JSON Web Signatures computed for this `AgentCard`. */
-  signatures: AgentCardSignature[];
+  signatures?: AgentCardSignature[];
   /** Optional. A URL to an icon for the agent. */
   iconUrl?: string | undefined;
 }
@@ -527,7 +519,7 @@ export interface AgentCapabilities {
     | boolean
     | undefined;
   /** A list of protocol extensions supported by the agent. */
-  extensions: AgentExtension[];
+  extensions?: AgentExtension[];
   /** Indicates if the agent supports providing an extended agent card when authenticated. */
   extendedAgentCard?:
     | boolean
@@ -542,13 +534,13 @@ export interface AgentCapabilities {
 /** A declaration of a protocol extension supported by an Agent. */
 export interface AgentExtension {
   /** The unique URI identifying the extension. */
-  uri: string;
+  uri?: string;
   /** A human-readable description of how this agent uses the extension. */
-  description: string;
+  description?: string;
   /** If true, the client must understand and comply with the extension's requirements. */
-  required: boolean;
+  required?: boolean;
   /** Optional. Extension-specific configuration parameters. */
-  params: { [key: string]: any } | undefined;
+  params?: { [key: string]: any } | undefined;
 }
 
 /** Represents a distinct capability or function that an agent can perform. */
@@ -562,13 +554,13 @@ export interface AgentSkill {
   /** A set of keywords describing the skill's capabilities. */
   tags: string[];
   /** Example prompts or scenarios that this skill can handle. */
-  examples: string[];
+  examples?: string[];
   /** The set of supported input media types for this skill, overriding the agent's defaults. */
-  inputModes: string[];
+  inputModes?: string[];
   /** The set of supported output media types for this skill, overriding the agent's defaults. */
-  outputModes: string[];
+  outputModes?: string[];
   /** Security schemes necessary for this skill. */
-  securityRequirements: SecurityRequirement[];
+  securityRequirements?: SecurityRequirement[];
 }
 
 /**
@@ -586,7 +578,7 @@ export interface AgentCardSignature {
   /** Required. The computed signature, base64url-encoded. */
   signature: string;
   /** The unprotected JWS header values. */
-  header: { [key: string]: any } | undefined;
+  header?: { [key: string]: any } | undefined;
 }
 
 /** A container associating a push notification configuration with a specific task. */
@@ -595,20 +587,20 @@ export interface TaskPushNotificationConfig {
    * Optional. Opaque routing identifier. Must match the `tenant` value from
    * the selected `AgentInterface` in the Agent Card when that field is set.
    */
-  tenant: string;
+  tenant?: string;
   /**
    * The push notification configuration details.
    * A unique identifier (e.g. UUID) for this push notification configuration.
    */
-  id: string;
+  id?: string;
   /** The ID of the task this configuration is associated with. */
-  taskId: string;
+  taskId?: string;
   /** The URL where the notification should be sent. */
   url: string;
   /** A token unique for this task or session. */
-  token: string;
+  token?: string;
   /** Authentication information required to send the notification. */
-  authentication:
+  authentication?:
     | AuthenticationInfo
     | undefined;
   /**
@@ -625,13 +617,13 @@ export interface TaskPushNotificationConfig {
  */
 export interface StringList {
   /** The individual string values. */
-  list: string[];
+  list?: string[];
 }
 
 /** Defines the security requirements for an agent. */
 export interface SecurityRequirement {
   /** A map of security schemes to the required scopes. */
-  schemes: { [key: string]: StringList };
+  schemes?: { [key: string]: StringList };
 }
 
 export interface SecurityRequirement_SchemesEntry {
@@ -667,7 +659,7 @@ export interface SecurityScheme {
 /** Defines a security scheme using an API key. */
 export interface APIKeySecurityScheme {
   /** An optional description for the security scheme. */
-  description: string;
+  description?: string;
   /** The location of the API key. Valid values are "query", "header", or "cookie". */
   location: string;
   /** The name of the header, query, or cookie parameter to be used. */
@@ -677,7 +669,7 @@ export interface APIKeySecurityScheme {
 /** Defines a security scheme using HTTP authentication. */
 export interface HTTPAuthSecurityScheme {
   /** An optional description for the security scheme. */
-  description: string;
+  description?: string;
   /**
    * The name of the HTTP Authentication scheme to be used in the Authorization header,
    * as defined in RFC7235 (e.g., "Bearer").
@@ -688,28 +680,26 @@ export interface HTTPAuthSecurityScheme {
    * A hint to the client to identify how the bearer token is formatted (e.g., "JWT").
    * Primarily for documentation purposes.
    */
-  bearerFormat: string;
+  bearerFormat?: string;
 }
 
 /** Defines a security scheme using OAuth 2.0. */
 export interface OAuth2SecurityScheme {
   /** An optional description for the security scheme. */
-  description: string;
+  description?: string;
   /** An object containing configuration information for the supported OAuth 2.0 flows. */
-  flows:
-    | OAuthFlows
-    | undefined;
+  flows: OAuthFlows;
   /**
    * URL to the OAuth2 authorization server metadata [RFC 8414](https://datatracker.ietf.org/doc/html/rfc8414).
    * TLS is required.
    */
-  oauth2MetadataUrl: string;
+  oauth2MetadataUrl?: string;
 }
 
 /** Defines a security scheme using OpenID Connect. */
 export interface OpenIdConnectSecurityScheme {
   /** An optional description for the security scheme. */
-  description: string;
+  description?: string;
   /** The [OpenID Connect Discovery URL](https://openid.net/specs/openid-connect-discovery-1_0.html) for the OIDC provider's metadata. */
   openIdConnectUrl: string;
 }
@@ -717,7 +707,7 @@ export interface OpenIdConnectSecurityScheme {
 /** Defines a security scheme using mTLS authentication. */
 export interface MutualTlsSecurityScheme {
   /** An optional description for the security scheme. */
-  description: string;
+  description?: string;
 }
 
 /** Defines the configuration for the supported OAuth 2.0 flows. */
@@ -748,14 +738,14 @@ export interface AuthorizationCodeOAuthFlow {
   /** The token URL to be used for this flow. */
   tokenUrl: string;
   /** The URL to be used for obtaining refresh tokens. */
-  refreshUrl: string;
+  refreshUrl?: string;
   /** The available scopes for the OAuth2 security scheme. */
   scopes: { [key: string]: string };
   /**
    * Indicates if PKCE (RFC 7636) is required for this flow.
    * PKCE should always be used for public clients and is recommended for all clients.
    */
-  pkceRequired: boolean;
+  pkceRequired?: boolean;
 }
 
 export interface AuthorizationCodeOAuthFlow_ScopesEntry {
@@ -768,7 +758,7 @@ export interface ClientCredentialsOAuthFlow {
   /** The token URL to be used for this flow. */
   tokenUrl: string;
   /** The URL to be used for obtaining refresh tokens. */
-  refreshUrl: string;
+  refreshUrl?: string;
   /** The available scopes for the OAuth2 security scheme. */
   scopes: { [key: string]: string };
 }
@@ -784,17 +774,17 @@ export interface ImplicitOAuthFlow {
    * The authorization URL to be used for this flow. This MUST be in the
    * form of a URL. The OAuth2 standard requires the use of TLS
    */
-  authorizationUrl: string;
+  authorizationUrl?: string;
   /**
    * The URL to be used for obtaining refresh tokens. This MUST be in the
    * form of a URL. The OAuth2 standard requires the use of TLS.
    */
-  refreshUrl: string;
+  refreshUrl?: string;
   /**
    * The available scopes for the OAuth2 security scheme. A map between the
    * scope name and a short description for it. The map MAY be empty.
    */
-  scopes: { [key: string]: string };
+  scopes?: { [key: string]: string };
 }
 
 export interface ImplicitOAuthFlow_ScopesEntry {
@@ -808,17 +798,17 @@ export interface PasswordOAuthFlow {
    * The token URL to be used for this flow. This MUST be in the form of a URL.
    * The OAuth2 standard requires the use of TLS.
    */
-  tokenUrl: string;
+  tokenUrl?: string;
   /**
    * The URL to be used for obtaining refresh tokens. This MUST be in the
    * form of a URL. The OAuth2 standard requires the use of TLS.
    */
-  refreshUrl: string;
+  refreshUrl?: string;
   /**
    * The available scopes for the OAuth2 security scheme. A map between the
    * scope name and a short description for it. The map MAY be empty.
    */
-  scopes: { [key: string]: string };
+  scopes?: { [key: string]: string };
 }
 
 export interface PasswordOAuthFlow_ScopesEntry {
@@ -837,7 +827,7 @@ export interface DeviceCodeOAuthFlow {
   /** The token URL to be used for this flow. */
   tokenUrl: string;
   /** The URL to be used for obtaining refresh tokens. */
-  refreshUrl: string;
+  refreshUrl?: string;
   /** The available scopes for the OAuth2 security scheme. */
   scopes: { [key: string]: string };
 }
@@ -853,21 +843,21 @@ export interface SendMessageRequest {
    * Optional. Opaque routing identifier. Must match the `tenant` value from
    * the selected `AgentInterface` in the Agent Card when that field is set.
    */
-  tenant: string;
+  tenant?: string;
   /**
    * The message to send to the agent. Required when creating a task (when no
    * `task_id` is provided); may be omitted only when sending `artifact_updates`
    * to an existing task.
    */
-  message:
+  message?:
     | Message
     | undefined;
   /** Configuration for the send request. */
-  configuration:
+  configuration?:
     | SendMessageConfiguration
     | undefined;
   /** A flexible key-value map for passing additional context or parameters. */
-  metadata:
+  metadata?:
     | { [key: string]: any }
     | undefined;
   /**
@@ -892,7 +882,7 @@ export interface StreamRequest {
    * Optional. Opaque routing identifier. Must match the `tenant` value from
    * the selected `AgentInterface` in the Agent Card when that field is set.
    */
-  tenant: string;
+  tenant?: string;
   /** The payload of the stream request. */
   payload?:
     | //
@@ -913,7 +903,7 @@ export interface GetTaskRequest {
    * Optional. Opaque routing identifier. Must match the `tenant` value from
    * the selected `AgentInterface` in the Agent Card when that field is set.
    */
-  tenant: string;
+  tenant?: string;
   /** The resource ID of the task to retrieve. */
   id: string;
   /**
@@ -953,11 +943,11 @@ export interface ListTasksRequest {
    * Optional. Opaque routing identifier. Must match the `tenant` value from
    * the selected `AgentInterface` in the Agent Card when that field is set.
    */
-  tenant: string;
+  tenant?: string;
   /** Filter tasks by context ID to get tasks from a specific conversation or session. */
-  contextId: string;
+  contextId?: string;
   /** Filter tasks by their current status state. */
-  status: TaskState;
+  status?: TaskState;
   /**
    * The maximum number of tasks to return. The service may return fewer than this value.
    * If unspecified, at most 50 tasks will be returned.
@@ -972,7 +962,7 @@ export interface ListTasksRequest {
    * `ListTasksResponse.next_page_token`.
    * Provide this to retrieve the subsequent page.
    */
-  pageToken: string;
+  pageToken?: string;
   /**
    * Deprecated: use `timeline_length` instead. The maximum number of messages to
    * include in each task's history. Removed in 2.0. See ADR-002.
@@ -993,7 +983,7 @@ export interface ListTasksRequest {
    * Filter tasks which have a status updated after the provided timestamp in ISO 8601 format (e.g., "2023-10-27T10:00:00Z").
    * Only tasks with a status timestamp time greater than or equal to this value will be returned.
    */
-  statusTimestampAfter:
+  statusTimestampAfter?:
     | string
     | undefined;
   /**
@@ -1021,11 +1011,11 @@ export interface CancelTaskRequest {
    * Optional. Opaque routing identifier. Must match the `tenant` value from
    * the selected `AgentInterface` in the Agent Card when that field is set.
    */
-  tenant: string;
+  tenant?: string;
   /** The resource ID of the task to cancel. */
   id: string;
   /** A flexible key-value map for passing additional context or parameters. */
-  metadata: { [key: string]: any } | undefined;
+  metadata?: { [key: string]: any } | undefined;
 }
 
 /** Represents a request for the `GetTaskPushNotificationConfig` method. */
@@ -1034,7 +1024,7 @@ export interface GetTaskPushNotificationConfigRequest {
    * Optional. Opaque routing identifier. Must match the `tenant` value from
    * the selected `AgentInterface` in the Agent Card when that field is set.
    */
-  tenant: string;
+  tenant?: string;
   /** The parent task resource ID. */
   taskId: string;
   /** The resource ID of the configuration to retrieve. */
@@ -1047,7 +1037,7 @@ export interface DeleteTaskPushNotificationConfigRequest {
    * Optional. Opaque routing identifier. Must match the `tenant` value from
    * the selected `AgentInterface` in the Agent Card when that field is set.
    */
-  tenant: string;
+  tenant?: string;
   /** The parent task resource ID. */
   taskId: string;
   /** The resource ID of the configuration to delete. */
@@ -1060,7 +1050,7 @@ export interface SubscribeToTaskRequest {
    * Optional. Opaque routing identifier. Must match the `tenant` value from
    * the selected `AgentInterface` in the Agent Card when that field is set.
    */
-  tenant: string;
+  tenant?: string;
   /** The resource ID of the task to subscribe to. */
   id: string;
   /**
@@ -1077,13 +1067,13 @@ export interface ListTaskPushNotificationConfigsRequest {
    * Optional. Opaque routing identifier. Must match the `tenant` value from
    * the selected `AgentInterface` in the Agent Card when that field is set.
    */
-  tenant: string;
+  tenant?: string;
   /** The parent task resource ID. */
   taskId: string;
   /** The maximum number of configurations to return. */
-  pageSize: number;
+  pageSize?: number;
   /** A page token received from a previous `ListTaskPushNotificationConfigsRequest` call. */
-  pageToken: string;
+  pageToken?: string;
 }
 
 /** Represents a request for the `GetExtendedAgentCard` method. */
@@ -1092,7 +1082,7 @@ export interface GetExtendedAgentCardRequest {
    * Optional. Opaque routing identifier. Must match the `tenant` value from
    * the selected `AgentInterface` in the Agent Card when that field is set.
    */
-  tenant: string;
+  tenant?: string;
 }
 
 /** Represents the response for the `SendMessage` method. */
@@ -1146,7 +1136,7 @@ export interface StreamResponse {
  */
 export interface StreamError {
   /** The ID of the task the rejected request applied to, when known. */
-  taskId: string;
+  taskId?: string;
   /**
    * A machine-readable identifier for the rejection, using the same codes as
    * the equivalent unary operation (e.g. `INVALID_ARGUMENT` for a malformed
@@ -1160,9 +1150,9 @@ export interface StreamError {
    * `artifact_id` of the rejected artifact update, so the client can correlate
    * the rejection with what it sent.
    */
-  referenceId: string;
+  referenceId?: string;
   /** Optional. Metadata associated with the rejection. */
-  metadata: { [key: string]: any } | undefined;
+  metadata?: { [key: string]: any } | undefined;
 }
 
 /**
@@ -1171,7 +1161,7 @@ export interface StreamError {
  */
 export interface ListTaskPushNotificationConfigsResponse {
   /** The list of push notification configurations. */
-  configs: TaskPushNotificationConfig[];
+  configs?: TaskPushNotificationConfig[];
   /** A token to retrieve the next page of results, or empty if there are no more results in the list. */
-  nextPageToken: string;
+  nextPageToken?: string;
 }

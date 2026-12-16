@@ -210,7 +210,7 @@ export const SendMessageConfiguration: MessageFns<SendMessageConfiguration> = {
     if (message.historyLength !== undefined) {
       obj.historyLength = Math.round(message.historyLength);
     }
-    if (message.returnImmediately !== false) {
+    if (message.returnImmediately !== undefined && message.returnImmediately !== false) {
       obj.returnImmediately = message.returnImmediately;
     }
     if (message.timelineLength !== undefined) {
@@ -232,7 +232,9 @@ export const Task: MessageFns<Task> = {
         : isSet(object.context_id)
           ? globalThis.String(object.context_id)
           : '',
-      status: isSet(object.status) ? TaskStatus.fromJSON(object.status) : undefined,
+      status: isSet(object.status)
+        ? TaskStatus.fromJSON(object.status)
+        : { state: TaskState.TASK_STATE_UNSPECIFIED },
       artifacts: globalThis.Array.isArray(object?.artifacts)
         ? object.artifacts.map((e: unknown) => Artifact.fromJSON(e))
         : [],
@@ -255,11 +257,14 @@ export const Task: MessageFns<Task> = {
     if (message.id !== '') {
       obj.id = message.id;
     }
-    if (message.contextId !== '') {
+    if (message.contextId !== undefined && message.contextId !== '') {
       obj.contextId = message.contextId;
     }
     if (message.status !== undefined) {
-      obj.status = TaskStatus.toJSON(message.status);
+      const statusJson = TaskStatus.toJSON(message.status) as Record<string, unknown>;
+      if (Object.keys(statusJson).length > 0) {
+        obj.status = statusJson;
+      }
     }
     if (message.artifacts?.length) {
       obj.artifacts = message.artifacts.map((e) => Artifact.toJSON(e));
@@ -340,10 +345,10 @@ export const Part: MessageFns<Part> = {
     if (message.metadata !== undefined) {
       obj.metadata = message.metadata;
     }
-    if (message.filename !== '') {
+    if (message.filename !== undefined && message.filename !== '') {
       obj.filename = message.filename;
     }
-    if (message.mediaType !== '') {
+    if (message.mediaType !== undefined && message.mediaType !== '') {
       obj.mediaType = message.mediaType;
     }
     return obj;
@@ -389,10 +394,10 @@ export const Message: MessageFns<Message> = {
     if (message.messageId !== '') {
       obj.messageId = message.messageId;
     }
-    if (message.contextId !== '') {
+    if (message.contextId !== undefined && message.contextId !== '') {
       obj.contextId = message.contextId;
     }
-    if (message.taskId !== '') {
+    if (message.taskId !== undefined && message.taskId !== '') {
       obj.taskId = message.taskId;
     }
     if (message.role !== 0) {
@@ -446,10 +451,10 @@ export const Artifact: MessageFns<Artifact> = {
     if (message.artifactId !== '') {
       obj.artifactId = message.artifactId;
     }
-    if (message.name !== '') {
+    if (message.name !== undefined && message.name !== '') {
       obj.name = message.name;
     }
-    if (message.description !== '') {
+    if (message.description !== undefined && message.description !== '') {
       obj.description = message.description;
     }
     if (message.parts?.length) {
@@ -553,7 +558,9 @@ export const TaskStatusUpdateEvent: MessageFns<TaskStatusUpdateEvent> = {
         : isSet(object.context_id)
           ? globalThis.String(object.context_id)
           : '',
-      status: isSet(object.status) ? TaskStatus.fromJSON(object.status) : undefined,
+      status: isSet(object.status)
+        ? TaskStatus.fromJSON(object.status)
+        : { state: TaskState.TASK_STATE_UNSPECIFIED },
       metadata: isObject(object.metadata) ? object.metadata : undefined,
       ...optional('generation', object.generation, longFromJSON),
     };
@@ -568,7 +575,10 @@ export const TaskStatusUpdateEvent: MessageFns<TaskStatusUpdateEvent> = {
       obj.contextId = message.contextId;
     }
     if (message.status !== undefined) {
-      obj.status = TaskStatus.toJSON(message.status);
+      const statusJson = TaskStatus.toJSON(message.status) as Record<string, unknown>;
+      if (Object.keys(statusJson).length > 0) {
+        obj.status = statusJson;
+      }
     }
     if (message.metadata !== undefined) {
       obj.metadata = message.metadata;
@@ -593,7 +603,9 @@ export const TaskArtifactUpdateEvent: MessageFns<TaskArtifactUpdateEvent> = {
         : isSet(object.context_id)
           ? globalThis.String(object.context_id)
           : '',
-      artifact: isSet(object.artifact) ? Artifact.fromJSON(object.artifact) : undefined,
+      artifact: isSet(object.artifact)
+        ? Artifact.fromJSON(object.artifact)
+        : { artifactId: '', parts: [] },
       append: isSet(object.append) ? globalThis.Boolean(object.append) : false,
       lastChunk: isSet(object.lastChunk)
         ? globalThis.Boolean(object.lastChunk)
@@ -614,12 +626,15 @@ export const TaskArtifactUpdateEvent: MessageFns<TaskArtifactUpdateEvent> = {
       obj.contextId = message.contextId;
     }
     if (message.artifact !== undefined) {
-      obj.artifact = Artifact.toJSON(message.artifact);
+      const artifactJson = Artifact.toJSON(message.artifact) as Record<string, unknown>;
+      if (Object.keys(artifactJson).length > 0) {
+        obj.artifact = artifactJson;
+      }
     }
-    if (message.append !== false) {
+    if (message.append !== undefined && message.append !== false) {
       obj.append = message.append;
     }
-    if (message.lastChunk !== false) {
+    if (message.lastChunk !== undefined && message.lastChunk !== false) {
       obj.lastChunk = message.lastChunk;
     }
     if (message.metadata !== undefined) {
@@ -645,7 +660,7 @@ export const AuthenticationInfo: MessageFns<AuthenticationInfo> = {
     if (message.scheme !== '') {
       obj.scheme = message.scheme;
     }
-    if (message.credentials !== '') {
+    if (message.credentials !== undefined && message.credentials !== '') {
       obj.credentials = message.credentials;
     }
     return obj;
@@ -678,7 +693,7 @@ export const AgentInterface: MessageFns<AgentInterface> = {
     if (message.protocolBinding !== '') {
       obj.protocolBinding = message.protocolBinding;
     }
-    if (message.tenant !== '') {
+    if (message.tenant !== undefined && message.tenant !== '') {
       obj.tenant = message.tenant;
     }
     if (message.protocolVersion !== '') {
@@ -707,7 +722,7 @@ export const AgentCard: MessageFns<AgentCard> = {
           : undefined,
       capabilities: isSet(object.capabilities)
         ? AgentCapabilities.fromJSON(object.capabilities)
-        : undefined,
+        : {},
       securitySchemes: isObject(object.securitySchemes)
         ? (globalThis.Object.entries(object.securitySchemes) as [string, unknown][]).reduce(
             (acc: { [key: string]: SecurityScheme }, [key, value]: [string, unknown]) => {
@@ -912,13 +927,13 @@ export const AgentExtension: MessageFns<AgentExtension> = {
 
   toJSON(message: AgentExtension): unknown {
     const obj: Record<string, unknown> = {};
-    if (message.uri !== '') {
+    if (message.uri !== undefined && message.uri !== '') {
       obj.uri = message.uri;
     }
-    if (message.description !== '') {
+    if (message.description !== undefined && message.description !== '') {
       obj.description = message.description;
     }
-    if (message.required !== false) {
+    if (message.required !== undefined && message.required !== false) {
       obj.required = message.required;
     }
     if (message.params !== undefined) {
@@ -1035,19 +1050,19 @@ export const TaskPushNotificationConfig: MessageFns<TaskPushNotificationConfig> 
 
   toJSON(message: TaskPushNotificationConfig): unknown {
     const obj: Record<string, unknown> = {};
-    if (message.tenant !== '') {
+    if (message.tenant !== undefined && message.tenant !== '') {
       obj.tenant = message.tenant;
     }
-    if (message.id !== '') {
+    if (message.id !== undefined && message.id !== '') {
       obj.id = message.id;
     }
-    if (message.taskId !== '') {
+    if (message.taskId !== undefined && message.taskId !== '') {
       obj.taskId = message.taskId;
     }
     if (message.url !== '') {
       obj.url = message.url;
     }
-    if (message.token !== '') {
+    if (message.token !== undefined && message.token !== '') {
       obj.token = message.token;
     }
     if (message.authentication !== undefined) {
@@ -1218,7 +1233,7 @@ export const APIKeySecurityScheme: MessageFns<APIKeySecurityScheme> = {
 
   toJSON(message: APIKeySecurityScheme): unknown {
     const obj: Record<string, unknown> = {};
-    if (message.description !== '') {
+    if (message.description !== undefined && message.description !== '') {
       obj.description = message.description;
     }
     if (message.location !== '') {
@@ -1246,13 +1261,13 @@ export const HTTPAuthSecurityScheme: MessageFns<HTTPAuthSecurityScheme> = {
 
   toJSON(message: HTTPAuthSecurityScheme): unknown {
     const obj: Record<string, unknown> = {};
-    if (message.description !== '') {
+    if (message.description !== undefined && message.description !== '') {
       obj.description = message.description;
     }
     if (message.scheme !== '') {
       obj.scheme = message.scheme;
     }
-    if (message.bearerFormat !== '') {
+    if (message.bearerFormat !== undefined && message.bearerFormat !== '') {
       obj.bearerFormat = message.bearerFormat;
     }
     return obj;
@@ -1263,7 +1278,7 @@ export const OAuth2SecurityScheme: MessageFns<OAuth2SecurityScheme> = {
   fromJSON(object: JsonInput): OAuth2SecurityScheme {
     return {
       description: isSet(object.description) ? globalThis.String(object.description) : '',
-      flows: isSet(object.flows) ? OAuthFlows.fromJSON(object.flows) : undefined,
+      flows: isSet(object.flows) ? OAuthFlows.fromJSON(object.flows) : {},
       oauth2MetadataUrl: isSet(object.oauth2MetadataUrl)
         ? globalThis.String(object.oauth2MetadataUrl)
         : isSet(object.oauth2_metadata_url)
@@ -1274,13 +1289,13 @@ export const OAuth2SecurityScheme: MessageFns<OAuth2SecurityScheme> = {
 
   toJSON(message: OAuth2SecurityScheme): unknown {
     const obj: Record<string, unknown> = {};
-    if (message.description !== '') {
+    if (message.description !== undefined && message.description !== '') {
       obj.description = message.description;
     }
     if (message.flows !== undefined) {
       obj.flows = OAuthFlows.toJSON(message.flows);
     }
-    if (message.oauth2MetadataUrl !== '') {
+    if (message.oauth2MetadataUrl !== undefined && message.oauth2MetadataUrl !== '') {
       obj.oauth2MetadataUrl = message.oauth2MetadataUrl;
     }
     return obj;
@@ -1301,7 +1316,7 @@ export const OpenIdConnectSecurityScheme: MessageFns<OpenIdConnectSecurityScheme
 
   toJSON(message: OpenIdConnectSecurityScheme): unknown {
     const obj: Record<string, unknown> = {};
-    if (message.description !== '') {
+    if (message.description !== undefined && message.description !== '') {
       obj.description = message.description;
     }
     if (message.openIdConnectUrl !== '') {
@@ -1318,7 +1333,7 @@ export const MutualTlsSecurityScheme: MessageFns<MutualTlsSecurityScheme> = {
 
   toJSON(message: MutualTlsSecurityScheme): unknown {
     const obj: Record<string, unknown> = {};
-    if (message.description !== '') {
+    if (message.description !== undefined && message.description !== '') {
       obj.description = message.description;
     }
     return obj;
@@ -1426,7 +1441,7 @@ export const AuthorizationCodeOAuthFlow: MessageFns<AuthorizationCodeOAuthFlow> 
     if (message.tokenUrl !== '') {
       obj.tokenUrl = message.tokenUrl;
     }
-    if (message.refreshUrl !== '') {
+    if (message.refreshUrl !== undefined && message.refreshUrl !== '') {
       obj.refreshUrl = message.refreshUrl;
     }
     if (message.scopes) {
@@ -1439,7 +1454,7 @@ export const AuthorizationCodeOAuthFlow: MessageFns<AuthorizationCodeOAuthFlow> 
         obj.scopes = scopes;
       }
     }
-    if (message.pkceRequired !== false) {
+    if (message.pkceRequired !== undefined && message.pkceRequired !== false) {
       obj.pkceRequired = message.pkceRequired;
     }
     return obj;
@@ -1497,7 +1512,7 @@ export const ClientCredentialsOAuthFlow: MessageFns<ClientCredentialsOAuthFlow> 
     if (message.tokenUrl !== '') {
       obj.tokenUrl = message.tokenUrl;
     }
-    if (message.refreshUrl !== '') {
+    if (message.refreshUrl !== undefined && message.refreshUrl !== '') {
       obj.refreshUrl = message.refreshUrl;
     }
     if (message.scopes) {
@@ -1562,10 +1577,10 @@ export const ImplicitOAuthFlow: MessageFns<ImplicitOAuthFlow> = {
 
   toJSON(message: ImplicitOAuthFlow): unknown {
     const obj: Record<string, unknown> = {};
-    if (message.authorizationUrl !== '') {
+    if (message.authorizationUrl !== undefined && message.authorizationUrl !== '') {
       obj.authorizationUrl = message.authorizationUrl;
     }
-    if (message.refreshUrl !== '') {
+    if (message.refreshUrl !== undefined && message.refreshUrl !== '') {
       obj.refreshUrl = message.refreshUrl;
     }
     if (message.scopes) {
@@ -1629,10 +1644,10 @@ export const PasswordOAuthFlow: MessageFns<PasswordOAuthFlow> = {
 
   toJSON(message: PasswordOAuthFlow): unknown {
     const obj: Record<string, unknown> = {};
-    if (message.tokenUrl !== '') {
+    if (message.tokenUrl !== undefined && message.tokenUrl !== '') {
       obj.tokenUrl = message.tokenUrl;
     }
-    if (message.refreshUrl !== '') {
+    if (message.refreshUrl !== undefined && message.refreshUrl !== '') {
       obj.refreshUrl = message.refreshUrl;
     }
     if (message.scopes) {
@@ -1707,7 +1722,7 @@ export const DeviceCodeOAuthFlow: MessageFns<DeviceCodeOAuthFlow> = {
     if (message.tokenUrl !== '') {
       obj.tokenUrl = message.tokenUrl;
     }
-    if (message.refreshUrl !== '') {
+    if (message.refreshUrl !== undefined && message.refreshUrl !== '') {
       obj.refreshUrl = message.refreshUrl;
     }
     if (message.scopes) {
@@ -1764,7 +1779,7 @@ export const SendMessageRequest: MessageFns<SendMessageRequest> = {
 
   toJSON(message: SendMessageRequest): unknown {
     const obj: Record<string, unknown> = {};
-    if (message.tenant !== '') {
+    if (message.tenant !== undefined && message.tenant !== '') {
       obj.tenant = message.tenant;
     }
     if (message.message !== undefined) {
@@ -1799,7 +1814,7 @@ export const StreamRequest: MessageFns<StreamRequest> = {
 
   toJSON(message: StreamRequest): unknown {
     const obj: Record<string, unknown> = {};
-    if (message.tenant !== '') {
+    if (message.tenant !== undefined && message.tenant !== '') {
       obj.tenant = message.tenant;
     }
     if (message.payload?.$case === 'sendMessage') {
@@ -1836,7 +1851,7 @@ export const GetTaskRequest: MessageFns<GetTaskRequest> = {
 
   toJSON(message: GetTaskRequest): unknown {
     const obj: Record<string, unknown> = {};
-    if (message.tenant !== '') {
+    if (message.tenant !== undefined && message.tenant !== '') {
       obj.tenant = message.tenant;
     }
     if (message.id !== '') {
@@ -1900,19 +1915,19 @@ export const ListTasksRequest: MessageFns<ListTasksRequest> = {
 
   toJSON(message: ListTasksRequest): unknown {
     const obj: Record<string, unknown> = {};
-    if (message.tenant !== '') {
+    if (message.tenant !== undefined && message.tenant !== '') {
       obj.tenant = message.tenant;
     }
-    if (message.contextId !== '') {
+    if (message.contextId !== undefined && message.contextId !== '') {
       obj.contextId = message.contextId;
     }
-    if (message.status !== 0) {
+    if (message.status !== undefined && message.status !== 0) {
       obj.status = taskStateToJSON(message.status);
     }
     if (message.pageSize !== undefined) {
       obj.pageSize = Math.round(message.pageSize);
     }
-    if (message.pageToken !== '') {
+    if (message.pageToken !== undefined && message.pageToken !== '') {
       obj.pageToken = message.pageToken;
     }
     if (message.historyLength !== undefined) {
@@ -1984,7 +1999,7 @@ export const CancelTaskRequest: MessageFns<CancelTaskRequest> = {
 
   toJSON(message: CancelTaskRequest): unknown {
     const obj: Record<string, unknown> = {};
-    if (message.tenant !== '') {
+    if (message.tenant !== undefined && message.tenant !== '') {
       obj.tenant = message.tenant;
     }
     if (message.id !== '') {
@@ -2013,7 +2028,7 @@ export const GetTaskPushNotificationConfigRequest: MessageFns<GetTaskPushNotific
 
     toJSON(message: GetTaskPushNotificationConfigRequest): unknown {
       const obj: Record<string, unknown> = {};
-      if (message.tenant !== '') {
+      if (message.tenant !== undefined && message.tenant !== '') {
         obj.tenant = message.tenant;
       }
       if (message.taskId !== '') {
@@ -2042,7 +2057,7 @@ export const DeleteTaskPushNotificationConfigRequest: MessageFns<DeleteTaskPushN
 
     toJSON(message: DeleteTaskPushNotificationConfigRequest): unknown {
       const obj: Record<string, unknown> = {};
-      if (message.tenant !== '') {
+      if (message.tenant !== undefined && message.tenant !== '') {
         obj.tenant = message.tenant;
       }
       if (message.taskId !== '') {
@@ -2070,7 +2085,7 @@ export const SubscribeToTaskRequest: MessageFns<SubscribeToTaskRequest> = {
 
   toJSON(message: SubscribeToTaskRequest): unknown {
     const obj: Record<string, unknown> = {};
-    if (message.tenant !== '') {
+    if (message.tenant !== undefined && message.tenant !== '') {
       obj.tenant = message.tenant;
     }
     if (message.id !== '') {
@@ -2108,16 +2123,16 @@ export const ListTaskPushNotificationConfigsRequest: MessageFns<ListTaskPushNoti
 
     toJSON(message: ListTaskPushNotificationConfigsRequest): unknown {
       const obj: Record<string, unknown> = {};
-      if (message.tenant !== '') {
+      if (message.tenant !== undefined && message.tenant !== '') {
         obj.tenant = message.tenant;
       }
       if (message.taskId !== '') {
         obj.taskId = message.taskId;
       }
-      if (message.pageSize !== 0) {
+      if (message.pageSize !== undefined && message.pageSize !== 0) {
         obj.pageSize = Math.round(message.pageSize);
       }
-      if (message.pageToken !== '') {
+      if (message.pageToken !== undefined && message.pageToken !== '') {
         obj.pageToken = message.pageToken;
       }
       return obj;
@@ -2131,7 +2146,7 @@ export const GetExtendedAgentCardRequest: MessageFns<GetExtendedAgentCardRequest
 
   toJSON(message: GetExtendedAgentCardRequest): unknown {
     const obj: Record<string, unknown> = {};
-    if (message.tenant !== '') {
+    if (message.tenant !== undefined && message.tenant !== '') {
       obj.tenant = message.tenant;
     }
     return obj;
@@ -2240,7 +2255,7 @@ export const StreamError: MessageFns<StreamError> = {
 
   toJSON(message: StreamError): unknown {
     const obj: Record<string, unknown> = {};
-    if (message.taskId !== '') {
+    if (message.taskId !== undefined && message.taskId !== '') {
       obj.taskId = message.taskId;
     }
     if (message.code !== '') {
@@ -2249,7 +2264,7 @@ export const StreamError: MessageFns<StreamError> = {
     if (message.message !== '') {
       obj.message = message.message;
     }
-    if (message.referenceId !== '') {
+    if (message.referenceId !== undefined && message.referenceId !== '') {
       obj.referenceId = message.referenceId;
     }
     if (message.metadata !== undefined) {
@@ -2279,7 +2294,7 @@ export const ListTaskPushNotificationConfigsResponse: MessageFns<ListTaskPushNot
       if (message.configs?.length) {
         obj.configs = message.configs.map((e) => TaskPushNotificationConfig.toJSON(e));
       }
-      if (message.nextPageToken !== '') {
+      if (message.nextPageToken !== undefined && message.nextPageToken !== '') {
         obj.nextPageToken = message.nextPageToken;
       }
       return obj;

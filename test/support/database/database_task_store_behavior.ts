@@ -139,7 +139,7 @@ export function describeDatabaseTaskStoreBehavior(harness: StoreHarness): void {
       expect(await store.load('task-1', makeContext())).toEqual({
         id: 'task-1',
         contextId: 'ctx-1',
-        status: undefined,
+        status: { state: TaskState.TASK_STATE_UNSPECIFIED },
         artifacts: [],
         history: [],
         metadata: undefined,
