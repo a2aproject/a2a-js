@@ -1,13 +1,22 @@
 import { describe, it, expect } from 'vitest';
 import {
+  Artifact,
   GetTaskRequest,
+  ListTasksRequest,
+  Message,
   Part,
+  Role,
   SendMessageRequest,
   StreamRequest,
   StreamResponse,
   Task,
+  TaskState,
   TaskStatus,
   TaskStatusUpdateEvent,
+  roleFromJSON,
+  roleToJSON,
+  taskStateFromJSON,
+  taskStateToJSON,
 } from '../src/index.js';
 
 /**
@@ -37,9 +46,42 @@ describe('proto3 JSON conformance', () => {
 
     // TaskState currently stops at 8. When the spec adds 9, a 1.0 SDK sitting
     // between two newer peers has to pass it through rather than eat it.
-    it.fails('keeps an unknown value as its number', () => {
+    it('keeps an unknown value as its number', () => {
       const out = TaskStatus.toJSON(TaskStatus.fromJSON({ state: 99 })) as any;
       expect(out.state).toBe(99);
+    });
+
+    it('keeps an unknown TaskState number across ListTasksRequest and Task', () => {
+      const req = ListTasksRequest.toJSON(ListTasksRequest.fromJSON({ status: 99 })) as any;
+      expect(req.status).toBe(99);
+
+      const task = Task.toJSON(Task.fromJSON({ id: 't1', status: { state: 9 } })) as any;
+      expect(task.status.state).toBe(9);
+    });
+
+    it('keeps an unknown Role number across Message and Artifact', () => {
+      expect(roleToJSON(roleFromJSON('ROLE_USER'))).toBe('ROLE_USER');
+      expect(roleToJSON(roleFromJSON(1))).toBe('ROLE_USER');
+
+      const msg = Message.toJSON(Message.fromJSON({ messageId: 'm1', role: 42 })) as any;
+      expect(msg.role).toBe(42);
+
+      const artifact = Artifact.toJSON(Artifact.fromJSON({ artifactId: 'a1', role: 42 })) as any;
+      expect(artifact.role).toBe(42);
+    });
+
+    it('maps UNRECOGNIZED and non-integer inputs to UNRECOGNIZED', () => {
+      expect(taskStateFromJSON('UNRECOGNIZED')).toBe(TaskState.UNRECOGNIZED);
+      expect(taskStateToJSON(TaskState.UNRECOGNIZED)).toBe('UNRECOGNIZED');
+      expect(taskStateFromJSON(3.14)).toBe(TaskState.UNRECOGNIZED);
+      expect(taskStateFromJSON(Number.NaN)).toBe(TaskState.UNRECOGNIZED);
+      expect(taskStateFromJSON('TASK_STATE_UNKNOWN')).toBe(TaskState.UNRECOGNIZED);
+
+      expect(roleFromJSON('UNRECOGNIZED')).toBe(Role.UNRECOGNIZED);
+      expect(roleToJSON(Role.UNRECOGNIZED)).toBe('UNRECOGNIZED');
+      expect(roleFromJSON(1.5)).toBe(Role.UNRECOGNIZED);
+      expect(roleFromJSON(Number.POSITIVE_INFINITY)).toBe(Role.UNRECOGNIZED);
+      expect(roleFromJSON('ROLE_UNKNOWN')).toBe(Role.UNRECOGNIZED);
     });
   });
 

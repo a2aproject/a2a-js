@@ -44,7 +44,7 @@ export function toTaskRow(scope: TaskScope, task: Task): TaskRow {
     id: task.id,
     context_id: task.contextId || '',
     status_last_updated: statusLastUpdated(task.status?.timestamp),
-    status_state: task.status ? taskStateToJSON(task.status.state) : null,
+    status_state: task.status ? String(taskStateToJSON(task.status.state)) : null,
     status: encode(payload.status),
     artifacts: encode(payload.artifacts),
     history: encode(payload.history),

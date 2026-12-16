@@ -13,7 +13,7 @@ import type { A2APlugin } from '../../plugins/index.js';
 export const EXPERIMENT_HEADER = 'x-experiment-id';
 
 const stateName = (state: TaskState | undefined) =>
-  state === undefined ? 'new' : taskStateToJSON(state).replace('TASK_STATE_', '');
+  state === undefined ? 'new' : String(taskStateToJSON(state)).replace('TASK_STATE_', '');
 
 function experimentOf(context: ServerCallContext): string {
   const headers = context.state.get(STATE_HEADERS_KEY) as Record<string, string | undefined>;

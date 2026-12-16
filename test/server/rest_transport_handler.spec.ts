@@ -341,13 +341,13 @@ describe('RestTransportHandler', () => {
       );
     });
 
-    it('should forward an out-of-range numeric status filter as UNRECOGNIZED for the request handler to reject', async () => {
+    it('should forward an out-of-range numeric status filter as its numeric value for the request handler to reject', async () => {
       (mockRequestHandler.listTasks as Mock).mockResolvedValue(mockListResponse);
 
       await transportHandler.listTasks({ status: '99' }, mockContext);
 
       expect(mockRequestHandler.listTasks as Mock).toHaveBeenCalledWith(
-        expect.objectContaining({ status: TaskState.UNRECOGNIZED }),
+        expect.objectContaining({ status: 99 }),
         mockContext
       );
     });

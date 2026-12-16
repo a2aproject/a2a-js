@@ -98,12 +98,15 @@ export function taskStateFromJSON(object: JsonInput): TaskState {
       return TaskState.TASK_STATE_AUTH_REQUIRED;
     case -1:
     case 'UNRECOGNIZED':
-    default:
       return TaskState.UNRECOGNIZED;
+    default:
+      return typeof object === 'number' && Number.isInteger(object)
+        ? (object as TaskState)
+        : TaskState.UNRECOGNIZED;
   }
 }
 
-export function taskStateToJSON(object: TaskState): string {
+export function taskStateToJSON(object: TaskState): string | number {
   switch (object) {
     case TaskState.TASK_STATE_UNSPECIFIED:
       return 'TASK_STATE_UNSPECIFIED';
@@ -124,8 +127,9 @@ export function taskStateToJSON(object: TaskState): string {
     case TaskState.TASK_STATE_AUTH_REQUIRED:
       return 'TASK_STATE_AUTH_REQUIRED';
     case TaskState.UNRECOGNIZED:
-    default:
       return 'UNRECOGNIZED';
+    default:
+      return typeof object === 'number' && Number.isInteger(object) ? object : 'UNRECOGNIZED';
   }
 }
 
@@ -142,12 +146,15 @@ export function roleFromJSON(object: JsonInput): Role {
       return Role.ROLE_AGENT;
     case -1:
     case 'UNRECOGNIZED':
-    default:
       return Role.UNRECOGNIZED;
+    default:
+      return typeof object === 'number' && Number.isInteger(object)
+        ? (object as Role)
+        : Role.UNRECOGNIZED;
   }
 }
 
-export function roleToJSON(object: Role): string {
+export function roleToJSON(object: Role): string | number {
   switch (object) {
     case Role.ROLE_UNSPECIFIED:
       return 'ROLE_UNSPECIFIED';
@@ -156,8 +163,9 @@ export function roleToJSON(object: Role): string {
     case Role.ROLE_AGENT:
       return 'ROLE_AGENT';
     case Role.UNRECOGNIZED:
-    default:
       return 'UNRECOGNIZED';
+    default:
+      return typeof object === 'number' && Number.isInteger(object) ? object : 'UNRECOGNIZED';
   }
 }
 

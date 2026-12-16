@@ -140,7 +140,7 @@ export class DatabaseTaskStore<DB = unknown> implements TaskStore {
       }
       // UNSPECIFIED is the absent filter, not a state to match.
       if (params.status !== undefined && params.status !== TaskState.TASK_STATE_UNSPECIFIED) {
-        conditions.push(eb('status_state', '=', taskStateToJSON(params.status)));
+        conditions.push(eb('status_state', '=', String(taskStateToJSON(params.status))));
       }
       if (params.statusTimestampAfter) {
         conditions.push(eb('status_last_updated', '>', Date.parse(params.statusTimestampAfter)));
