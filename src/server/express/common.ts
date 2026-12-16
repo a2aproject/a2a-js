@@ -19,7 +19,7 @@ export const UserBuilder = {
  * forward `.return()`, which is fragile across non-V8 runtimes. When
  * `.return()` is dropped, the underlying agent execution generator's
  * `finally` block never runs, leaking event-bus listeners and leaving
- * the `ExecutionEventQueue` unstopped.
+ * the request on the task's persistence drain.
  *
  * `it.return()` is NOT called when `it.next()` itself rejects: per the
  * iterator protocol such an iterator is already closed, and calling

@@ -68,7 +68,12 @@ import { extractErrorMessage } from '../../errors/index.js';
 import { SequentialPluginManager } from '../../plugins/manager.js';
 import type { A2APlugin, PluginManager } from '../../plugins/types.js';
 import { applyServerPlugins } from './server_plugin_hooks.js';
-import { DrainItem, DrainRegistry, toClonedStreamResponse } from './bus_persistence_drain.js';
+import {
+  DrainItem,
+  DrainMembership,
+  DrainRegistry,
+  toClonedStreamResponse,
+} from './bus_persistence_drain.js';
 import { StreamDeliveryBuffer } from './stream_delivery_buffer.js';
 import { withExecutionPlugins } from '../agent_execution/plugin_agent_executor.js';
 
@@ -671,6 +676,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
       callContext: context,
       userMessage: incomingMessage,
     });
+    this._rejectIfJoinedAfterTerminal(membership, taskId);
 
     // Blocking calls wait for a Message, a terminal or interrupted state, or the
     // end of the drain (§3.2.2); non-blocking calls take the first result.
@@ -778,6 +784,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
       userMessage: incomingMessage,
       pushConfig: params.configuration,
     });
+    this._rejectIfJoinedAfterTerminal(membership, taskId);
     const closeStream = (): void => {
       deliveryBuffer.finish();
       membership.leave();
@@ -793,16 +800,12 @@ export class DefaultRequestHandler implements A2ARequestHandler {
           closeStream();
           return;
         }
-        const endsStream = isStreamStopEvent(item.stampedEvent);
-        // An ignored update is dropped, unless it ends the stream: the client must see the end.
-        if (!item.ignored || endsStream) {
-          const streamResponse = toClonedStreamResponse(item);
-          if (streamResponse.payload?.$case === 'task') {
-            applyHistoryLengthSemantics(streamResponse.payload.value, params.configuration ?? {});
-          }
-          deliveryBuffer.pushValue(streamResponse);
+        const streamResponse = toClonedStreamResponse(item);
+        if (streamResponse.payload?.$case === 'task') {
+          applyHistoryLengthSemantics(streamResponse.payload.value, params.configuration ?? {});
         }
-        if (endsStream) {
+        deliveryBuffer.pushValue(streamResponse);
+        if (isStreamStopEvent(item.stampedEvent)) {
           closeStream();
         }
       },
@@ -823,6 +826,21 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     } finally {
       deliveryBuffer.closeConsumer();
       membership.leave();
+    }
+  }
+
+  /**
+   * A follow-up whose message was added just before the previous turn
+   * published a terminal status joins after that status. The drain stops
+   * there, so this turn's events would never be saved: reject it as a
+   * message to a terminal task, before its execution starts.
+   */
+  private _rejectIfJoinedAfterTerminal(membership: DrainMembership, taskId: string): void {
+    if (membership.joinedAfterTerminal()) {
+      membership.abandon();
+      throw new UnsupportedOperationError(
+        `Task ${taskId} is in a terminal state and cannot be modified.`
+      );
     }
   }
 
@@ -920,13 +938,12 @@ export class DefaultRequestHandler implements A2ARequestHandler {
         throw cancelError;
       }
       if (!canceledByServer) {
-        // A cancel the executor only flagged published nothing yet: withdraw it, so
-        // the drain stops where it would have without it. Alone on the drain, it
-        // stays, to save what the running execution publishes in response.
-        membership.abandon(true);
+        // A cancel the executor only flagged published nothing yet. It stays, to
+        // save what the running execution publishes in response, but the drain
+        // stops where it would have without it.
+        membership.stopExtending();
       }
       await membership.wait();
-      membership.leave();
       if (canceledByServer) {
         this._settleBus(taskId, eventBus, TaskState.TASK_STATE_CANCELED, context);
       }

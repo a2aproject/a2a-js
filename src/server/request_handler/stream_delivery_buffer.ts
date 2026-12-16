@@ -1,11 +1,11 @@
 type StreamBufferEntry<T> = { kind: 'value'; value: T } | { kind: 'error'; error: unknown };
 
 /**
- * Single-producer / single-consumer FIFO buffer decoupling a bus's
- * persistence drain from the public `sendMessageStream` and `resubscribe`
- * async generators. Closing the consumer early (`break` / `return()`)
- * discards unread items and turns subsequent pushes into no-ops while
- * allowing the persistence drain to complete independently.
+ * Single-producer / single-consumer FIFO buffer decoupling an execution's
+ * persistence loop from the public `sendMessageStream` async generator.
+ * Closing the consumer early (`break` / `return()`) discards unread items and
+ * turns subsequent pushes into no-ops while allowing the persistence drain to
+ * complete independently.
  */
 export class StreamDeliveryBuffer<T> {
   private readonly queue: StreamBufferEntry<T>[] = [];
