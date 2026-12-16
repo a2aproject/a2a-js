@@ -5,8 +5,8 @@
 //    after 1.0 without `REQUIRED` are marked optional here, so 1.0-era code that
 //    builds these objects keeps compiling (spec §5.7; additive minor versions).
 // 2. src/types/pb/a2a.ts: adds back `timelineLength`, which a2a.ts had from the
-//    1.1 release candidate until `view` replaced it. It stays, deprecated, on the
-//    JSON-RPC and REST bindings so code using it keeps compiling.
+//    1.1 release candidate until `view` replaced it. The SDK still uses it, so it
+//    stays, deprecated, on the JSON-RPC and REST bindings.
 // 3. src/grpc/pb/a2a.ts: replaces the generated message interfaces and enums with
 //    aliases of the canonical types in src/types/pb/a2a.ts, and makes the binary
 //    codecs tolerate the fields in (1) being unset.
