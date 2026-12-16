@@ -169,8 +169,11 @@ interface ExecutionScope {
   callerAttached: boolean;
   /** Whether the drain keeps going past a stop event for this request. */
   extendsDrain: boolean;
-  /** For a cancel, the request whose turn it joined; its caller decides whether to save FAILED. */
-  readonly owner?: ExecutionScope;
+  /**
+   * The request whose caller decides whether a failed event is saved as FAILED:
+   * the request itself, or for a cancel, the turn it joined (none on a fresh drain).
+   */
+  owner?: ExecutionScope;
 }
 
 /** A status update or Task whose state is terminal. */
@@ -217,7 +220,7 @@ class BusPersistenceDrain {
   private passedJoinIndex = 0;
   /** Set while the last event the drain handled failed to save. */
   private trailingFailure?: { index: number; cause: unknown };
-  /** Index of the last turn-ending event processed; -1 before any. */
+  /** Index of the last event the drain could have stopped at: a stop event or a failed save; -1 before any. */
   private lastStopIndex = -1;
   private busFinished = false;
   private retired = false;
@@ -262,8 +265,8 @@ class BusPersistenceDrain {
       pushConfig: running?.pushConfig ?? init.pushConfig,
       callerAttached: true,
       extendsDrain: true,
-      owner: running?.owner ?? running,
     };
+    scope.owner = init.isCancel ? running?.owner : scope;
     this.scopes.push(scope);
     this.lastJoinIndex = scope.fromIndex;
     return scope;
@@ -371,8 +374,11 @@ class BusPersistenceDrain {
         } catch (processingError) {
           await this.fail(index, scope, processingError);
           // Requests that joined after the failed event, even while it was
-          // being handled, still get their events processed.
-          const nextScope = this.scopes.find((laterScope) => laterScope.fromIndex > index);
+          // being handled, still get their events processed. A flag-only cancel
+          // doesn't keep the drain going past it, as on main.
+          const nextScope = this.scopes.find(
+            (laterScope) => laterScope.fromIndex > index && laterScope.extendsDrain
+          );
           if (!nextScope) {
             break;
           }
@@ -500,8 +506,8 @@ class BusPersistenceDrain {
 
   /**
    * Reports a failed event to the subscribers whose slice includes it. When
-   * the request it belongs to is no longer waiting, also saves a FAILED
-   * status, so the task does not stay in progress with nothing running.
+   * the turn it belongs to has no caller waiting, also saves a FAILED status,
+   * so the task does not stay in progress with nothing running.
    */
   private async fail(
     index: number,
@@ -512,7 +518,7 @@ class BusPersistenceDrain {
     this.trailingFailure = { index, cause: processingError };
     this.failures.push(this.trailingFailure);
     // Decide first: a subscriber leaves its scope when it receives the error.
-    const unattended = !(scope.owner ?? scope).callerAttached;
+    const unattended = scope.owner !== undefined && !scope.owner.callerAttached;
     for (const [subscriber, firstIndex] of [...this.subscribers]) {
       if (index >= firstIndex) {
         subscriber.onError(processingError);

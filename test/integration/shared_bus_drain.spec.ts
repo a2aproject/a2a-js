@@ -812,6 +812,89 @@ describe('shared persistence drain', () => {
     expect((outcome as Task).status?.state).toBe(TaskState.TASK_STATE_CANCELED);
   });
 
+  it('a flag-only cancel does not hang when the INPUT_REQUIRED it joined during fails to save', async () => {
+    const inputSaving = deferred();
+    const saveGate = deferred();
+    const taskStore = new HookedTaskStore(async (task) => {
+      if (task.status?.state === TaskState.TASK_STATE_INPUT_REQUIRED) {
+        inputSaving.resolve();
+        await saveGate.promise;
+        throw new Error('INPUT_REQUIRED save failed');
+      }
+    });
+    const finishTurn = deferred();
+    const executor = new ScriptedExecutor(async (bus, ctx) => {
+      bus.publish(taskEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_SUBMITTED));
+      bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_INPUT_REQUIRED));
+      // Still unwinding when the cancel arrives.
+      await finishTurn.promise;
+    });
+    executor.cancelTask = async () => {
+      executor.cancelCalls += 1;
+    };
+    const handler = makeHandler(executor, { taskStore });
+
+    const stream = handler.sendMessageStream(makeParams('flag-input-fails-1'), serverContext);
+    await stream.next();
+    const streamFails = expect(stream.next()).rejects.toThrow('INPUT_REQUIRED save failed');
+    await inputSaving.promise;
+    const canceling = cancel(handler, executor);
+    await vi.waitFor(() => expect(executor.cancelCalls).toBe(1));
+    saveGate.resolve();
+    await streamFails;
+    finishTurn.resolve();
+
+    const outcome = await settlesWithin(
+      canceling.catch((cancelError: Error) => cancelError),
+      2_000
+    );
+    expect(outcome).not.toBe('pending');
+    expect((outcome as Error).message).toBe('INPUT_REQUIRED save failed');
+  });
+
+  it('a refused cancel on a fresh drain does not mark the task FAILED for the other cancel', async () => {
+    const taskStore = new HookedTaskStore(async (task) => {
+      if (task.status?.state === TaskState.TASK_STATE_CANCELED) {
+        throw new Error('CANCELED save failed');
+      }
+    });
+    const firstCancelEntered = deferred();
+    const refuseFirst = deferred();
+    const executor = new ScriptedExecutor((bus, ctx) => {
+      bus.publish(taskEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_SUBMITTED));
+      bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_INPUT_REQUIRED));
+    });
+    // The first call is refused; the second publishes CANCELED itself.
+    executor.cancelTask = async (taskId, bus) => {
+      executor.cancelCalls += 1;
+      if (executor.cancelCalls === 1) {
+        firstCancelEntered.resolve();
+        await refuseFirst.promise;
+        throw new Error('cancel refused');
+      }
+      bus.publish(statusEvent(taskId, executor.contextId, TaskState.TASK_STATE_WORKING));
+      bus.publish(statusEvent(taskId, executor.contextId, TaskState.TASK_STATE_CANCELED));
+    };
+    const handler = makeHandler(executor, { taskStore });
+    await handler.sendMessage(makeParams('sibling-cancel-1'), serverContext);
+    await vi.waitFor(() => expect(executor.turnsFinished).toBe(1));
+
+    // Both cancels join the idle bus's fresh drain; the first is refused and leaves.
+    const firstCancel = cancel(handler, executor);
+    await firstCancelEntered.promise;
+    const secondCancel = cancel(handler, executor);
+    const secondFails = expect(secondCancel).rejects.toThrow('CANCELED save failed');
+    refuseFirst.resolve();
+    await expect(firstCancel).rejects.toThrow('cancel refused');
+    await secondFails;
+
+    // The second cancel was waiting and got the error, so nothing marks the task FAILED.
+    await sleep(10);
+    expect((await taskStore.load(executor.taskId, serverContext))?.status?.state).toBe(
+      TaskState.TASK_STATE_WORKING
+    );
+  });
+
   it('a flag-only cancel waiting on a fresh drain keeps it when a second cancel is refused', async () => {
     let failNextWorking = true;
     const taskStore = new HookedTaskStore(async (task) => {
@@ -860,7 +943,7 @@ describe('shared persistence drain', () => {
     expect(outcome).not.toBe('pending');
     expect((outcome as Task).status?.state).toBe(TaskState.TASK_STATE_CANCELED);
   });
-  it("a flag-only cancel that joined during a failed save still saves the turn's CANCELED", async () => {
+  it('a flag-only cancel that joined during a failed save gets the store error, as on main', async () => {
     const workingSaving = deferred();
     const workingGate = deferred();
     const taskStore = new HookedTaskStore(async (task) => {
@@ -874,10 +957,7 @@ describe('shared persistence drain', () => {
     const executor = new ScriptedExecutor(async (bus, ctx) => {
       bus.publish(taskEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_SUBMITTED));
       bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_WORKING));
-      // Like the cancellable-agent sample: the turn checks its flag between steps.
       await flagged.promise;
-      await sleep(5);
-      bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_CANCELED));
     });
     executor.cancelTask = async () => {
       executor.cancelCalls += 1;
@@ -890,16 +970,16 @@ describe('shared persistence drain', () => {
     await stream.next();
     const streamFails = expect(stream.next()).rejects.toThrow('WORKING save failed');
     await workingSaving.promise;
-    // The cancel joins while WORKING is being saved, and that save then fails. The
-    // cancel keeps the drain going for what the turn publishes in response.
+    // The cancel joins while WORKING is being saved, and that save then fails. A
+    // flag-only cancel doesn't keep the drain going past the failure, so it gets
+    // the store error instead of waiting on events nobody saves.
     const canceling = cancel(handler, executor);
+    const cancelFails = expect(canceling).rejects.toThrow('WORKING save failed');
     await vi.waitFor(() => expect(executor.cancelCalls).toBe(1));
     workingGate.resolve();
 
     await streamFails;
-    const outcome = await settlesWithin(canceling, 2_000);
-    expect(outcome).not.toBe('pending');
-    expect((outcome as Task).status?.state).toBe(TaskState.TASK_STATE_CANCELED);
+    await cancelFails;
   });
   it('saves FAILED when the turn a cancel joined has no caller left and its CANCELED fails to save', async () => {
     const taskStore = new HookedTaskStore(async (task) => {
