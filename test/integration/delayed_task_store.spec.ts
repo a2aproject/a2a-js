@@ -259,7 +259,7 @@ describe('delayed task store', () => {
   // Tier 1 of the custom-integration audit, out of scope for the settle seam.
   describe('non-cloning task store (Tier 1 — not yet supported)', () => {
     it.todo(
-      'getTask with historyLength 0 must not truncate the stored history (default_request_handler.ts _applyHistoryLengthSemantics on the loaded task)'
+      'getTask with historyLength 0 must not truncate the stored history (applyHistoryLengthSemantics on the loaded task)'
     );
     it.todo('listTasks with historyLength must not truncate stored histories for the same reason');
     it.todo(
