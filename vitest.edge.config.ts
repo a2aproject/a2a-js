@@ -31,6 +31,8 @@ const merged = mergeConfig(defaultConfig, {
       // Runs real Express and gRPC servers to check plugin hooks across every transport.
       'test/integration/plugins.spec.ts',
       'test/server/push_notification_integration.spec.ts',
+      // Uses node:http createServer to verify real keep-alive socket release.
+      'test/server/push_notification_response_cleanup.spec.ts',
       // Push-notification senders are exercised against a real Express webhook
       // (sibling pure-unit serializer tests stay in the edge suite).
       'test/server/push_notification_sender_serializer.spec.ts',
