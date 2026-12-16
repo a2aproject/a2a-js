@@ -166,6 +166,59 @@ describe('SecurityScheme & OAuthFlows codecs (issue #663)', () => {
       const parsed = SecurityScheme.fromJSON(instance);
       expect(parsed.scheme).toEqual(instance.scheme);
     });
+
+    it('should parse internal {$case, value} oauth2SecurityScheme with nested OAuthFlows idempotently', () => {
+      const instance = {
+        scheme: {
+          $case: 'oauth2SecurityScheme' as const,
+          value: {
+            description: 'OAuth2 auth',
+            oauth2MetadataUrl: 'https://auth.example.com/.well-known/oauth-authorization-server',
+            flows: {
+              flow: {
+                $case: 'authorizationCode' as const,
+                value: {
+                  authorizationUrl: 'https://auth.example.com/oauth/authorize',
+                  tokenUrl: 'https://auth.example.com/oauth/token',
+                  refreshUrl: '',
+                  scopes: { 'read:all': 'Read all' },
+                  pkceRequired: true,
+                },
+              },
+            },
+          },
+        },
+      };
+
+      const parsed = SecurityScheme.fromJSON(instance);
+      expect(parsed.scheme).toEqual(instance.scheme);
+
+      const json = SecurityScheme.toJSON(parsed);
+      expect(json).toEqual({
+        oauth2SecurityScheme: {
+          description: 'OAuth2 auth',
+          oauth2MetadataUrl: 'https://auth.example.com/.well-known/oauth-authorization-server',
+          flows: {
+            authorizationCode: {
+              authorizationUrl: 'https://auth.example.com/oauth/authorize',
+              tokenUrl: 'https://auth.example.com/oauth/token',
+              scopes: { 'read:all': 'Read all' },
+              pkceRequired: true,
+            },
+          },
+        },
+      });
+    });
+
+    it('should return undefined scheme for unknown internal $case', () => {
+      const parsed = SecurityScheme.fromJSON({
+        scheme: {
+          $case: 'unknownSecurityScheme',
+          value: {},
+        },
+      });
+      expect(parsed).toEqual({ scheme: undefined });
+    });
   });
 
   describe('OAuthFlows.fromJSON and toJSON', () => {
@@ -228,6 +281,55 @@ describe('SecurityScheme & OAuthFlows codecs (issue #663)', () => {
 
       const parsed = OAuthFlows.fromJSON(instance);
       expect(parsed.flow).toEqual(instance.flow);
+    });
+
+    it('should parse internal {$case, value} implicit, password, and deviceCode flows idempotently', () => {
+      const implicit = {
+        flow: {
+          $case: 'implicit' as const,
+          value: {
+            authorizationUrl: 'https://auth.example.com/oauth/authorize',
+            refreshUrl: '',
+            scopes: { read: 'read' },
+          },
+        },
+      };
+      expect(OAuthFlows.fromJSON(implicit).flow).toEqual(implicit.flow);
+
+      const password = {
+        flow: {
+          $case: 'password' as const,
+          value: {
+            tokenUrl: 'https://auth.example.com/oauth/token',
+            refreshUrl: '',
+            scopes: { read: 'read' },
+          },
+        },
+      };
+      expect(OAuthFlows.fromJSON(password).flow).toEqual(password.flow);
+
+      const deviceCode = {
+        flow: {
+          $case: 'deviceCode' as const,
+          value: {
+            deviceAuthorizationUrl: 'https://auth.example.com/oauth/device',
+            tokenUrl: 'https://auth.example.com/oauth/token',
+            refreshUrl: '',
+            scopes: { read: 'read' },
+          },
+        },
+      };
+      expect(OAuthFlows.fromJSON(deviceCode).flow).toEqual(deviceCode.flow);
+    });
+
+    it('should return undefined flow for unknown internal $case', () => {
+      const parsed = OAuthFlows.fromJSON({
+        flow: {
+          $case: 'unknownFlow',
+          value: {},
+        },
+      });
+      expect(parsed).toEqual({ flow: undefined });
     });
   });
 

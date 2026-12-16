@@ -33,6 +33,7 @@ import { legacyRestRouter } from '../../compat/v0_3/server/express/index.js';
 
 import {
   AgentCard,
+  CancelTaskRequest,
   ListTaskPushNotificationConfigsResponse,
   ListTasksResponse,
   MessageFns,
@@ -41,7 +42,7 @@ import {
   StreamResponse,
   Task,
   TaskPushNotificationConfig,
-} from '../../types/pb/a2a.js';
+} from '../../types/index.js';
 import { ToProto } from '../../types/converters/to_proto.js';
 import { ContentTypeNotSupportedError, RequestMalformedError } from '../../errors/index.js';
 
@@ -154,7 +155,9 @@ export function restHandler(options: RestHandlerOptions): RequestHandler {
       headers: req.headers,
       requestedVersion,
       tenant,
+      protocolBinding: 'HTTP+JSON',
     });
+    context.setProtocolBindingIfAbsent('HTTP+JSON');
     const agentCard = await restTransportHandler.getAgentCard();
     validateVersion(context.requestedVersion, agentCard, 'HTTP+JSON');
     return context;
@@ -411,7 +414,8 @@ export function restHandler(options: RestHandlerOptions): RequestHandler {
     const result = await restTransportHandler.cancelTask(
       req.params.taskId,
       context,
-      (req.query.tenant as string) || ''
+      (req.query.tenant as string) || '',
+      CancelTaskRequest.fromJSON(req.body ?? {}).metadata
     );
     sendResponse<Task>(res, HTTP_STATUS.OK, context, result, Task);
   });
@@ -423,8 +427,9 @@ export function restHandler(options: RestHandlerOptions): RequestHandler {
    *
    * @param req.params.taskId - Task identifier
    * @param req.query.historyLength - Optional number of history messages to include
+   * @param req.query.timelineLength - Optional number of timeline entries to include
    * @returns 200 OK with RestTask
-   * @returns 400 Bad Request if historyLength is invalid
+   * @returns 400 Bad Request if historyLength or timelineLength is invalid
    * @returns 404 Not Found if task doesn't exist
    */
   registerRoute('get', '/tasks/:taskId', async (req, res) => {
@@ -432,8 +437,7 @@ export function restHandler(options: RestHandlerOptions): RequestHandler {
     const result = await restTransportHandler.getTask(
       req.params.taskId as string,
       context,
-      req.query.historyLength,
-      (req.query.tenant as string) || ''
+      req.query
     );
     sendResponse<Task>(res, HTTP_STATUS.OK, context, result, Task);
   });
@@ -470,7 +474,10 @@ export function restHandler(options: RestHandlerOptions): RequestHandler {
    */
   registerRoute('post', '/tasks/:taskId/pushNotificationConfigs', async (req, res) => {
     const context = await buildContext(req);
-    const params = TaskPushNotificationConfig.fromJSON(req.body ?? {});
+    const params = TaskPushNotificationConfig.fromJSON({
+      ...(req.body ?? {}),
+      taskId: req.params.taskId,
+    });
     const result = await restTransportHandler.createTaskPushNotificationConfig(params, context);
     sendResponse<TaskPushNotificationConfig>(
       res,
@@ -494,8 +501,8 @@ export function restHandler(options: RestHandlerOptions): RequestHandler {
     const context = await buildContext(req);
     const result = await restTransportHandler.listTaskPushNotificationConfigs(
       req.params.taskId as string,
-      context,
-      (req.query.tenant as string) || ''
+      req.query,
+      context
     );
     sendResponse<ListTaskPushNotificationConfigsResponse>(
       res,
