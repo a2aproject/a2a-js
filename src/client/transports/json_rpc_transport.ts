@@ -9,7 +9,7 @@ import {
 } from '../../index.js';
 import { RequestOptions } from '../multitransport-client.js';
 import { parseSseStream } from '../../sse_utils.js';
-import { isLegacyVersion } from '../../version_utils.js';
+import { isLegacyVersion, negotiateVersion } from '../../version_utils.js';
 import { Transport, TransportFactory } from './transport.js';
 import {
   CancelTaskRequest,
@@ -26,26 +26,49 @@ import {
   StreamResponse,
   ListTasksRequest,
   ListTasksResponse,
-} from '../../types/pb/a2a.js';
+} from '../../types/index.js';
 import { JSON_CONTENT_TYPE } from '../../constants.js';
 import { LegacyJsonRpcTransport } from '../../compat/v0_3/client/index.js';
 import { pickMatchingInterface } from './pick_interface.js';
 
 const PROTOCOL_NAME: TransportProtocolName = 'JSONRPC';
 
+function assertJsonRpcResponseVersion(
+  response: unknown,
+  context: string
+): asserts response is Record<string, unknown> & { jsonrpc: '2.0' } {
+  if (
+    typeof response !== 'object' ||
+    response === null ||
+    !('jsonrpc' in response) ||
+    response.jsonrpc !== '2.0'
+  ) {
+    const received =
+      typeof response === 'object' && response !== null && 'jsonrpc' in response
+        ? JSON.stringify(response.jsonrpc)
+        : 'undefined';
+    throw new Error(
+      `Invalid JSON-RPC response for ${context}: expected 'jsonrpc' to be exactly '2.0', got ${received}.`
+    );
+  }
+}
+
 export interface JsonRpcTransportOptions {
   endpoint: string;
+  protocolVersion?: string;
   fetchImpl?: typeof fetch;
 }
 
 export class JsonRpcTransport implements Transport {
   private readonly customFetchImpl?: typeof fetch;
-  private readonly endpoint: string;
+  public readonly endpoint: string;
   private requestIdCounter: number = 1;
+  private readonly negotiatedVersion: string;
 
   constructor(options: JsonRpcTransportOptions) {
     this.endpoint = options.endpoint;
     this.customFetchImpl = options.fetchImpl;
+    this.negotiatedVersion = options.protocolVersion ?? A2A_PROTOCOL_VERSION;
   }
 
   get protocolName(): string {
@@ -53,7 +76,7 @@ export class JsonRpcTransport implements Transport {
   }
 
   get protocolVersion(): string {
-    return A2A_PROTOCOL_VERSION;
+    return this.negotiatedVersion;
   }
 
   async getExtendedAgentCard(
@@ -249,12 +272,13 @@ export class JsonRpcTransport implements Transport {
       }
     }
 
-    const json = await httpResponse.json();
-    if ('error' in json) {
-      throw mapJsonRpcErrorToSdkError(json as JSONRPCErrorResponse);
+    const json: unknown = await httpResponse.json();
+    assertJsonRpcResponseVersion(json, method);
+    const rpcResponse = json as unknown as JSONRPCResponse<TResponsePayload>;
+    if ('error' in rpcResponse) {
+      throw mapJsonRpcErrorToSdkError(rpcResponse);
     }
 
-    const rpcResponse = json as JSONRPCSuccessResponse<TResponsePayload>;
     if (rpcResponse.id !== requestId) {
       throw new Error(
         `JSON-RPC response ID mismatch for method ${method}. Expected ${requestId}, got ${rpcResponse.id}.`
@@ -345,15 +369,17 @@ export class JsonRpcTransport implements Transport {
       throw new Error('Attempted to process empty SSE event data.');
     }
 
-    let a2aStreamResponse: JSONRPCResponse<StreamResponse>;
+    let parsedResponse: unknown;
     try {
-      a2aStreamResponse = JSON.parse(jsonData) as JSONRPCResponse<StreamResponse>;
+      parsedResponse = JSON.parse(jsonData);
     } catch (e) {
       throw new Error(
         `Failed to parse SSE event data: "${jsonData.substring(0, 100)}...". Original error: ${(e instanceof Error && e.message) || 'Unknown error'}`,
         { cause: e }
       );
     }
+    assertJsonRpcResponseVersion(parsedResponse, 'SSE event');
+    const a2aStreamResponse = parsedResponse as unknown as JSONRPCResponse<StreamResponse>;
 
     if (a2aStreamResponse.id !== originalRequestId) {
       throw new Error(
@@ -362,11 +388,7 @@ export class JsonRpcTransport implements Transport {
     }
 
     if ('error' in a2aStreamResponse) {
-      const err = a2aStreamResponse.error;
-      throw new Error(
-        `SSE event contained an error: ${err.message} (Code: ${err.code}) Data: ${JSON.stringify(err.data || {})}`,
-        { cause: mapJsonRpcErrorToSdkError(a2aStreamResponse) }
-      );
+      throw mapJsonRpcErrorToSdkError(a2aStreamResponse);
     }
 
     if (!('result' in a2aStreamResponse) || typeof a2aStreamResponse.result === 'undefined') {
@@ -403,17 +425,16 @@ export class JsonRpcTransportFactory implements TransportFactory {
   }
 
   async create(url: string, agentCard: AgentCard): Promise<Transport> {
-    if (this.options?.legacyCompat?.enabled) {
-      const iface = pickMatchingInterface(agentCard, PROTOCOL_NAME, url);
-      if (iface && isLegacyVersion(iface.protocolVersion)) {
-        return new LegacyJsonRpcTransport({
-          endpoint: url,
-          fetchImpl: this.options?.fetchImpl,
-        });
-      }
+    const iface = pickMatchingInterface(agentCard, PROTOCOL_NAME, url);
+    if (this.options?.legacyCompat?.enabled && iface && isLegacyVersion(iface.protocolVersion)) {
+      return new LegacyJsonRpcTransport({
+        endpoint: url,
+        fetchImpl: this.options?.fetchImpl,
+      });
     }
     return new JsonRpcTransport({
       endpoint: url,
+      protocolVersion: iface && negotiateVersion(iface.protocolVersion),
       fetchImpl: this.options?.fetchImpl,
     });
   }

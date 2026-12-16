@@ -27,7 +27,7 @@ import {
   ListTaskPushNotificationConfigsResponse,
   TaskState,
   TaskPushNotificationConfig,
-} from '../../../src/types/pb/a2a.js';
+} from '../../../src/types/index.js';
 
 describe('RestTransport', () => {
   let transport: RestTransport;
@@ -73,6 +73,14 @@ describe('RestTransport', () => {
 
       const [url] = mockFetch.mock.calls[0];
       expect(url).to.equal('https://example.com/a2a/rest/message:send');
+    });
+
+    it('should expose the endpoint without trailing slashes', () => {
+      const trailingSlashTransport = new RestTransport({
+        endpoint: 'https://example.com/a2a/rest/',
+        fetchImpl: mockFetch,
+      });
+      expect(trailingSlashTransport.endpoint).to.equal('https://example.com/a2a/rest');
     });
   });
 
@@ -170,20 +178,27 @@ describe('RestTransport', () => {
       expect(url).to.equal(`${endpoint}/tenant1/tasks/${taskId}?historyLength=0`);
     });
 
-    it('should pass historyLength as query parameter', async () => {
+    it('should pass historyLength and timelineLength as query parameters', async () => {
       const taskId = 'task-123';
       const historyLength = 10;
       const mockTask = createMockProtoTask(taskId);
 
       mockFetch.mockResolvedValue(createRestResponse(mockTask));
 
-      const result = await transport.getTask({ id: taskId, tenant: '', historyLength });
+      const result = await transport.getTask({
+        id: taskId,
+        tenant: '',
+        historyLength,
+        timelineLength: 0,
+      });
 
       expect(result).to.deep.equal(createMockTask(taskId));
       expect(mockFetch).toHaveBeenCalledTimes(1);
 
       const [url, options] = mockFetch.mock.calls[0];
-      expect(url).to.equal(`${endpoint}/tasks/${taskId}?historyLength=${historyLength}`);
+      expect(url).to.equal(
+        `${endpoint}/tasks/${taskId}?historyLength=${historyLength}&timelineLength=0`
+      );
       expect(options?.method).to.equal('GET');
     });
 
@@ -197,6 +212,17 @@ describe('RestTransport', () => {
   });
 
   describe('cancelTask', () => {
+    it('should preserve cancellation metadata in the request body', async () => {
+      const metadata = { reason: 'user_requested', audit: { id: 'cancel-001' } };
+      mockFetch.mockResolvedValue(createRestResponse(createMockProtoTask('task-1')));
+
+      await transport.cancelTask({ id: 'task-1', tenant: 'tenant1', metadata });
+
+      const [url, options] = mockFetch.mock.calls[0];
+      expect(url).toBe(`${endpoint}/tenant1/tasks/task-1:cancel`);
+      expect(JSON.parse(options?.body as string).metadata).toEqual(metadata);
+    });
+
     it('should cancel task successfully', async () => {
       const taskId = 'task-123';
       const mockTask = createMockProtoTask(taskId, TaskState.TASK_STATE_CANCELED);
@@ -257,6 +283,23 @@ describe('RestTransport', () => {
 
       const [url] = mockFetch.mock.calls[0];
       expect(url).to.equal(`${endpoint}/tenant1/tasks`);
+    });
+
+    it('should pass timelineLength as query parameter', async () => {
+      const mockResponse = { tasks: [] as any[], nextPageToken: '', pageSize: 0, totalSize: 0 };
+      mockFetch.mockResolvedValue(createRestResponse(mockResponse));
+
+      await transport.listTasks({
+        tenant: '',
+        contextId: '',
+        status: TaskState.TASK_STATE_UNSPECIFIED,
+        pageToken: '',
+        statusTimestampAfter: '',
+        timelineLength: 0,
+      });
+
+      const [url] = mockFetch.mock.calls[0];
+      expect(url).to.equal(`${endpoint}/tasks?timelineLength=0`);
     });
   });
 
@@ -446,6 +489,26 @@ describe('RestTransport', () => {
         const [url, options] = mockFetch.mock.calls[0];
         expect(url).to.equal(`${endpoint}/tasks/${taskId}/pushNotificationConfigs`);
         expect(options?.method).to.equal('GET');
+      });
+
+      it('sends pageSize and pageToken as query parameters when specified', async () => {
+        mockFetch.mockResolvedValue(
+          createRestResponse(
+            ListTaskPushNotificationConfigsResponse.toJSON({ configs: [], nextPageToken: '' })
+          )
+        );
+
+        await transport.listTaskPushNotificationConfig({
+          taskId,
+          tenant: '',
+          pageSize: 7,
+          pageToken: 'cursor-abc',
+        });
+
+        const [url] = mockFetch.mock.calls[0];
+        expect(url).to.equal(
+          `${endpoint}/tasks/${taskId}/pushNotificationConfigs?pageSize=7&pageToken=cursor-abc`
+        );
       });
     });
 

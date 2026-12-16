@@ -2,6 +2,7 @@ import { describe, it, beforeEach, afterEach, assert, expect, vi, type Mock } fr
 
 import { AgentExecutor } from '../../src/server/agent_execution/agent_executor.js';
 import {
+  ContentTypeNotSupportedError,
   TaskNotFoundError,
   PushNotificationNotSupportedError,
   UnsupportedOperationError,
@@ -38,7 +39,7 @@ import {
   SendMessageConfiguration,
   ListTasksRequest,
   StreamResponse,
-} from '../../src/types/pb/a2a.js';
+} from '../../src/types/index.js';
 import {
   DefaultExecutionEventBusManager,
   ExecutionEventBusManager,
@@ -55,6 +56,7 @@ import { MockPushNotificationSender } from './mocks/push_notification_sender.moc
 import { ServerCallContext } from '../../src/server/context.js';
 import { MockTaskStore } from './mocks/task_store.mock.js';
 import { TERMINAL_STATE_LIST } from '../../src/server/utils.js';
+import { withTaskWriteLock } from '../../src/server/result_manager.js';
 import { A2A_PROTOCOL_VERSION } from '../../src/constants.js';
 
 describe('DefaultRequestHandler as A2ARequestHandler', () => {
@@ -310,7 +312,11 @@ describe('DefaultRequestHandler as A2ARequestHandler', () => {
     assert.isDefined(taskResult.artifacts, 'Task result should have artifacts');
     assert.isArray(taskResult.artifacts);
     assert.lengthOf(taskResult.artifacts!, 1);
-    assert.deepEqual(taskResult.artifacts![0], testArtifact);
+    assert.deepEqual(taskResult.artifacts![0], {
+      ...testArtifact,
+      startGeneration: 3,
+      endGeneration: 3,
+    });
   });
 
   it('sendMessage: should handle agent execution failure for blocking calls', async () => {
@@ -409,6 +415,10 @@ describe('DefaultRequestHandler as A2ARequestHandler', () => {
       TaskState.TASK_STATE_SUBMITTED,
       'Should return immediately with TaskState.TASK_STATE_SUBMITTED state'
     );
+    assert.equal(taskResult.generation, 1, 'The stored generation, not the executor event');
+    expect(taskResult.timeline?.map((entry) => [entry.entry?.$case, entry.generation])).toEqual([
+      ['message', 1],
+    ]);
 
     // The background processing should not have completed yet
     expect(saveSpy).toHaveBeenCalledTimes(1);
@@ -567,6 +577,43 @@ describe('DefaultRequestHandler as A2ARequestHandler', () => {
     );
   });
 
+  it('sendMessage: appends a follow-up message under the task write lock (§3.2.7)', async () => {
+    const task = { ...createTestTask('task-locked'), generation: 4 };
+    await mockTaskStore.save(task, serverCallContext);
+    const loadSpy = vi.spyOn(mockTaskStore, 'load');
+    (mockAgentExecutor as MockAgentExecutor).execute.mockImplementation(async (_ctx, bus) => {
+      bus.finished();
+    });
+
+    // A drain holding the lock, as a ResultManager save in flight would.
+    let release!: () => void;
+    const held = withTaskWriteLock(
+      serverCallContext,
+      task.id,
+      () => new Promise<void>((resolve) => (release = resolve))
+    );
+    const followUp = handler.sendMessage(
+      {
+        message: {
+          ...createTestMessage('msg-follow', 'more'),
+          taskId: task.id,
+          contextId: task.contextId,
+        },
+        tenant: '',
+        configuration: undefined,
+        metadata: {},
+      },
+      serverCallContext
+    );
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(loadSpy).not.toHaveBeenCalled();
+
+    release();
+    await held;
+    await followUp.catch(() => {});
+    expect((await mockTaskStore.load(task.id, serverCallContext))!.generation).toBe(5);
+  });
+
   it('sendMessage: should return second task with full history if message is sent to an existing, non-terminal task', async () => {
     const contextId = 'ctx-history-abc';
 
@@ -677,7 +724,9 @@ describe('DefaultRequestHandler as A2ARequestHandler', () => {
       metadata: {},
     };
 
+    let turn2ContextTimeline: Task['timeline'];
     (mockAgentExecutor as MockAgentExecutor).execute.mockImplementation(async (ctx, bus) => {
+      turn2ContextTimeline = structuredClone(ctx.task?.timeline);
       // Publish a status update with working state
       bus.publish(
         AgentEvent.statusUpdate({
@@ -765,6 +814,57 @@ describe('DefaultRequestHandler as A2ARequestHandler', () => {
     const secondTask = secondResult as Task;
     assert.equal(secondTask.id, taskId, 'Should be the same task');
     assert.equal(secondTask.status.state, TaskState.TASK_STATE_COMPLETED);
+
+    // Turn 1: task, working, input-required. Turn 2: the appended message,
+    // two status updates, an artifact and the completion, one generation each.
+    assert.equal(firstTask.generation, 3);
+    assert.equal(secondTask.generation, 8);
+    const fetched = await handler.getTask({ id: firstTask.id, tenant: '' }, serverCallContext);
+    assert.equal(fetched.generation, 8);
+    expect(turn2ContextTimeline?.map((entry) => [entry.entry?.$case, entry.generation])).toEqual([
+      ['message', 1],
+      ['status', 2],
+      ['status', 3],
+      ['message', 4],
+    ]);
+    // Generation 7 is the artifact update, so timeline jumps 6 -> 8 as §3.2.8 specifies.
+    expect(fetched.timeline?.map((entry) => [entry.entry?.$case, entry.generation])).toEqual([
+      ['message', 1],
+      ['status', 2],
+      ['status', 3],
+      ['message', 4],
+      ['status', 5],
+      ['status', 6],
+      ['status', 8],
+    ]);
+    expect(fetched.artifacts?.[0].startGeneration).toBe(7);
+    expect(fetched.artifacts?.[0].endGeneration).toBe(7);
+
+    // timelineLength trims timeline independently of historyLength (§3.2.4).
+    const trimmed = await handler.getTask(
+      { id: firstTask.id, tenant: '', timelineLength: 2, historyLength: 0 },
+      serverCallContext
+    );
+    expect(trimmed.timeline?.map((entry) => entry.generation)).toEqual([6, 8]);
+    expect(trimmed.history).toEqual([]);
+    const omitted = await handler.getTask(
+      { id: firstTask.id, tenant: '', timelineLength: 0 },
+      serverCallContext
+    );
+    expect(omitted.timeline).toBeUndefined();
+    expect(omitted.history?.length).toBeGreaterThan(0);
+    const listed = await handler.listTasks(
+      {
+        tenant: '',
+        contextId: '',
+        status: TaskState.TASK_STATE_UNSPECIFIED,
+        pageToken: '',
+        statusTimestampAfter: undefined,
+        timelineLength: 1,
+      },
+      serverCallContext
+    );
+    expect(listed.tasks[0].timeline?.map((entry) => entry.generation)).toEqual([8]);
 
     // Check the history
     assert.isDefined(secondTask.history, 'Second task should have history');
@@ -2058,6 +2158,134 @@ describe('DefaultRequestHandler as A2ARequestHandler', () => {
     }
   });
 
+  it('sendMessage and sendMessageStream apply and validate timelineLength (§3.2.4)', async () => {
+    const sendParams = (
+      id: string,
+      timelineLength: number,
+      extra?: Partial<SendMessageRequest>
+    ): SendMessageRequest => ({
+      message: createTestMessage(id, 'hello'),
+      tenant: '',
+      configuration: {
+        acceptedOutputModes: [],
+        taskPushNotificationConfig: undefined,
+        returnImmediately: false,
+        timelineLength,
+      },
+      metadata: {},
+      ...extra,
+    });
+
+    (mockAgentExecutor as MockAgentExecutor).execute.mockImplementation(fakeTaskExecute);
+
+    const saveSpy = vi.spyOn(mockTaskStore, 'save');
+    const unary = (await handler.sendMessage(sendParams('msg-tl-1', 1), serverCallContext)) as Task;
+    expect(unary.timeline?.map((entry) => entry.generation)).toEqual([3]);
+    // Trimming the returned task must not mutate the live task handed to TaskStore.save / plugins.
+    expect(saveSpy.mock.calls.at(-1)![0].timeline?.map((entry) => entry.generation)).toEqual([
+      1, 2, 3,
+    ]);
+
+    const streamEvents: StreamResponse[] = [];
+    for await (const event of handler.sendMessageStream(
+      sendParams('msg-tl-2', 0),
+      serverCallContext
+    )) {
+      streamEvents.push(event);
+    }
+    expect(streamEvents[0].payload?.$case).toBe('task');
+    if (streamEvents[0].payload?.$case === 'task') {
+      expect(streamEvents[0].payload.value.timeline).toBeUndefined();
+    }
+
+    const saved = createTestTask('task-bad-tl');
+    await mockTaskStore.save(saved, serverCallContext);
+    for (const badValue of [-1, Number.NaN, 1.5]) {
+      const msg = 'timelineLength must be a non-negative integer';
+      await expect(
+        handler.getTask({ id: saved.id, tenant: '', timelineLength: badValue }, serverCallContext)
+      ).rejects.toThrow(msg);
+      await expect(
+        handler.listTasks(
+          {
+            tenant: '',
+            contextId: '',
+            status: TaskState.TASK_STATE_UNSPECIFIED,
+            pageToken: '',
+            statusTimestampAfter: undefined,
+            timelineLength: badValue,
+          },
+          serverCallContext
+        )
+      ).rejects.toThrow(msg);
+      await expect(
+        handler.sendMessage(sendParams('msg-bad-tl', badValue), serverCallContext)
+      ).rejects.toThrow(msg);
+      await expect(
+        handler.sendMessageStream(sendParams('msg-bad-tl-s', badValue), serverCallContext).next()
+      ).rejects.toThrow(msg);
+    }
+  });
+
+  it('non-blocking follow-up with timelineLength: 0 does not trim the stored task', async () => {
+    const existing = {
+      ...createTestTask('task-nb-follow'),
+      generation: 1,
+      timeline: [
+        {
+          entry: { $case: 'message' as const, value: createTestMessage('m-0', 'init') },
+          generation: 1,
+        },
+      ],
+    };
+    await mockTaskStore.save(existing, serverCallContext);
+
+    let finishExecution!: () => void;
+    const executionDone = new Promise<void>((resolve) => {
+      finishExecution = resolve;
+    });
+    (mockAgentExecutor as MockAgentExecutor).execute.mockImplementation(async (ctx, bus) => {
+      const publishState = (state: TaskState) =>
+        bus.publish(
+          AgentEvent.statusUpdate({
+            taskId: ctx.taskId,
+            contextId: ctx.contextId,
+            status: { state, message: undefined, timestamp: undefined },
+            metadata: {},
+          })
+        );
+      publishState(TaskState.TASK_STATE_WORKING);
+      await executionDone;
+      publishState(TaskState.TASK_STATE_COMPLETED);
+      bus.finished();
+    });
+
+    const immediate = (await handler.sendMessage(
+      {
+        message: {
+          ...createTestMessage('m-1', 'follow'),
+          taskId: existing.id,
+          contextId: existing.contextId,
+        },
+        tenant: '',
+        configuration: {
+          acceptedOutputModes: [],
+          taskPushNotificationConfig: undefined,
+          returnImmediately: true,
+          timelineLength: 0,
+        },
+        metadata: {},
+      },
+      serverCallContext
+    )) as Task;
+    expect(immediate.timeline).toBeUndefined();
+
+    finishExecution();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const stored = await handler.getTask({ id: existing.id, tenant: '' }, serverCallContext);
+    expect(stored.timeline?.map((entry) => entry.generation)).toEqual([1, 2, 3, 4]);
+  });
+
   it('listTasks: should return tasks from the store', async () => {
     const fakeTask1: Task = {
       id: 'task-list-1',
@@ -2768,6 +2996,32 @@ describe('DefaultRequestHandler as A2ARequestHandler', () => {
     expect(result.nextPageToken).to.equal('');
   });
 
+  const expectedPushSnapshots = (expectedTask: Task): Task[] => {
+    const status = (state: TaskState): NonNullable<Task['status']> => ({
+      state,
+      message: undefined,
+      timestamp: undefined,
+    });
+    const submitted = status(TaskState.TASK_STATE_SUBMITTED);
+    const working = status(TaskState.TASK_STATE_WORKING);
+    const timeline1 = [
+      { entry: { $case: 'message' as const, value: expectedTask.history![0] }, generation: 1 },
+    ];
+    const timeline2 = [
+      ...timeline1,
+      { entry: { $case: 'status' as const, value: working }, generation: 2 },
+    ];
+    const timeline3 = [
+      ...timeline2,
+      { entry: { $case: 'status' as const, value: expectedTask.status! }, generation: 3 },
+    ];
+    return [
+      { ...expectedTask, status: submitted, timeline: timeline1, generation: 1 },
+      { ...expectedTask, status: working, timeline: timeline2, generation: 2 },
+      { ...expectedTask, timeline: timeline3, generation: 3 },
+    ];
+  };
+
   it('forwards the current full Task to the sender alongside every update event', async () => {
     const mockPushNotificationStore = new InMemoryPushNotificationStore();
     const mockPushNotificationSender = new MockPushNotificationSender();
@@ -2825,27 +3079,11 @@ describe('DefaultRequestHandler as A2ARequestHandler', () => {
       3
     );
 
-    const firstCallTask = (mockPushNotificationSender as MockPushNotificationSender).send.mock
-      .calls[0][2] as Task;
-    assert.deepEqual(firstCallTask, {
-      ...expectedTask,
-      status: {
-        state: TaskState.TASK_STATE_SUBMITTED,
-        message: undefined,
-        timestamp: undefined,
-      },
-    });
-
-    const secondCallTask = (mockPushNotificationSender as MockPushNotificationSender).send.mock
-      .calls[1][2] as Task;
-    assert.deepEqual(secondCallTask, {
-      ...expectedTask,
-      status: { state: TaskState.TASK_STATE_WORKING, message: undefined, timestamp: undefined },
-    });
-
-    const thirdCallTask = (mockPushNotificationSender as MockPushNotificationSender).send.mock
-      .calls[2][2] as Task;
-    assert.deepEqual(thirdCallTask, expectedTask);
+    expect(
+      (mockPushNotificationSender as MockPushNotificationSender).send.mock.calls.map(
+        (call) => call[2]
+      )
+    ).toEqual(expectedPushSnapshots(expectedTask));
   });
 
   it('sendMessageStream: yields raw events to the client and forwards the current full Task to the sender', async () => {
@@ -2927,27 +3165,11 @@ describe('DefaultRequestHandler as A2ARequestHandler', () => {
       history: [params.message as Message],
     };
 
-    const firstCallTask = (mockPushNotificationSender as MockPushNotificationSender).send.mock
-      .calls[0][2] as Task;
-    assert.deepEqual(firstCallTask, {
-      ...expectedTask,
-      status: {
-        state: TaskState.TASK_STATE_SUBMITTED,
-        message: undefined,
-        timestamp: undefined,
-      },
-    });
-
-    const secondCallTask = (mockPushNotificationSender as MockPushNotificationSender).send.mock
-      .calls[1][2] as Task;
-    assert.deepEqual(secondCallTask, {
-      ...expectedTask,
-      status: { state: TaskState.TASK_STATE_WORKING, message: undefined, timestamp: undefined },
-    });
-
-    const thirdCallTask = (mockPushNotificationSender as MockPushNotificationSender).send.mock
-      .calls[2][2] as Task;
-    assert.deepEqual(thirdCallTask, expectedTask);
+    expect(
+      (mockPushNotificationSender as MockPushNotificationSender).send.mock.calls.map(
+        (call) => call[2]
+      )
+    ).toEqual(expectedPushSnapshots(expectedTask));
   });
 
   it('should send push notification when message event is received (§4.3.3)', async () => {
@@ -3790,6 +4012,70 @@ describe('DefaultRequestHandler as A2ARequestHandler', () => {
     expect((mockAgentExecutor as MockAgentExecutor).cancelTask).not.toHaveBeenCalled();
   });
 
+  for (const interruptedState of [
+    TaskState.TASK_STATE_INPUT_REQUIRED,
+    TaskState.TASK_STATE_AUTH_REQUIRED,
+  ]) {
+    it(`cancelTask: cancels a task paused in ${TaskState[interruptedState]} when no execute() is running`, async () => {
+      // The bus stays alive after execute() returns in an interrupted state.
+      // An executor whose cancelTask only flags the task for its execute()
+      // loop (as the SDK samples do) publishes nothing then, and cancelTask
+      // used to wait on the drain forever.
+      const flagged = new Set<string>();
+      const executor: AgentExecutor = {
+        cancelTask: async (taskId) => {
+          flagged.add(taskId);
+        },
+        execute: async (ctx, bus) => {
+          bus.publish(
+            AgentEvent.task({
+              id: ctx.taskId,
+              contextId: ctx.contextId,
+              status: { state: TaskState.TASK_STATE_WORKING, message: undefined, timestamp: '' },
+              artifacts: [],
+              history: [],
+              metadata: {},
+            } as Task)
+          );
+          bus.publish(
+            AgentEvent.statusUpdate({
+              taskId: ctx.taskId,
+              contextId: ctx.contextId,
+              status: { state: interruptedState, message: undefined, timestamp: '' },
+              metadata: {},
+            })
+          );
+        },
+      };
+      handler = new DefaultRequestHandler(
+        testAgentCard,
+        mockTaskStore,
+        executor,
+        executionEventBusManager
+      );
+
+      const paused = (await handler.sendMessage(
+        { message: createTestMessage('msg-paused', 'pause') } as SendMessageRequest,
+        serverCallContext
+      )) as Task;
+      assert.equal(paused.status.state, interruptedState);
+      assert.isDefined(executionEventBusManager.getByTaskId(paused.id, serverCallContext));
+
+      const outcome = await Promise.race([
+        handler.cancelTask({ id: paused.id, tenant: '', metadata: {} }, serverCallContext),
+        new Promise<'timed out'>((resolve) => setTimeout(() => resolve('timed out'), 1000)),
+      ]);
+
+      assert.notEqual(outcome, 'timed out', 'cancelTask never resolved');
+      assert.equal((outcome as Task).status.state, TaskState.TASK_STATE_CANCELED);
+      expect(flagged.has(paused.id)).toBe(true);
+      const stored = await mockTaskStore.load(paused.id, serverCallContext);
+      assert.equal(stored!.status.state, TaskState.TASK_STATE_CANCELED);
+      // The task is terminal now, so its bus is released.
+      assert.isUndefined(executionEventBusManager.getByTaskId(paused.id, serverCallContext));
+    });
+  }
+
   it('cancelTask: does not clobber a task a concurrent executor just completed', async () => {
     // Regression: cancel used load→check→mutate→save with no lock, so a
     // COMPLETED status written by a racing executor between the check and
@@ -4518,8 +4804,41 @@ describe('DefaultRequestHandler as A2ARequestHandler', () => {
       const context = new ServerCallContext();
 
       await expect(requiredExtHandler.sendMessage(params, context)).rejects.toThrow(
-        requiredExtensionUri
+        ExtensionSupportRequiredError
       );
+    });
+
+    it('should not persist a follow-up that is rejected for a missing required extension', async () => {
+      const existing = createTestTask('task-ext-followup');
+      const saveSpy = vi.spyOn(mockTaskStore, 'save');
+      await mockTaskStore.save(existing, new ServerCallContext());
+      saveSpy.mockClear();
+
+      const params: SendMessageRequest = {
+        tenant: '',
+        metadata: {},
+        message: {
+          messageId: 'msg-ext-followup',
+          role: Role.ROLE_USER,
+          parts: [
+            {
+              content: { $case: 'text', value: 'follow-up' },
+              filename: '',
+              mediaType: 'text/plain',
+              metadata: undefined,
+            },
+          ],
+          contextId: existing.contextId,
+          taskId: existing.id,
+          extensions: [],
+          metadata: {},
+        },
+      } as SendMessageRequest;
+
+      await expect(requiredExtHandler.sendMessage(params, new ServerCallContext())).rejects.toThrow(
+        ExtensionSupportRequiredError
+      );
+      expect(saveSpy).not.toHaveBeenCalled();
     });
 
     it('should accept requests that declare the required extension', async () => {
@@ -4841,6 +5160,237 @@ describe('DefaultRequestHandler as A2ARequestHandler', () => {
 
       const result = await handler.sendMessage(params, serverCallContext);
       expect(result).toBeDefined();
+    });
+  });
+
+  describe('defaultInputModes validation (§3.1.1)', () => {
+    const unsupportedMediaType = 'application/x-unsupported-type-12345';
+
+    /** A one-part message; `mediaType: ''` is a part that declares none. */
+    const messageWithMediaType = (mediaType: string): SendMessageRequest =>
+      ({
+        tenant: '',
+        metadata: {},
+        message: {
+          messageId: `msg-input-mode-${mediaType || 'none'}`,
+          role: Role.ROLE_USER,
+          parts: [
+            {
+              content: { $case: 'text', value: 'test' },
+              filename: '',
+              mediaType,
+              metadata: undefined,
+            },
+          ],
+          contextId: '',
+          taskId: '',
+          extensions: [],
+          metadata: {},
+        },
+      }) as SendMessageRequest;
+
+    beforeEach(() => {
+      (mockAgentExecutor as MockAgentExecutor).execute.mockImplementation(async (ctx, bus) => {
+        bus.publish(
+          AgentEvent.message({
+            messageId: 'msg-input-mode-reply',
+            role: Role.ROLE_AGENT,
+            parts: [],
+            contextId: ctx.contextId,
+            taskId: ctx.taskId,
+            extensions: [],
+            metadata: {},
+            referenceTaskIds: [],
+          })
+        );
+        bus.finished();
+      });
+    });
+
+    const handlerWithValidation = (): DefaultRequestHandler =>
+      new DefaultRequestHandler(
+        testAgentCard,
+        mockTaskStore,
+        mockAgentExecutor,
+        new DefaultExecutionEventBusManager(),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { validateInputModes: true }
+      );
+
+    it('rejects a media type the card does not advertise', async () => {
+      await expect(
+        handlerWithValidation().sendMessage(messageWithMediaType(unsupportedMediaType), {
+          ...serverCallContext,
+        } as ServerCallContext)
+      ).rejects.toThrow(ContentTypeNotSupportedError);
+    });
+
+    it('accepts a media type the card advertises', async () => {
+      const result = await handlerWithValidation().sendMessage(
+        messageWithMediaType('text/plain'),
+        serverCallContext
+      );
+      expect(result).toBeDefined();
+    });
+
+    it('accepts a part that declares no media type', async () => {
+      const result = await handlerWithValidation().sendMessage(
+        messageWithMediaType(''),
+        serverCallContext
+      );
+      expect(result).toBeDefined();
+    });
+
+    it('rejects on the streaming path as well', async () => {
+      const generator = handlerWithValidation().sendMessageStream(
+        messageWithMediaType(unsupportedMediaType),
+        { ...serverCallContext } as ServerCallContext
+      );
+      await expect(generator.next()).rejects.toThrow(ContentTypeNotSupportedError);
+    });
+
+    it('accepts any media type when the card declares no input modes', async () => {
+      const handlerWithoutModes = new DefaultRequestHandler(
+        { ...testAgentCard, defaultInputModes: [] },
+        mockTaskStore,
+        mockAgentExecutor,
+        new DefaultExecutionEventBusManager(),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { validateInputModes: true }
+      );
+
+      const result = await handlerWithoutModes.sendMessage(
+        messageWithMediaType(unsupportedMediaType),
+        serverCallContext
+      );
+      expect(result).toBeDefined();
+    });
+
+    it('accepts an unadvertised media type when validation is not enabled', async () => {
+      const result = await handler.sendMessage(
+        messageWithMediaType(unsupportedMediaType),
+        serverCallContext
+      );
+      expect(result).toBeDefined();
+    });
+  });
+
+  describe('client-supplied ids that the database stores cannot hold (#828)', () => {
+    // The database migrations declare context_id and config_id as varchar(36).
+    const longId = 'x'.repeat(37);
+    const maxId = 'x'.repeat(36);
+
+    const messageWith = (contextId: string, taskId = ''): Message => ({
+      ...createTestMessage('msg-long-id', 'hello'),
+      contextId,
+      taskId,
+    });
+
+    const pushConfigWith = (id: string): TaskPushNotificationConfig => ({
+      tenant: '',
+      taskId: '',
+      id,
+      url: 'https://example.com/notify',
+      token: '',
+      authentication: undefined,
+    });
+
+    const saveWorkingTask = async (id: string) => {
+      await mockTaskStore.save(
+        {
+          id,
+          contextId: 'ctx-existing',
+          status: { state: TaskState.TASK_STATE_WORKING, message: undefined, timestamp: undefined },
+          artifacts: [],
+          history: [],
+          metadata: {},
+        },
+        serverCallContext
+      );
+    };
+
+    it('sendMessage rejects a contextId over 36 characters before running the executor', async () => {
+      (mockAgentExecutor as MockAgentExecutor).execute.mockImplementation(fakeTaskExecute);
+
+      await expect(
+        handler.sendMessage(
+          { tenant: '', message: messageWith(longId), configuration: undefined, metadata: {} },
+          serverCallContext
+        )
+      ).rejects.toThrow(RequestMalformedError);
+      expect((mockAgentExecutor as MockAgentExecutor).execute).not.toHaveBeenCalled();
+    });
+
+    it('sendMessage accepts a contextId of exactly 36 characters', async () => {
+      (mockAgentExecutor as MockAgentExecutor).execute.mockImplementation(fakeTaskExecute);
+
+      const result = (await handler.sendMessage(
+        { tenant: '', message: messageWith(maxId), configuration: undefined, metadata: {} },
+        serverCallContext
+      )) as Task;
+
+      expect(result.contextId).toBe(maxId);
+    });
+
+    it('sendMessageStream rejects a contextId over 36 characters', async () => {
+      (mockAgentExecutor as MockAgentExecutor).execute.mockImplementation(fakeTaskExecute);
+
+      const stream = handler.sendMessageStream(
+        { tenant: '', message: messageWith(longId), configuration: undefined, metadata: {} },
+        serverCallContext
+      );
+
+      await expect(stream.next()).rejects.toThrow(RequestMalformedError);
+      expect((mockAgentExecutor as MockAgentExecutor).execute).not.toHaveBeenCalled();
+    });
+
+    it('createTaskPushNotificationConfig rejects a config id over 36 characters and saves nothing', async () => {
+      const taskId = 'task-long-config-id';
+      await saveWorkingTask(taskId);
+
+      await expect(
+        handler.createTaskPushNotificationConfig(
+          { ...pushConfigWith(longId), taskId },
+          serverCallContext
+        )
+      ).rejects.toThrow(RequestMalformedError);
+
+      const listed = await handler.listTaskPushNotificationConfigs(
+        { tenant: '', taskId, pageSize: 0, pageToken: '' },
+        serverCallContext
+      );
+      expect(listed.configs).toEqual([]);
+    });
+
+    it('sendMessage rejects an inline push config id over 36 characters before touching the task', async () => {
+      const taskId = 'task-long-inline-config-id';
+      await saveWorkingTask(taskId);
+
+      await expect(
+        handler.sendMessage(
+          {
+            tenant: '',
+            message: messageWith('ctx-existing', taskId),
+            configuration: {
+              acceptedOutputModes: [],
+              taskPushNotificationConfig: pushConfigWith(longId),
+              returnImmediately: false,
+            },
+            metadata: {},
+          },
+          serverCallContext
+        )
+      ).rejects.toThrow(RequestMalformedError);
+
+      const stored = await mockTaskStore.load(taskId, serverCallContext);
+      expect(stored?.history).toEqual([]);
+      expect((mockAgentExecutor as MockAgentExecutor).execute).not.toHaveBeenCalled();
     });
   });
 });
