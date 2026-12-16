@@ -1,8 +1,11 @@
 import { describe, it, expect } from 'vitest';
 import {
+  Artifact,
   GetTaskRequest,
+  Message,
   Part,
   SendMessageRequest,
+  SendMessageResponse,
   StreamRequest,
   StreamResponse,
   Task,
@@ -88,10 +91,53 @@ describe('proto3 JSON conformance', () => {
       expect(out).toHaveProperty('data', null);
     });
 
-    // More than one member of a oneof is malformed input. Right now whichever
-    // arm survives depends on the order of the generated fromJSON body.
-    it.fails('rejects more than one content arm', () => {
-      expect(() => Part.fromJSON({ text: 'hello', url: 'https://example.com/x' })).toThrow();
+    // More than one member of a oneof is malformed input.
+    it('rejects more than one content arm', () => {
+      expect(() => Part.fromJSON({ text: 'hello', url: 'https://example.com/x' })).toThrow(
+        /Message type "lf\.a2a\.v1\.Part" should not have multiple "content" oneof fields: text, url/
+      );
+      expect(() => Part.fromJSON({ text: 'hello', raw: '+/8=', data: { a: 1 } })).toThrow(
+        /Message type "lf\.a2a\.v1\.Part" should not have multiple "content" oneof fields: text, raw, data/
+      );
+      expect(() =>
+        Part.fromJSON({ text: 'hello', raw: '+/8=', url: 'https://example.com/x', data: 123 })
+      ).toThrow(
+        /Message type "lf\.a2a\.v1\.Part" should not have multiple "content" oneof fields: text, raw, url, data/
+      );
+      expect(() => Part.fromJSON({ text: '', url: '' })).toThrow(
+        /Message type "lf\.a2a\.v1\.Part" should not have multiple "content" oneof fields: text, url/
+      );
+
+      // Nested parts in Message, Artifact, Task, and SendMessageResponse also reject multi-arm parts.
+      expect(() =>
+        Message.fromJSON({
+          messageId: 'm1',
+          parts: [{ text: 'hello', url: 'https://example.com' }],
+        })
+      ).toThrow(/should not have multiple "content" oneof fields/);
+      expect(() =>
+        Artifact.fromJSON({
+          artifactId: 'a1',
+          parts: [{ text: 'hello', url: 'https://example.com' }],
+        })
+      ).toThrow(/should not have multiple "content" oneof fields/);
+      expect(() =>
+        Task.fromJSON({
+          id: 't1',
+          history: [{ messageId: 'm1', parts: [{ text: 'hello', url: 'https://example.com' }] }],
+        })
+      ).toThrow(/should not have multiple "content" oneof fields/);
+      expect(() =>
+        SendMessageResponse.fromJSON({
+          message: { messageId: 'm1', parts: [{ text: 'hello', url: 'https://example.com' }] },
+        })
+      ).toThrow(/should not have multiple "content" oneof fields/);
+
+      // Unset / null non-Value siblings are still accepted.
+      expect(Part.toJSON(Part.fromJSON({ text: 'hello', url: null }))).toEqual({ text: 'hello' });
+      expect(Part.toJSON(Part.fromJSON({ text: 'hello', url: undefined }))).toEqual({
+        text: 'hello',
+      });
     });
   });
 

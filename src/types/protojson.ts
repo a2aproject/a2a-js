@@ -306,6 +306,16 @@ export const TaskStatus: MessageFns<TaskStatus> = {
 
 export const Part: MessageFns<Part> = {
   fromJSON(object: JsonInput): Part {
+    const contentArms: string[] = [];
+    if (isSet(object.text)) contentArms.push('text');
+    if (isSet(object.raw)) contentArms.push('raw');
+    if (isSet(object.url)) contentArms.push('url');
+    if (isSet(object.data)) contentArms.push('data');
+    if (contentArms.length > 1) {
+      throw new Error(
+        `Message type "lf.a2a.v1.Part" should not have multiple "content" oneof fields: ${contentArms.join(', ')}`
+      );
+    }
     return {
       content: isSet(object.text)
         ? { $case: 'text', value: globalThis.String(object.text) }
