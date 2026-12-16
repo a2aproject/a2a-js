@@ -764,16 +764,13 @@ describe('shared persistence drain', () => {
 
     const sending = handler.sendMessage(makeParams('flag-cancel-1'), serverContext);
     await inputSaving.promise;
-    const canceling = cancel(handler, executor);
+    const canceling = cancel(handler, executor).catch((cancelError: Error) => cancelError);
     await vi.waitFor(() => expect(executor.cancelCalls).toBe(1));
     saveGate.resolve();
     await sending;
     finishTurn.resolve();
 
-    const outcome = await settlesWithin(
-      canceling.catch((cancelError: Error) => cancelError),
-      2_000
-    );
+    const outcome = await settlesWithin(canceling, 2_000);
     expect(outcome).not.toBe('pending');
     // Nothing was canceled: the task stays at INPUT_REQUIRED.
     expect((outcome as Error).message).toContain('Task not cancelable');
@@ -838,16 +835,13 @@ describe('shared persistence drain', () => {
     await stream.next();
     const streamFails = expect(stream.next()).rejects.toThrow('INPUT_REQUIRED save failed');
     await inputSaving.promise;
-    const canceling = cancel(handler, executor);
+    const canceling = cancel(handler, executor).catch((cancelError: Error) => cancelError);
     await vi.waitFor(() => expect(executor.cancelCalls).toBe(1));
     saveGate.resolve();
     await streamFails;
     finishTurn.resolve();
 
-    const outcome = await settlesWithin(
-      canceling.catch((cancelError: Error) => cancelError),
-      2_000
-    );
+    const outcome = await settlesWithin(canceling, 2_000);
     expect(outcome).not.toBe('pending');
     expect((outcome as Error).message).toBe('INPUT_REQUIRED save failed');
   });
