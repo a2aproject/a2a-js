@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { toCompatPart, toCorePart } from '../../../../src/compat/v0_3/translate/parts.js';
 import { A2AError } from '../../../../src/compat/v0_3/server/error.js';
 import type { Part as V1Part } from '../../../../src/types/pb/a2a.js';
@@ -308,6 +308,23 @@ describe('parts', () => {
   });
 
   describe('round-tripping', () => {
+    it('round-trips object and wrapped data parts without a global Buffer', () => {
+      vi.stubGlobal('Buffer', undefined);
+      try {
+        for (const value of [{ count: 0 }, false]) {
+          const part: V1Part = {
+            content: { $case: 'data', value },
+            metadata: undefined,
+            filename: '',
+            mediaType: '',
+          };
+          expect(toCorePart(toCompatPart(part))).toEqual(part);
+        }
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+
     it('round-trips a text part', () => {
       const compat: legacy.Part = { kind: 'text', text: 'hello', metadata: { k: 'v' } };
       expect(toCompatPart(toCorePart(compat))).toEqual(compat);
