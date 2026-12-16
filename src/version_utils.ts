@@ -76,6 +76,16 @@ export function supportsVersion(declared: string, requested: string): boolean {
 }
 
 /**
+ * Returns `true` when a peer at `version` is sent `TaskMessageUpdateEvent`,
+ * which exists from A2A 1.1. Empty and unparseable versions return `false`.
+ */
+export function acceptsMessageUpdates(version: string | null | undefined): boolean {
+  const parsed = parseVersion(version);
+  const first = parseVersion(ProtocolVersion.V1_1);
+  return parsed !== undefined && first !== undefined && compareVersions(parsed, first) >= 0;
+}
+
+/**
  * Returns the `Major.Minor` version a v1+ client supporting up to `client`
  * should request from an interface declaring `declared`: the lower of the two
  * within the same major, or `undefined` when they cannot interoperate (pre-1.0
