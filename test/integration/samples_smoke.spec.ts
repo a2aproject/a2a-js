@@ -141,6 +141,55 @@ describe('samples smoke: multi-transport-agent + cli', () => {
 });
 
 describe('samples smoke: cli service parameters', () => {
+  it('resumes an interrupted task but keeps only the context after a terminal snapshot', async () => {
+    const messages: { taskId?: string; contextId?: string }[] = [];
+    const server = http.createServer(async (req, res) => {
+      if (req.method === 'GET') {
+        res.setHeader('content-type', 'application/json');
+        res.end(
+          JSON.stringify({
+            name: 'Turn Probe',
+            capabilities: { streaming: true },
+            supportedInterfaces: [
+              { url: `http://${req.headers.host}`, protocolBinding: 'JSONRPC' },
+            ],
+          })
+        );
+        return;
+      }
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      const { id, params } = JSON.parse(body);
+      messages.push(params.message);
+      const state = messages.length === 1 ? 'TASK_STATE_INPUT_REQUIRED' : 'TASK_STATE_COMPLETED';
+      const task = { id: 'review', contextId: 'draft', status: { state } };
+      res.setHeader('content-type', 'text/event-stream');
+      res.end(`data: ${JSON.stringify({ jsonrpc: '2.0', id, result: { task } })}\n\n`);
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const { port } = server.address() as net.AddressInfo;
+    const cli = runSample(CLI_SCRIPT, [`http://127.0.0.1:${port}`], {});
+    let output = '';
+    cli.stdout?.on('data', (chunk) => {
+      output += chunk;
+    });
+    try {
+      await waitFor(() => output.includes('Connected via'), 'CLI connection', cli);
+      for (const line of ['Review my draft', 'Version two', 'Start another review']) {
+        output = '';
+        cli.stdin?.write(line + '\n');
+        await waitFor(() => output.includes('Task Stream Event'), line, cli);
+      }
+      expect(messages[1]).toMatchObject({ taskId: 'review', contextId: 'draft' });
+      expect(messages[2]?.contextId).toBe('draft');
+      expect(messages[2]?.taskId).toBeFalsy();
+    } finally {
+      cli.kill();
+      server.close();
+    }
+  });
+
   it('sends --auth and --svc-param on discovery and on every request', async () => {
     // Stub agent: serves a card, records what it was called with, and fails the
     // message request — the CLI reports the error and stays in its loop.
