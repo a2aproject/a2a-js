@@ -11,7 +11,7 @@ export default defineConfig(
   tseslint.configs.recommended,
   eslintPluginPrettier, // Automatically disables eslint formatting rules and enables `prettier`
   {
-    ignores: ['dist/', 'node_modules/', 'src/types.ts', 'build/'],
+    ignores: ['dist/', 'node_modules/', 'build/'],
   },
   {
     rules: {
@@ -21,22 +21,6 @@ export default defineConfig(
           // Ignore error for unused args and caught errors if with '_' prefix
           argsIgnorePattern: '^_',
           caughtErrorsIgnorePattern: '^_',
-        },
-      ],
-    },
-  },
-  {
-    files: ['src/index.ts'],
-    rules: {
-      'no-restricted-imports': [
-        'error',
-        {
-          patterns: [
-            {
-              group: ['**/types/pb/a2a*', './types/pb/a2a*'],
-              message: 'Import from types/codecs instead of types/pb/a2a.',
-            },
-          ],
         },
       ],
     },
