@@ -82,11 +82,61 @@ export function advanceGeneration(task: Task): number {
   return task.generation;
 }
 
+function stampArtifactGeneration(
+  artifact: Artifact,
+  startGeneration: number,
+  endGeneration: number
+): Artifact {
+  artifact.startGeneration = startGeneration;
+  artifact.endGeneration = endGeneration;
+  return artifact;
+}
+
 function sameStatus(left: TaskStatus | undefined, right: TaskStatus | undefined): boolean {
   if (!left || !right) {
     return left === right;
   }
   return JSON.stringify(TaskStatus.toJSON(left)) === JSON.stringify(TaskStatus.toJSON(right));
+}
+
+function stableStringify(value: unknown): string {
+  return JSON.stringify(value, (_key, entryValue: unknown) => {
+    if (entryValue && typeof entryValue === 'object' && !Array.isArray(entryValue)) {
+      const sorted: Record<string, unknown> = {};
+      for (const propKey of Object.keys(entryValue).sort()) {
+        sorted[propKey] = (entryValue as Record<string, unknown>)[propKey];
+      }
+      return sorted;
+    }
+    return entryValue;
+  });
+}
+
+function stripEmptyMetadata(record: Record<string, unknown>): void {
+  const metadata = record.metadata;
+  if (
+    metadata &&
+    typeof metadata === 'object' &&
+    !Array.isArray(metadata) &&
+    Object.values(metadata).every((entryValue) => entryValue === undefined)
+  ) {
+    delete record.metadata;
+  }
+}
+
+function artifactContentKey(artifact: Artifact): string {
+  const json = Artifact.toJSON(artifact) as Record<string, unknown>;
+  delete json.startGeneration;
+  delete json.endGeneration;
+  stripEmptyMetadata(json);
+  if (Array.isArray(json.parts)) {
+    for (const part of json.parts) {
+      if (part && typeof part === 'object') {
+        stripEmptyMetadata(part as Record<string, unknown>);
+      }
+    }
+  }
+  return stableStringify(json);
 }
 
 /** Returns a shallow copy of `event` with `generation` set; messages are returned as is. */
@@ -173,9 +223,9 @@ export class ResultManager {
     if (report?.event) {
       return report.event;
     }
-    // An unchanged Task snapshot echo skips saving but still carries the persisted generation.
+    // An unchanged Task snapshot echo skips saving but still returns the persisted Task snapshot.
     return event.kind === 'task' && this.currentTask
-      ? withGeneration(event, this.currentTask.generation)
+      ? AgentEvent.task(structuredClone(this.currentTask))
       : event;
   }
 
@@ -275,9 +325,6 @@ export class ResultManager {
         mergedTask.history = structuredClone(persisted.history);
       }
 
-      // Merge artifacts by `artifactId`; incoming wins for collisions.
-      mergedTask.artifacts = this.mergeArtifacts(persisted.artifacts, taskEvent.artifacts);
-
       // Merge metadata; incoming wins for key collisions. Leave `undefined` when
       // persisted has no metadata and incoming only carries an empty `{}` placeholder.
       if (persisted.metadata || Object.keys(taskEvent.metadata ?? {}).length > 0) {
@@ -315,6 +362,13 @@ export class ResultManager {
       }
     }
 
+    // Merge artifacts after the user message so new/updated artifacts interleave
+    // between client input and the task's resulting status (§3.2.8).
+    mergedTask.artifacts = this.mergeArtifacts(persisted?.artifacts, taskEvent.artifacts, () => {
+      mutated = true;
+      return advanceGeneration(mergedTask);
+    });
+
     // Omit bare SUBMITTED on creation when the user message already holds generation 1,
     // so every timeline entry has a unique generation (§3.2.8). On existing tasks, only
     // record a changed status, never an unchanged snapshot echo.
@@ -337,8 +391,8 @@ export class ResultManager {
       delete mergedTask.timeline;
     }
 
-    // Advance generation for non-timeline mutations (e.g. new artifacts or metadata)
-    // and ensure new tasks start at 1; skip saving on an unchanged snapshot echo (§3.2.7).
+    // Advance generation for non-timeline mutations (e.g. metadata) and ensure new tasks
+    // start at 1; skip saving on an unchanged snapshot echo (§3.2.7).
     if (!mutated) {
       const isUnchangedEcho =
         persisted !== undefined &&
@@ -352,7 +406,10 @@ export class ResultManager {
     }
 
     this.currentTask = mergedTask;
-    await this.saveCurrentTask(AgentEvent.task(taskEvent), persisted?.status?.state);
+    await this.saveCurrentTask(
+      AgentEvent.task(structuredClone(mergedTask)),
+      persisted?.status?.state
+    );
   }
 
   /**
@@ -441,7 +498,7 @@ export class ResultManager {
       return;
     }
 
-    advanceGeneration(task);
+    const generation = advanceGeneration(task);
 
     if (!task.artifacts) {
       task.artifacts = [];
@@ -449,11 +506,16 @@ export class ResultManager {
     const existingArtifactIndex = task.artifacts.findIndex(
       (art) => art.artifactId === artifact.artifactId
     );
+    let startGeneration = generation;
+    let resolvedRole = artifact.role;
     if (existingArtifactIndex !== -1) {
+      const existingArtifact = task.artifacts[existingArtifactIndex];
+      startGeneration = existingArtifact.startGeneration || generation;
+      // Original creator role wins once set (§3.2.1); incoming fills in if unset.
+      resolvedRole = existingArtifact.role || artifact.role;
       if (artifactEvent.append) {
         // Clone incoming parts/metadata so the persisted artifact owns
         // its own deep copies.
-        const existingArtifact = task.artifacts[existingArtifactIndex];
         existingArtifact.parts = [
           ...(existingArtifact.parts || []),
           ...structuredClone(artifact.parts || []),
@@ -465,11 +527,21 @@ export class ResultManager {
             ...existingArtifact.metadata,
             ...structuredClone(artifact.metadata),
           };
+        if (resolvedRole) existingArtifact.role = resolvedRole;
+        stampArtifactGeneration(existingArtifact, startGeneration, generation);
       } else {
-        task.artifacts[existingArtifactIndex] = structuredClone(artifact);
+        const replaced = stampArtifactGeneration(
+          structuredClone(artifact),
+          startGeneration,
+          generation
+        );
+        if (resolvedRole) replaced.role = resolvedRole;
+        task.artifacts[existingArtifactIndex] = replaced;
       }
     } else {
-      task.artifacts.push(structuredClone(artifact));
+      task.artifacts.push(
+        stampArtifactGeneration(structuredClone(artifact), generation, generation)
+      );
     }
 
     // Merge event-level metadata into the task; incoming wins for collisions.
@@ -480,8 +552,20 @@ export class ResultManager {
       };
     }
 
+    // Stamp generation bounds onto a copy of the outgoing event's artifact (§3.2.1, §3.2.8)
+    // without mutating the shared object published on the bus.
+    const stampedArtifact = stampArtifactGeneration(
+      structuredClone(artifact),
+      startGeneration,
+      generation
+    );
+    if (resolvedRole) stampedArtifact.role = resolvedRole;
+
     this.currentTask = task;
-    await this.saveCurrentTask(AgentEvent.artifactUpdate(artifactEvent), task.status?.state);
+    await this.saveCurrentTask(
+      AgentEvent.artifactUpdate({ ...artifactEvent, artifact: stampedArtifact }),
+      task.status?.state
+    );
   }
 
   /**
@@ -492,13 +576,11 @@ export class ResultManager {
    */
   private mergeArtifacts(
     persisted: Artifact[] | undefined,
-    incoming: Artifact[] | undefined
+    incoming: Artifact[] | undefined,
+    nextGeneration: () => number
   ): Artifact[] {
-    if (!persisted || persisted.length === 0) {
-      return incoming ? structuredClone(incoming) : [];
-    }
     if (!incoming || incoming.length === 0) {
-      return structuredClone(persisted);
+      return persisted ? structuredClone(persisted) : [];
     }
 
     const incomingById = new Map<string, Artifact>();
@@ -506,14 +588,27 @@ export class ResultManager {
       incomingById.set(art.artifactId, art);
     }
 
-    const merged: Artifact[] = persisted.map((art) =>
-      structuredClone(incomingById.get(art.artifactId) ?? art)
-    );
-    const seenIds = new Set(persisted.map((art) => art.artifactId));
-    for (const art of incoming) {
-      if (!seenIds.has(art.artifactId)) {
-        merged.push(structuredClone(art));
+    const merged: Artifact[] = (persisted ?? []).map((art) => {
+      const replacement = incomingById.get(art.artifactId);
+      incomingById.delete(art.artifactId);
+      if (!replacement) {
+        return structuredClone(art);
       }
+      const resolvedRole = art.role || replacement.role;
+      const candidate = resolvedRole ? { ...replacement, role: resolvedRole } : replacement;
+      if (artifactContentKey(candidate) === artifactContentKey(art)) {
+        return structuredClone(art);
+      }
+      const generation = nextGeneration();
+      return stampArtifactGeneration(
+        structuredClone(candidate),
+        art.startGeneration || generation,
+        generation
+      );
+    });
+    for (const art of incomingById.values()) {
+      const generation = nextGeneration();
+      merged.push(stampArtifactGeneration(structuredClone(art), generation, generation));
     }
     return merged;
   }

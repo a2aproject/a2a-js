@@ -154,6 +154,36 @@ describe('DefaultRequestHandler streaming error synthesis (_runStreamExecutor)',
     ).toContain(errorMessage);
   });
 
+  it('executor that throws synchronously still yields the synthetic Task and FAILED status', async () => {
+    let observedRequestTaskId = '';
+    mockExecutor.execute.mockImplementation((ctx) => {
+      observedRequestTaskId = ctx.taskId;
+      throw new Error('thrown before returning a promise');
+    });
+
+    const events: StreamResponse[] = [];
+    for await (const event of handler.sendMessageStream(
+      {
+        message: makeMessage('msg-stream-err-sync', 'kick off'),
+        tenant: '',
+        configuration: undefined,
+        metadata: {},
+      },
+      serverContext
+    )) {
+      events.push(event);
+    }
+
+    expect(events.map((event) => event.payload?.$case)).toEqual(['task', 'statusUpdate']);
+    const statusPayload = events[1].payload as {
+      $case: 'statusUpdate';
+      value: TaskStatusUpdateEvent;
+    };
+    expect(statusPayload.value.status?.state).toBe(TaskState.TASK_STATE_FAILED);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(eventBusManager.getByTaskId(observedRequestTaskId, serverContext)).toBeUndefined();
+  });
+
   it('synthetic Task is reachable via taskStore after the stream closes', async () => {
     // The Task event is drained through ResultManager into the store
     // exactly the same way a real executor-published Task would be, so

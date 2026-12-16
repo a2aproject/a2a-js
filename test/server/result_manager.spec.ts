@@ -1173,6 +1173,15 @@ describe('ResultManager generation', () => {
     const persisted = createTask('task-echo', 'ctx-1', {
       generation: 3,
       status: inputRequired,
+      artifacts: [
+        {
+          ...createArtifact('art-prev', 'draft'),
+          metadata: undefined,
+          role: Role.ROLE_USER,
+          startGeneration: 1,
+          endGeneration: 1,
+        },
+      ],
       history: [turn2UserMessage],
       metadata: undefined,
       timeline: [
@@ -1185,10 +1194,11 @@ describe('ResultManager generation', () => {
     const saveSpy = vi.spyOn(store, 'save');
     const rmTurn2 = new ResultManager(store, context);
     rmTurn2.setContext(turn2UserMessage);
-    // Echo omits timeline, carries empty `{}` metadata and bogus executor generation 99.
+    // Echo omits timeline, role and artifact generations, carries undefined-valued metadata and bogus generation 99.
     const echoed = await rmTurn2.processEvent(
       AgentEvent.task({
         ...structuredClone(persisted),
+        artifacts: [{ ...createArtifact('art-prev', 'draft'), metadata: { note: undefined } }],
         generation: 99,
         timeline: undefined,
         metadata: {},
@@ -1197,12 +1207,17 @@ describe('ResultManager generation', () => {
 
     expect(saveSpy).not.toHaveBeenCalled();
     expect(echoed.kind === 'task' ? echoed.data.generation : undefined).toBe(3);
+    expect(echoed.kind === 'task' ? echoed.data.artifacts?.[0].startGeneration : undefined).toBe(1);
+    expect(echoed.kind === 'task' ? echoed.data.artifacts?.[0].endGeneration : undefined).toBe(1);
+    expect(echoed.kind === 'task' ? echoed.data.timeline?.length : undefined).toBe(2);
     const afterEcho = (await store.load('task-echo', context))!;
     expect(afterEcho.generation).toBe(3);
     expect(afterEcho.timeline?.map((entry) => [entry.entry?.$case, entry.generation])).toEqual([
       ['status', 2],
       ['message', 3],
     ]);
+    expect(afterEcho.artifacts?.[0].startGeneration).toBe(1);
+    expect(afterEcho.artifacts?.[0].endGeneration).toBe(1);
 
     // A non-timeline Task mutation (new metadata, unchanged status) still advances generation.
     const updated = await rmTurn2.processEvent(
@@ -1216,6 +1231,237 @@ describe('ResultManager generation', () => {
     expect(
       (await store.load('task-echo', context))!.timeline?.map((entry) => entry.generation)
     ).toEqual([2, 3]);
+  });
+
+  it('tracks artifact startGeneration and endGeneration across chunks and Task events (§3.2.8)', async () => {
+    const rm = new ResultManager(store, context);
+    rm.setContext(createMessage('user-art', 'go'));
+    await rm.processEvent(AgentEvent.task(createTask('task-art', 'ctx-1')));
+
+    const chunk1: TaskArtifactUpdateEvent = {
+      taskId: 'task-art',
+      contextId: 'ctx-1',
+      artifact: {
+        ...createArtifact('art-1', 'part1'),
+        role: Role.ROLE_USER,
+        startGeneration: 99,
+        endGeneration: 99,
+      },
+      append: false,
+      lastChunk: false,
+      metadata: {},
+    };
+    const stamped1 = await rm.processEvent(AgentEvent.artifactUpdate(chunk1));
+    expect(
+      stamped1.kind === 'artifactUpdate' ? stamped1.data.artifact?.startGeneration : undefined
+    ).toBe(2);
+    expect(
+      stamped1.kind === 'artifactUpdate' ? stamped1.data.artifact?.endGeneration : undefined
+    ).toBe(2);
+    // Shared bus input is never mutated.
+    expect(chunk1.artifact?.startGeneration).toBe(99);
+    expect(chunk1.artifact?.endGeneration).toBe(99);
+
+    // Intermediate chunk advances endGeneration and keeps the original creator role.
+    const stamped2 = await rm.processEvent(
+      AgentEvent.artifactUpdate({
+        taskId: 'task-art',
+        contextId: 'ctx-1',
+        artifact: { ...createArtifact('art-1', 'part2'), role: Role.ROLE_AGENT },
+        append: true,
+        lastChunk: false,
+        metadata: {},
+      })
+    );
+    expect(
+      stamped2.kind === 'artifactUpdate' ? stamped2.data.artifact?.startGeneration : undefined
+    ).toBe(2);
+    expect(
+      stamped2.kind === 'artifactUpdate' ? stamped2.data.artifact?.endGeneration : undefined
+    ).toBe(3);
+    expect(stamped2.kind === 'artifactUpdate' ? stamped2.data.artifact?.role : undefined).toBe(
+      Role.ROLE_USER
+    );
+    expect((await store.load('task-art', context))!.artifacts?.[0].role).toBe(Role.ROLE_USER);
+
+    // Non-append replacement on an in-progress artifact preserves startGeneration and role (§3.2.8).
+    const stampedReplace = await rm.processEvent(
+      AgentEvent.artifactUpdate({
+        taskId: 'task-art',
+        contextId: 'ctx-1',
+        artifact: createArtifact('art-1', 'full rewrite'),
+        append: false,
+        lastChunk: false,
+        metadata: {},
+      })
+    );
+    expect(
+      stampedReplace.kind === 'artifactUpdate'
+        ? stampedReplace.data.artifact?.startGeneration
+        : undefined
+    ).toBe(2);
+    expect(
+      stampedReplace.kind === 'artifactUpdate'
+        ? stampedReplace.data.artifact?.endGeneration
+        : undefined
+    ).toBe(4);
+    expect(
+      stampedReplace.kind === 'artifactUpdate' ? stampedReplace.data.artifact?.role : undefined
+    ).toBe(Role.ROLE_USER);
+
+    // Final chunk (`lastChunk: true`) fixes endGeneration on both emitted event and store.
+    const stampedFinal = await rm.processEvent(
+      AgentEvent.artifactUpdate({
+        taskId: 'task-art',
+        contextId: 'ctx-1',
+        artifact: createArtifact('art-1', 'closing'),
+        append: true,
+        lastChunk: true,
+        metadata: {},
+      })
+    );
+    expect(
+      stampedFinal.kind === 'artifactUpdate'
+        ? stampedFinal.data.artifact?.startGeneration
+        : undefined
+    ).toBe(2);
+    expect(
+      stampedFinal.kind === 'artifactUpdate' ? stampedFinal.data.artifact?.endGeneration : undefined
+    ).toBe(5);
+    const persisted = (await store.load('task-art', context))!;
+    expect(persisted.artifacts?.[0].startGeneration).toBe(2);
+    expect(persisted.artifacts?.[0].endGeneration).toBe(5);
+    expect(persisted.artifacts?.[0].role).toBe(Role.ROLE_USER);
+
+    // Proto3 default `startGeneration: 0` is treated as unset, not preserved as 0,
+    // and appending a role onto an unattributed artifact persists on both event and store.
+    await store.save(
+      createTask('task-zero-gen', 'ctx-1', {
+        generation: 2,
+        artifacts: [{ ...createArtifact('art-z', 'p1'), startGeneration: 0 }],
+      }),
+      context
+    );
+    const rmZero = new ResultManager(store, context);
+    const stampedZero = await rmZero.processEvent(
+      AgentEvent.artifactUpdate({
+        taskId: 'task-zero-gen',
+        contextId: 'ctx-1',
+        artifact: { ...createArtifact('art-z', 'p2'), role: Role.ROLE_USER },
+        append: true,
+        lastChunk: false,
+        metadata: {},
+      })
+    );
+    expect(
+      stampedZero.kind === 'artifactUpdate' ? stampedZero.data.artifact?.startGeneration : undefined
+    ).toBe(3);
+    expect(
+      stampedZero.kind === 'artifactUpdate' ? stampedZero.data.artifact?.endGeneration : undefined
+    ).toBe(3);
+    expect(
+      stampedZero.kind === 'artifactUpdate' ? stampedZero.data.artifact?.role : undefined
+    ).toBe(Role.ROLE_USER);
+    expect((await store.load('task-zero-gen', context))!.artifacts?.[0].role).toBe(Role.ROLE_USER);
+
+    // Subsequent status updates do not modify an existing artifact's endGeneration.
+    await rmZero.processEvent(
+      AgentEvent.statusUpdate({
+        taskId: 'task-zero-gen',
+        contextId: 'ctx-1',
+        status: {
+          state: TaskState.TASK_STATE_COMPLETED,
+          message: undefined,
+          timestamp: undefined,
+        },
+        metadata: {},
+      })
+    );
+    expect((await store.load('task-zero-gen', context))!.artifacts?.[0].endGeneration).toBe(3);
+
+    // Inline artifacts on a Task deduplicate by artifactId, interleave before status,
+    // stamp both startGeneration and endGeneration, and return the full merged Task.
+    const rmInline = new ResultManager(store, context);
+    rmInline.setContext(createMessage('user-inline', 'make'));
+    const inlineReturned = await rmInline.processEvent(
+      AgentEvent.task(
+        createTask('task-inline', 'ctx-1', {
+          artifacts: [
+            createArtifact('art-inline', 'draft'),
+            {
+              ...createArtifact('art-inline', 'final'),
+              role: Role.ROLE_USER,
+              startGeneration: 99,
+            },
+          ],
+          status: {
+            state: TaskState.TASK_STATE_INPUT_REQUIRED,
+            message: createMessage('agent-inline', 'check', Role.ROLE_AGENT),
+            timestamp: undefined,
+          },
+        })
+      )
+    );
+    const inlineTask = (await store.load('task-inline', context))!;
+    expect(inlineTask.generation).toBe(3);
+    expect(inlineTask.timeline?.map((entry) => [entry.entry?.$case, entry.generation])).toEqual([
+      ['message', 1],
+      ['status', 3],
+    ]);
+    expect(inlineTask.artifacts).toHaveLength(1);
+    expect(inlineTask.artifacts?.[0].startGeneration).toBe(2);
+    expect(inlineTask.artifacts?.[0].endGeneration).toBe(2);
+    expect(
+      inlineReturned.kind === 'task'
+        ? [
+            inlineReturned.data.artifacts?.[0].startGeneration,
+            inlineReturned.data.artifacts?.[0].endGeneration,
+          ]
+        : undefined
+    ).toEqual([2, 2]);
+    expect(inlineReturned.kind === 'task' ? inlineReturned.data.timeline : undefined).toEqual(
+      inlineTask.timeline
+    );
+
+    // Follow-up Task updating an existing artifact and adding a new one preserves
+    // startGeneration/role and updates endGeneration to each artifact's new generation.
+    const turn2Returned = await rmInline.processEvent(
+      AgentEvent.task(
+        createTask('task-inline', 'ctx-1', {
+          artifacts: [
+            createArtifact('art-inline', 'revised'),
+            createArtifact('art-added', 'extra'),
+          ],
+          status: {
+            state: TaskState.TASK_STATE_COMPLETED,
+            message: undefined,
+            timestamp: undefined,
+          },
+        })
+      )
+    );
+    const afterTurn2 = (await store.load('task-inline', context))!;
+    expect(afterTurn2.generation).toBe(6);
+    expect(
+      afterTurn2.artifacts?.map((art) => [art.artifactId, art.startGeneration, art.endGeneration])
+    ).toEqual([
+      ['art-inline', 2, 4],
+      ['art-added', 5, 5],
+    ]);
+    expect(afterTurn2.artifacts?.[0].role).toBe(Role.ROLE_USER);
+    expect(afterTurn2.timeline?.map((entry) => [entry.entry?.$case, entry.generation])).toEqual([
+      ['message', 1],
+      ['status', 3],
+      ['status', 6],
+    ]);
+    expect(
+      turn2Returned.kind === 'task'
+        ? turn2Returned.data.artifacts?.map((art) => [art.startGeneration, art.endGeneration])
+        : undefined
+    ).toEqual([
+      [2, 4],
+      [5, 5],
+    ]);
   });
 });
 
