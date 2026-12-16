@@ -529,6 +529,77 @@ export function describeDatabaseTaskStoreBehavior(harness: StoreHarness): void {
     });
   });
 
+  describe('saveIfGenerationMatches()', () => {
+    it('saves when the stored generation is the expected one', async () => {
+      const context = makeContext();
+      await store.save(makeTask({ generation: 3 }), context);
+
+      const saved = await store.saveIfGenerationMatches(
+        makeTask({ generation: 4, metadata: { pass: 'second' } }),
+        3,
+        context
+      );
+
+      expect(saved).toBe(true);
+      expect(await store.load('task-1', context)).toMatchObject({
+        generation: 4,
+        metadata: { pass: 'second' },
+      });
+    });
+
+    it('leaves the row alone when the stored generation moved on', async () => {
+      const context = makeContext();
+      await store.save(makeTask({ generation: 5, metadata: { pass: 'first' } }), context);
+
+      const saved = await store.saveIfGenerationMatches(
+        makeTask({ generation: 4, metadata: { pass: 'second' } }),
+        3,
+        context
+      );
+
+      expect(saved).toBe(false);
+      expect(await store.load('task-1', context)).toMatchObject({
+        generation: 5,
+        metadata: { pass: 'first' },
+      });
+    });
+
+    it('treats a task stored before v1.1, with no generation, as generation 0', async () => {
+      const context = makeContext();
+      await store.save(makeTask({ generation: undefined }), context);
+
+      expect(await store.saveIfGenerationMatches(makeTask({ generation: 1 }), 1, context)).toBe(
+        false
+      );
+      expect(await store.saveIfGenerationMatches(makeTask({ generation: 1 }), 0, context)).toBe(
+        true
+      );
+      expect((await store.load('task-1', context))?.generation).toBe(1);
+    });
+
+    it('does not create a task that is not stored', async () => {
+      const context = makeContext();
+
+      expect(await store.saveIfGenerationMatches(makeTask({ generation: 1 }), 0, context)).toBe(
+        false
+      );
+      expect(await rowsInTable()).toHaveLength(0);
+    });
+
+    it('only matches the caller own task', async () => {
+      await store.save(makeTask({ generation: 2 }), makeContext({ user: 'alice' }));
+
+      const saved = await store.saveIfGenerationMatches(
+        makeTask({ generation: 3 }),
+        2,
+        makeContext({ user: 'bob' })
+      );
+
+      expect(saved).toBe(false);
+      expect((await store.load('task-1', makeContext({ user: 'alice' })))?.generation).toBe(2);
+    });
+  });
+
   describe('tableName', () => {
     const context = () => makeContext({ tenant: 'acme', user: 'alice' });
 

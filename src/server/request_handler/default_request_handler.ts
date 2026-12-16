@@ -5,6 +5,7 @@ import {
   ExtensionSupportRequiredError,
   PushNotificationNotSupportedError,
   RequestMalformedError,
+  TaskGenerationMismatchError,
   TaskNotCancelableError,
   TaskNotFoundError,
   UnsupportedOperationError,
@@ -253,12 +254,17 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     if (incomingMessage.taskId) {
       const followUpTaskId = incomingMessage.taskId;
       this._requireValidTaskId(followUpTaskId);
+      const ifGenerationMatch = request.configuration?.ifGenerationMatch;
       // Under the task write lock, so the appended message's generation can't
       // collide with one assigned by a drain still running on this task.
       task = await withTaskWriteLock(context, followUpTaskId, async () => {
         const loaded = await this.taskStore.load(followUpTaskId, context);
         if (!loaded) {
           throw new TaskNotFoundError(`Task not found: ${followUpTaskId}`);
+        }
+        const loadedGeneration = loaded.generation ?? 0;
+        if (ifGenerationMatch !== undefined && ifGenerationMatch !== loadedGeneration) {
+          throw generationMismatch(loaded.id, ifGenerationMatch, loadedGeneration);
         }
         if (
           loaded.status?.state !== undefined &&
@@ -285,7 +291,23 @@ export class DefaultRequestHandler implements A2ARequestHandler {
           ...(loaded.timeline ?? []),
           { entry: { $case: 'message', value: structuredClone(incomingMessage) }, generation },
         ];
-        await this.taskStore.save(loaded, context);
+        if (ifGenerationMatch !== undefined && this.taskStore.saveIfGenerationMatches) {
+          // The lock only covers this process; the store also checks across processes.
+          const saved = await this.taskStore.saveIfGenerationMatches(
+            loaded,
+            loadedGeneration,
+            context
+          );
+          if (!saved) {
+            const current = await this.taskStore.load(followUpTaskId, context);
+            if (!current) {
+              throw new TaskNotFoundError(`Task not found: ${followUpTaskId}`);
+            }
+            throw generationMismatch(loaded.id, ifGenerationMatch, current.generation ?? 0);
+          }
+        } else {
+          await this.taskStore.save(loaded, context);
+        }
         return loaded;
       });
       if (this.plugins.hasTaskHooks) {
@@ -1702,6 +1724,22 @@ function toResubscribeFrame(
     default:
       assertUnreachableEvent(published);
   }
+}
+
+/** The error for a follow-up whose `ifGenerationMatch` isn't the task's current generation. */
+function generationMismatch(
+  taskId: string,
+  expected: number,
+  current: number
+): TaskGenerationMismatchError {
+  return new TaskGenerationMismatchError({
+    message: `Task generation mismatch: expected ${expected} but current generation is ${current}`,
+    metadata: {
+      taskId,
+      expectedGeneration: String(expected),
+      currentGeneration: String(current),
+    },
+  });
 }
 
 interface ActivePersistenceDrain {

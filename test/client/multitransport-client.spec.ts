@@ -88,6 +88,85 @@ describe('Client', () => {
   });
 
   describe.each(['sendMessage', 'sendMessageStream'] as const)(
+    '%s with ifGenerationMatch',
+    (method) => {
+      const request = (ifGenerationMatch?: number): SendMessageRequest => ({
+        tenant: '',
+        message: {
+          messageId: '1',
+          role: Role.ROLE_USER,
+          parts: [],
+          contextId: 'ctx1',
+          taskId: 'task1',
+          extensions: [],
+          metadata: {},
+          referenceTaskIds: [],
+        },
+        configuration: {
+          acceptedOutputModes: [],
+          returnImmediately: false,
+          taskPushNotificationConfig: undefined,
+          ifGenerationMatch,
+        },
+        metadata: {},
+      });
+      const task = {
+        id: 'task1',
+        contextId: 'ctx1',
+        history: [],
+        artifacts: [],
+      } as unknown as Task;
+
+      async function call(params: SendMessageRequest): Promise<void> {
+        if (method === 'sendMessage') {
+          await client.sendMessage(params);
+          return;
+        }
+        for await (const event of client.sendMessageStream(params)) {
+          void event;
+        }
+      }
+
+      beforeEach(() => {
+        transport.sendMessage.mockResolvedValue(task);
+        transport.sendMessageStream.mockImplementation(async function* () {
+          yield { payload: { $case: 'task', value: task } };
+        });
+      });
+
+      it.each(['1.0', '0.3'])(
+        'refuses it when the transport speaks A2A %s, which would ignore it',
+        async (version) => {
+          transport.protocolVersion = version;
+
+          await expect(call(request(3))).rejects.toThrow(
+            `configuration.ifGenerationMatch requires A2A 1.1, but this client speaks A2A ${version}`
+          );
+          expect(transport.sendMessage).not.toHaveBeenCalled();
+          expect(transport.sendMessageStream).not.toHaveBeenCalled();
+        }
+      );
+
+      it('sends it when the transport speaks A2A 1.1', async () => {
+        transport.protocolVersion = '1.1';
+
+        await call(request(3));
+
+        const sent = (
+          method === 'sendMessage' ? transport.sendMessage : transport.sendMessageStream
+        ).mock.calls[0][0] as SendMessageRequest;
+        expect(sent.configuration?.ifGenerationMatch).toBe(3);
+      });
+
+      it('does not get in the way of requests without it at A2A 1.0', async () => {
+        transport.protocolVersion = '1.0';
+
+        await expect(call(request())).resolves.toBeUndefined();
+      });
+    }
+  );
+
+  describe.each(['sendMessage', 'sendMessageStream'] as const)(
     '%s configuration ownership',
     (method) => {
       let params: SendMessageRequest;

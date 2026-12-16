@@ -64,6 +64,7 @@ const GRPC_ERROR_STATUS: Readonly<Record<string, number>> = Object.freeze({
   ExtendedAgentCardNotConfiguredError: GRPC_STATUS_CODE.FAILED_PRECONDITION,
   ExtensionSupportRequiredError: GRPC_STATUS_CODE.FAILED_PRECONDITION,
   VersionNotSupportedError: GRPC_STATUS_CODE.FAILED_PRECONDITION,
+  TaskGenerationMismatchError: GRPC_STATUS_CODE.ABORTED,
   RequestMalformedError: GRPC_STATUS_CODE.INVALID_ARGUMENT,
 });
 
@@ -144,6 +145,9 @@ export type GrpcExtensionSupportRequiredError = InstanceType<
 export const GrpcVersionNotSupportedError = makeGrpc('VersionNotSupportedError');
 export type GrpcVersionNotSupportedError = InstanceType<typeof GrpcVersionNotSupportedError>;
 
+export const GrpcTaskGenerationMismatchError = makeGrpc('TaskGenerationMismatchError');
+export type GrpcTaskGenerationMismatchError = InstanceType<typeof GrpcTaskGenerationMismatchError>;
+
 export const GrpcRequestMalformedError = makeGrpc('RequestMalformedError');
 export type GrpcRequestMalformedError = InstanceType<typeof GrpcRequestMalformedError>;
 
@@ -160,6 +164,7 @@ const GRPC_ERROR_CLASSES: Readonly<
   ExtendedAgentCardNotConfiguredError: GrpcExtendedAgentCardNotConfiguredError,
   ExtensionSupportRequiredError: GrpcExtensionSupportRequiredError,
   VersionNotSupportedError: GrpcVersionNotSupportedError,
+  TaskGenerationMismatchError: GrpcTaskGenerationMismatchError,
   RequestMalformedError: GrpcRequestMalformedError,
 });
 
