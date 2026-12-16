@@ -14,6 +14,7 @@ import {
 import { DefaultExecutionEventBusManager } from '../../../src/server/events/execution_event_bus_manager.js';
 import { AgentEvent } from '../../../src/server/events/execution_event_bus.js';
 import { ServerCallContext } from '../../../src/server/context.js';
+import { UnsupportedOperationError } from '../../../src/errors/index.js';
 import { MockAgentExecutor } from '../mocks/agent-executor.mock.js';
 
 // Streaming error synthesis: if the executor throws before a Task
@@ -84,6 +85,25 @@ describe('DefaultRequestHandler streaming error synthesis (_runStreamExecutor)',
     ...overrides,
   });
 
+  it('throws UnsupportedOperationError if the agent does not advertise streaming', async () => {
+    const nonStreamingHandler = new DefaultRequestHandler(
+      { ...agentCard, capabilities: { ...agentCard.capabilities!, streaming: false } },
+      taskStore,
+      mockExecutor,
+      eventBusManager
+    );
+
+    const params: SendMessageRequest = {
+      message: makeMessage('msg-no-streaming', 'hello'),
+      tenant: '',
+      configuration: undefined,
+      metadata: {},
+    };
+
+    const stream = nonStreamingHandler.sendMessageStream(params, serverContext);
+    await expect(stream.next()).rejects.toThrow(UnsupportedOperationError);
+  });
+
   it('executor throws before any Task event: stream yields synthetic Task + statusUpdate(FAILED), not empty', async () => {
     // This is the core regression test for PR 2's streaming half:
     // previously the SSE consumer saw an empty stream, making
@@ -132,6 +152,36 @@ describe('DefaultRequestHandler streaming error synthesis (_runStreamExecutor)',
       (statusPayload.value.status?.message?.parts[0].content as { $case: 'text'; value: string })
         .value
     ).toContain(errorMessage);
+  });
+
+  it('executor that throws synchronously still yields the synthetic Task and FAILED status', async () => {
+    let observedRequestTaskId = '';
+    mockExecutor.execute.mockImplementation((ctx) => {
+      observedRequestTaskId = ctx.taskId;
+      throw new Error('thrown before returning a promise');
+    });
+
+    const events: StreamResponse[] = [];
+    for await (const event of handler.sendMessageStream(
+      {
+        message: makeMessage('msg-stream-err-sync', 'kick off'),
+        tenant: '',
+        configuration: undefined,
+        metadata: {},
+      },
+      serverContext
+    )) {
+      events.push(event);
+    }
+
+    expect(events.map((event) => event.payload?.$case)).toEqual(['task', 'statusUpdate']);
+    const statusPayload = events[1].payload as {
+      $case: 'statusUpdate';
+      value: TaskStatusUpdateEvent;
+    };
+    expect(statusPayload.value.status?.state).toBe(TaskState.TASK_STATE_FAILED);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(eventBusManager.getByTaskId(observedRequestTaskId, serverContext)).toBeUndefined();
   });
 
   it('synthetic Task is reachable via taskStore after the stream closes', async () => {

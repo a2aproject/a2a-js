@@ -220,20 +220,6 @@ describe('RestTransportHandler', () => {
   });
 
   describe('sendMessageStream', () => {
-    it('should throw UnsupportedOperation if streaming not supported', async () => {
-      (mockRequestHandler.getAgentCard as Mock).mockResolvedValue({
-        ...testAgentCard,
-        capabilities: { streaming: false },
-      });
-
-      await expect(
-        transportHandler.sendMessageStream(
-          { message: testMessage, metadata: {}, configuration: undefined, tenant: '' },
-          mockContext
-        )
-      ).rejects.toThrow('Agent does not support streaming');
-    });
-
     it('should call request handler sendMessageStream if streaming supported', async () => {
       async function* mockStream() {
         yield testMessage;
@@ -262,7 +248,7 @@ describe('RestTransportHandler', () => {
     });
 
     it('should include historyLength if provided', async () => {
-      await transportHandler.getTask('task-1', mockContext, '10');
+      await transportHandler.getTask('task-1', mockContext, { historyLength: '10' });
 
       expect(mockRequestHandler.getTask as Mock).toHaveBeenCalledWith(
         { id: 'task-1', historyLength: 10, tenant: '' },
@@ -270,16 +256,36 @@ describe('RestTransportHandler', () => {
       );
     });
 
-    it('should throw InvalidParams if historyLength is invalid', async () => {
-      await expect(transportHandler.getTask('task-1', mockContext, 'invalid')).rejects.toThrow(
-        'historyLength must be a valid integer'
+    it('should include timelineLength if provided (including 0)', async () => {
+      await transportHandler.getTask('task-1', mockContext, { timelineLength: '0' });
+
+      expect(mockRequestHandler.getTask as Mock).toHaveBeenCalledWith(
+        { id: 'task-1', timelineLength: 0, tenant: '' },
+        mockContext
       );
     });
 
+    it('should throw InvalidParams if historyLength is invalid', async () => {
+      await expect(
+        transportHandler.getTask('task-1', mockContext, { historyLength: 'invalid' })
+      ).rejects.toThrow('historyLength must be a valid integer');
+    });
+
     it('should throw InvalidParams if historyLength is negative', async () => {
-      await expect(transportHandler.getTask('task-1', mockContext, '-5')).rejects.toThrow(
-        'historyLength must be non-negative'
-      );
+      await expect(
+        transportHandler.getTask('task-1', mockContext, { historyLength: '-5' })
+      ).rejects.toThrow('historyLength must be non-negative');
+    });
+
+    it('should throw InvalidParams if timelineLength is invalid, empty, fractional, or negative', async () => {
+      for (const badValue of ['invalid', '', '1.5', '-1']) {
+        await expect(
+          transportHandler.getTask('task-1', mockContext, { timelineLength: badValue })
+        ).rejects.toThrow('timelineLength must be a non-negative integer');
+        await expect(
+          transportHandler.listTasks({ timelineLength: badValue }, mockContext)
+        ).rejects.toThrow('timelineLength must be a non-negative integer');
+      }
     });
   });
 
@@ -299,6 +305,7 @@ describe('RestTransportHandler', () => {
           pageSize: '10',
           pageToken: 'abc',
           historyLength: '5',
+          timelineLength: '0',
           contextId: 'ctx-1',
         },
         mockContext
@@ -313,6 +320,7 @@ describe('RestTransportHandler', () => {
           pageSize: 10,
           pageToken: 'abc',
           historyLength: 5,
+          timelineLength: 0,
           statusTimestampAfter: undefined,
           includeArtifacts: false,
         },
@@ -344,6 +352,29 @@ describe('RestTransportHandler', () => {
       );
     });
 
+    it('should forward historyLength=0 instead of dropping it', async () => {
+      (mockRequestHandler.listTasks as Mock).mockResolvedValue(mockListResponse);
+
+      await transportHandler.listTasks({ historyLength: '0' }, mockContext);
+
+      expect(mockRequestHandler.listTasks as Mock).toHaveBeenCalledWith(
+        expect.objectContaining({ historyLength: 0 }),
+        mockContext
+      );
+    });
+
+    it('should reject a non-numeric pageSize', async () => {
+      await expect(transportHandler.listTasks({ pageSize: 'abc' }, mockContext)).rejects.toThrow(
+        /pageSize must be a valid integer/
+      );
+    });
+
+    it('should reject pageSize=0', async () => {
+      await expect(transportHandler.listTasks({ pageSize: '0' }, mockContext)).rejects.toThrow(
+        /pageSize must be between 1 and 100/
+      );
+    });
+
     it('should pass a valid status filter through to the request handler', async () => {
       (mockRequestHandler.listTasks as Mock).mockResolvedValue(mockListResponse);
 
@@ -357,6 +388,15 @@ describe('RestTransportHandler', () => {
   });
 
   describe('cancelTask', () => {
+    it('should forward supplied cancellation metadata without changing the tenant', async () => {
+      const metadata = { reason: 'user_requested' };
+      await transportHandler.cancelTask('task-1', mockContext, 'tenant1', metadata);
+      expect(mockRequestHandler.cancelTask).toHaveBeenCalledWith(
+        { id: 'task-1', tenant: 'tenant1', metadata },
+        mockContext
+      );
+    });
+
     it('should cancel task by ID', async () => {
       const cancelledTask = {
         ...testTask,
@@ -379,17 +419,6 @@ describe('RestTransportHandler', () => {
   });
 
   describe('resubscribe', () => {
-    it('should throw UnsupportedOperation if streaming not supported', async () => {
-      (mockRequestHandler.getAgentCard as Mock).mockResolvedValue({
-        ...testAgentCard,
-        capabilities: { streaming: false },
-      });
-
-      await expect(transportHandler.resubscribe('task-1', mockContext)).rejects.toThrow(
-        'Agent does not support streaming'
-      );
-    });
-
     it('should call request handler resubscribe if streaming supported', async () => {
       async function* mockStream() {
         yield testTask;
@@ -471,12 +500,68 @@ describe('RestTransportHandler', () => {
 
         const result = await transportHandler.listTaskPushNotificationConfigs(
           'task-1',
+          {},
           mockContext
         );
 
         expect(result).to.deep.equal([mockConfig]);
         expect(mockRequestHandler.listTaskPushNotificationConfigs as Mock).toHaveBeenCalledWith(
           { taskId: 'task-1', pageSize: 0, pageToken: '', tenant: '' },
+          mockContext
+        );
+      });
+
+      it('should forward pageSize and pageToken from the query params', async () => {
+        (mockRequestHandler.listTaskPushNotificationConfigs as Mock).mockResolvedValue([]);
+
+        await transportHandler.listTaskPushNotificationConfigs(
+          'task-1',
+          { pageSize: '7', pageToken: 'cursor-abc' },
+          mockContext
+        );
+
+        expect(mockRequestHandler.listTaskPushNotificationConfigs as Mock).toHaveBeenCalledWith(
+          { taskId: 'task-1', pageSize: 7, pageToken: 'cursor-abc', tenant: '' },
+          mockContext
+        );
+      });
+
+      it.each(['abc', '-5', '1.5', '7x'])(
+        'should reject a pageSize of %s that is not a non-negative integer',
+        async (pageSize) => {
+          await expect(
+            transportHandler.listTaskPushNotificationConfigs('task-1', { pageSize }, mockContext)
+          ).rejects.toThrow(/pageSize must be a non-negative integer/);
+          expect(mockRequestHandler.listTaskPushNotificationConfigs as Mock).not.toHaveBeenCalled();
+        }
+      );
+
+      it('should treat an empty pageSize as unset', async () => {
+        (mockRequestHandler.listTaskPushNotificationConfigs as Mock).mockResolvedValue([]);
+
+        await transportHandler.listTaskPushNotificationConfigs(
+          'task-1',
+          { pageSize: '' },
+          mockContext
+        );
+
+        expect(mockRequestHandler.listTaskPushNotificationConfigs as Mock).toHaveBeenCalledWith(
+          { taskId: 'task-1', pageSize: 0, pageToken: '', tenant: '' },
+          mockContext
+        );
+      });
+
+      it('should forward tenant from the query params', async () => {
+        (mockRequestHandler.listTaskPushNotificationConfigs as Mock).mockResolvedValue([]);
+
+        await transportHandler.listTaskPushNotificationConfigs(
+          'task-1',
+          { tenant: 'tenant-a' },
+          mockContext
+        );
+
+        expect(mockRequestHandler.listTaskPushNotificationConfigs as Mock).toHaveBeenCalledWith(
+          { taskId: 'task-1', pageSize: 0, pageToken: '', tenant: 'tenant-a' },
           mockContext
         );
       });

@@ -6,7 +6,7 @@ import { JSON_CONTENT_TYPE } from '../../constants.js';
 import { RequestOptions } from '../multitransport-client.js';
 import { parseSseStream } from '../../sse_utils.js';
 import { Transport, TransportFactory } from './transport.js';
-import { isLegacyVersion } from '../../version_utils.js';
+import { isLegacyVersion, negotiateVersion } from '../../version_utils.js';
 import { pickMatchingInterface } from './pick_interface.js';
 import { FromProto } from '../../types/converters/from_proto.js';
 import {
@@ -29,13 +29,14 @@ import {
   ListTasksResponse,
   TaskState,
   taskStateToJSON,
-} from '../../types/pb/a2a.js';
+} from '../../types/index.js';
 import { LegacyRestTransport } from '../../compat/v0_3/client/index.js';
 
 const PROTOCOL_NAME: TransportProtocolName = 'HTTP+JSON';
 
 export interface RestTransportOptions {
   endpoint: string;
+  protocolVersion?: string;
   fetchImpl?: typeof fetch;
 }
 
@@ -48,11 +49,13 @@ interface RestErrorStatus {
 
 export class RestTransport implements Transport {
   private readonly customFetchImpl?: typeof fetch;
-  private readonly endpoint: string;
+  public readonly endpoint: string;
+  private readonly negotiatedVersion: string;
 
   constructor(options: RestTransportOptions) {
     this.endpoint = options.endpoint.replace(/\/+$/, '');
     this.customFetchImpl = options.fetchImpl;
+    this.negotiatedVersion = options.protocolVersion ?? A2A_PROTOCOL_VERSION;
   }
 
   private _buildPath(path: string, tenant?: string): string {
@@ -64,7 +67,7 @@ export class RestTransport implements Transport {
   }
 
   get protocolVersion(): string {
-    return A2A_PROTOCOL_VERSION;
+    return this.negotiatedVersion;
   }
 
   async getExtendedAgentCard(
@@ -149,8 +152,20 @@ export class RestTransport implements Transport {
     params: ListTaskPushNotificationConfigsRequest,
     options?: RequestOptions
   ): Promise<ListTaskPushNotificationConfigsResponse> {
+    const queryParams = new URLSearchParams();
+    // Unlike ListTasksRequest.pageSize (proto3 `optional`, so `undefined` means
+    // "unspecified"), this field has no `optional` modifier and is always a
+    // concrete number, so 0 — its proto3 zero value — is the "unspecified" case.
+    if (params.pageSize && params.pageSize > 0) {
+      queryParams.set('pageSize', String(params.pageSize));
+    }
+    if (params.pageToken) queryParams.set('pageToken', params.pageToken);
+    const queryString = queryParams.toString();
+
     const path = this._buildPath(
-      `/tasks/${encodeURIComponent(params.taskId)}/pushNotificationConfigs`,
+      `/tasks/${encodeURIComponent(params.taskId)}/pushNotificationConfigs${
+        queryString ? `?${queryString}` : ''
+      }`,
       params.tenant
     );
     const response = await this._sendRequest<void, ListTaskPushNotificationConfigsResponse>(
@@ -180,7 +195,10 @@ export class RestTransport implements Transport {
   async getTask(params: GetTaskRequest, options?: RequestOptions): Promise<Task> {
     const queryParams = new URLSearchParams();
     if (params.historyLength !== undefined) {
-      queryParams.set('historyLength', params.historyLength.toString());
+      queryParams.set('historyLength', String(params.historyLength));
+    }
+    if (params.timelineLength !== undefined) {
+      queryParams.set('timelineLength', String(params.timelineLength));
     }
     const queryString = queryParams.toString();
     const path = this._buildPath(
@@ -200,12 +218,12 @@ export class RestTransport implements Transport {
 
   async cancelTask(params: CancelTaskRequest, options?: RequestOptions): Promise<Task> {
     const path = this._buildPath(`/tasks/${encodeURIComponent(params.id)}:cancel`, params.tenant);
-    const response = await this._sendRequest<void, Task>(
+    const response = await this._sendRequest<CancelTaskRequest, Task>(
       'POST',
       path,
-      undefined,
+      params,
       options,
-      undefined,
+      CancelTaskRequest,
       Task
     );
     return response;
@@ -221,6 +239,8 @@ export class RestTransport implements Transport {
     if (params.pageToken) queryParams.set('pageToken', params.pageToken);
     if (params.historyLength !== undefined)
       queryParams.set('historyLength', String(params.historyLength));
+    if (params.timelineLength !== undefined)
+      queryParams.set('timelineLength', String(params.timelineLength));
     if (params.statusTimestampAfter)
       queryParams.set('statusTimestampAfter', params.statusTimestampAfter);
     if (params.includeArtifacts !== undefined)
@@ -438,17 +458,16 @@ export class RestTransportFactory implements TransportFactory {
   }
 
   async create(url: string, agentCard: AgentCard): Promise<Transport> {
-    if (this.options?.legacyCompat?.enabled) {
-      const iface = pickMatchingInterface(agentCard, PROTOCOL_NAME, url);
-      if (iface && isLegacyVersion(iface.protocolVersion)) {
-        return new LegacyRestTransport({
-          endpoint: url,
-          fetchImpl: this.options?.fetchImpl,
-        });
-      }
+    const iface = pickMatchingInterface(agentCard, PROTOCOL_NAME, url);
+    if (this.options?.legacyCompat?.enabled && iface && isLegacyVersion(iface.protocolVersion)) {
+      return new LegacyRestTransport({
+        endpoint: url,
+        fetchImpl: this.options?.fetchImpl,
+      });
     }
     return new RestTransport({
       endpoint: url,
+      protocolVersion: iface && negotiateVersion(iface.protocolVersion),
       fetchImpl: this.options?.fetchImpl,
     });
   }

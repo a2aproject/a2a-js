@@ -14,7 +14,7 @@ import {
   SendMessageRequest,
   TaskState,
   Role,
-} from '../../src/types/pb/a2a.js';
+} from '../../src/index.js';
 
 describe('Issue #660 & PR #666: Spec-compliant optional and required fields', () => {
   it('allows Part creation with only content (omits filename, mediaType, metadata)', () => {

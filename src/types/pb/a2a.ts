@@ -10,7 +10,17 @@ export const protobufPackage = "lf.a2a.v1";
 
 /** Older protoc compilers don't understand edition yet. */
 
-/** Defines the possible lifecycle states of a `Task`. */
+/**
+ * Defines the possible lifecycle states of a `Task`.
+ *
+ * States are either terminal or non-terminal. Terminal states (COMPLETED,
+ * FAILED, CANCELED, REJECTED) end the task: the server accepts no further
+ * messages or updates for it. Non-terminal states, including the interrupted
+ * states INPUT_REQUIRED and AUTH_REQUIRED, leave the task lifecycle under the
+ * server's control: the server may continue processing the task and transition
+ * it to another state (including out of an interrupted state) without a message
+ * from the client, and may accept further messages.
+ */
 export enum TaskState {
   /** TASK_STATE_UNSPECIFIED - The task is in an unknown or indeterminate state. */
   TASK_STATE_UNSPECIFIED = 0,
@@ -37,68 +47,6 @@ export enum TaskState {
   UNRECOGNIZED = -1,
 }
 
-export function taskStateFromJSON(object: any): TaskState {
-  switch (object) {
-    case 0:
-    case "TASK_STATE_UNSPECIFIED":
-      return TaskState.TASK_STATE_UNSPECIFIED;
-    case 1:
-    case "TASK_STATE_SUBMITTED":
-      return TaskState.TASK_STATE_SUBMITTED;
-    case 2:
-    case "TASK_STATE_WORKING":
-      return TaskState.TASK_STATE_WORKING;
-    case 3:
-    case "TASK_STATE_COMPLETED":
-      return TaskState.TASK_STATE_COMPLETED;
-    case 4:
-    case "TASK_STATE_FAILED":
-      return TaskState.TASK_STATE_FAILED;
-    case 5:
-    case "TASK_STATE_CANCELED":
-      return TaskState.TASK_STATE_CANCELED;
-    case 6:
-    case "TASK_STATE_INPUT_REQUIRED":
-      return TaskState.TASK_STATE_INPUT_REQUIRED;
-    case 7:
-    case "TASK_STATE_REJECTED":
-      return TaskState.TASK_STATE_REJECTED;
-    case 8:
-    case "TASK_STATE_AUTH_REQUIRED":
-      return TaskState.TASK_STATE_AUTH_REQUIRED;
-    case -1:
-    case "UNRECOGNIZED":
-    default:
-      return TaskState.UNRECOGNIZED;
-  }
-}
-
-export function taskStateToJSON(object: TaskState): string {
-  switch (object) {
-    case TaskState.TASK_STATE_UNSPECIFIED:
-      return "TASK_STATE_UNSPECIFIED";
-    case TaskState.TASK_STATE_SUBMITTED:
-      return "TASK_STATE_SUBMITTED";
-    case TaskState.TASK_STATE_WORKING:
-      return "TASK_STATE_WORKING";
-    case TaskState.TASK_STATE_COMPLETED:
-      return "TASK_STATE_COMPLETED";
-    case TaskState.TASK_STATE_FAILED:
-      return "TASK_STATE_FAILED";
-    case TaskState.TASK_STATE_CANCELED:
-      return "TASK_STATE_CANCELED";
-    case TaskState.TASK_STATE_INPUT_REQUIRED:
-      return "TASK_STATE_INPUT_REQUIRED";
-    case TaskState.TASK_STATE_REJECTED:
-      return "TASK_STATE_REJECTED";
-    case TaskState.TASK_STATE_AUTH_REQUIRED:
-      return "TASK_STATE_AUTH_REQUIRED";
-    case TaskState.UNRECOGNIZED:
-    default:
-      return "UNRECOGNIZED";
-  }
-}
-
 /** Defines the sender of a message in A2A protocol communication. */
 export enum Role {
   /** ROLE_UNSPECIFIED - The role is unspecified. */
@@ -110,45 +58,13 @@ export enum Role {
   UNRECOGNIZED = -1,
 }
 
-export function roleFromJSON(object: any): Role {
-  switch (object) {
-    case 0:
-    case "ROLE_UNSPECIFIED":
-      return Role.ROLE_UNSPECIFIED;
-    case 1:
-    case "ROLE_USER":
-      return Role.ROLE_USER;
-    case 2:
-    case "ROLE_AGENT":
-      return Role.ROLE_AGENT;
-    case -1:
-    case "UNRECOGNIZED":
-    default:
-      return Role.UNRECOGNIZED;
-  }
-}
-
-export function roleToJSON(object: Role): string {
-  switch (object) {
-    case Role.ROLE_UNSPECIFIED:
-      return "ROLE_UNSPECIFIED";
-    case Role.ROLE_USER:
-      return "ROLE_USER";
-    case Role.ROLE_AGENT:
-      return "ROLE_AGENT";
-    case Role.UNRECOGNIZED:
-    default:
-      return "UNRECOGNIZED";
-  }
-}
-
 /** Configuration of a send message request. */
 export interface SendMessageConfiguration {
   /**
    * A list of media types the client is prepared to accept for response parts.
    * Agents SHOULD use this to tailor their output.
    */
-  acceptedOutputModes?: string[] | undefined;
+  acceptedOutputModes?: string[];
   /**
    * Configuration for the agent to send push notifications for task updates.
    * Task id should be empty when sending this configuration in a `SendMessage` request.
@@ -157,12 +73,24 @@ export interface SendMessageConfiguration {
     | TaskPushNotificationConfig
     | undefined;
   /**
-   * The maximum number of most recent messages from the task's history to retrieve in
-   * the response. An unset value means the client does not impose any limit. A
-   * value of zero is a request to not include any messages. The server MUST NOT
-   * return more messages than the provided value, but MAY apply a lower limit.
+   * Deprecated: use `timeline_length` instead. The maximum number of most recent
+   * messages from the task's history to retrieve in the response. An unset value
+   * means the client does not impose any limit. A value of zero is a request to
+   * not include any messages. The server MUST NOT return more messages than the
+   * provided value, but MAY apply a lower limit. Removed in 2.0. See ADR-002.
+   *
+   * @deprecated
    */
   historyLength?:
+    | number
+    | undefined;
+  /**
+   * Optional. The maximum number of most recent `timeline` entries to retrieve
+   * in the response. An unset value means the client does not impose any limit;
+   * a value of zero requests no entries. The server MUST NOT return more entries
+   * than this value, but MAY apply a lower limit. See ADR-002.
+   */
+  timelineLength?:
     | number
     | undefined;
   /**
@@ -172,7 +100,15 @@ export interface SendMessageConfiguration {
    * terminal (`COMPLETED`, `FAILED`, `CANCELED`, `REJECTED`) or interrupted
    * (`INPUT_REQUIRED`, `AUTH_REQUIRED`) state before returning.
    */
-  returnImmediately?: boolean | undefined;
+  returnImmediately?: boolean;
+  /**
+   * Optional. If set, the server MUST reject the request with an appropriate
+   * error (HTTP 409 Conflict / gRPC ABORTED) if the task's
+   * current generation does not equal this value at the time the message is
+   * processed. Use this to implement optimistic concurrency control and
+   * prevent lost-update races when multiple clients interact with the same task.
+   */
+  ifGenerationMatch?: number | undefined;
 }
 
 /**
@@ -191,21 +127,45 @@ export interface Task {
    * Unique identifier (e.g. UUID) for the contextual collection of interactions
    * (tasks and messages).
    */
-  contextId?: string | undefined;
+  contextId?: string;
   /** The current status of a `Task`, including `state` and a `message`. */
   status: TaskStatus;
   /** A set of output artifacts for a `Task`. */
-  artifacts?: Artifact[] | undefined;
+  artifacts?: Artifact[];
   /**
    * protolint:disable REPEATED_FIELD_NAMES_PLURALIZED
-   * The history of interactions from a `Task`.
+   * Deprecated: read the task `timeline` instead, which records the interaction
+   * (agent status entries and client messages) in generation order. Servers
+   * continue to populate `history` throughout the v1.x line for backward
+   * compatibility; it is removed in 2.0. See ADR-002.
+   *
+   * @deprecated
    */
-  history?: Message[] | undefined;
+  history?: Message[];
+  /**
+   * Optional. The coherent, generation-ordered record of the interaction: agent
+   * status entries and client messages. Each status entry corresponds to a
+   * `TaskStatusUpdateEvent` already delivered on the wire, so no new event type
+   * is required to stream it. See ADR-002.
+   */
+  timeline?: TimelineEntry[];
   /**
    * protolint:enable REPEATED_FIELD_NAMES_PLURALIZED
    * A key/value object to store custom metadata about a task.
    */
-  metadata?: { [key: string]: any } | undefined;
+  metadata?:
+    | { [key: string]: any }
+    | undefined;
+  /**
+   * Sequentially increasing counter incremented by exactly 1 by the server on
+   * every state-changing mutation to this task, with each mutation mapping 1:1
+   * to one event. Mutations include: a status update recorded as a
+   * `TimelineEntry` (any `TaskStatusUpdateEvent`, including a progress message
+   * that does not change `TaskState`); and an `Artifact` addition or update.
+   * Starts at 1 when the task is created.
+   * May be used for event ordering, long-polling, and optimistic concurrency.
+   */
+  generation?: number;
 }
 
 /** A container for the status of a task */
@@ -248,12 +208,12 @@ export interface Part {
     | { [key: string]: any }
     | undefined;
   /** An optional `filename` for the file (e.g., "document.pdf"). */
-  filename?: string | undefined;
+  filename?: string;
   /**
    * The `media_type` (MIME type) of the part content (e.g., "text/plain", "application/json", "image/png").
    * This field is available for all part types.
    */
-  mediaType?: string | undefined;
+  mediaType?: string;
 }
 
 /**
@@ -268,9 +228,9 @@ export interface Message {
   /** The unique identifier (e.g. UUID) of the message. This is created by the message creator. */
   messageId: string;
   /** Optional. The context id of the message. If set, the message will be associated with the given context. */
-  contextId?: string | undefined;
+  contextId?: string;
   /** Optional. The task id of the message. If set, the message will be associated with the given task. */
-  taskId?: string | undefined;
+  taskId?: string;
   /** Identifies the sender of the message. */
   role: Role;
   /** Parts is the container of the message content. */
@@ -280,9 +240,9 @@ export interface Message {
     | { [key: string]: any }
     | undefined;
   /** The URIs of extensions that are present or contributed to this Message. */
-  extensions?: string[] | undefined;
+  extensions?: string[];
   /** A list of task IDs that this message references for additional context. */
-  referenceTaskIds?: string[] | undefined;
+  referenceTaskIds?: string[];
 }
 
 /** Artifacts represent task outputs. */
@@ -290,9 +250,9 @@ export interface Artifact {
   /** Unique identifier (e.g. UUID) for the artifact. It must be unique within a task. */
   artifactId: string;
   /** A human readable name for the artifact. */
-  name?: string | undefined;
+  name?: string;
   /** Optional. A human readable description of the artifact. */
-  description?: string | undefined;
+  description?: string;
   /** The content of the artifact. Must contain at least one part. */
   parts: Part[];
   /** Optional. Metadata included with the artifact. */
@@ -300,7 +260,81 @@ export interface Artifact {
     | { [key: string]: any }
     | undefined;
   /** The URIs of extensions that are present or contributed to this Artifact. */
-  extensions?: string[] | undefined;
+  extensions?: string[];
+  /** Optional. The task `generation` at which this artifact first appeared. */
+  startGeneration?: number;
+  /**
+   * Optional. The task `generation` at which this artifact was completed; unset
+   * while it is still streaming.
+   */
+  endGeneration?: number;
+  /**
+   * Optional. The originator of this artifact. Artifacts are agent outputs by
+   * default (`ROLE_AGENT`); an artifact written by the client is `ROLE_USER`.
+   */
+  role?: Role;
+}
+
+/**
+ * `TimelineEntry` is a single, generation-ordered entry in a task's timeline.
+ * The timeline is the coherent, replayable record of the interaction on the
+ * wire: agent status progression (each `TaskStatus` carrying the agent's
+ * `message` and state) interleaved with client messages, in the order they
+ * occurred. Agent status entries are delivered on the wire by the existing
+ * `TaskStatusUpdateEvent`, so the timeline needs no new event type. The `entry`
+ * is a `oneof` so additional entry kinds can be added later; clients MUST fail
+ * open and skip an entry whose `entry` kind they do not recognise (its
+ * `generation` is still accounted for). See ADR-002.
+ */
+export interface TimelineEntry {
+  /** The content of this timeline entry. */
+  entry?:
+    | //
+    /**
+     * A standalone message recorded in the timeline, used for client input
+     * (`ROLE_USER`). Agent messages are carried by `status` entries.
+     */
+    { $case: "message"; value: Message }
+    | //
+    /**
+     * An agent status recorded in the timeline: the state plus the agent's
+     * `message` at that point. Streamed via `TaskStatusUpdateEvent`.
+     */
+    { $case: "status"; value: TaskStatus }
+    | undefined;
+  /**
+   * The task's `generation` at the point this entry was appended. Entries are
+   * ordered by this value, establishing a total order independent of wall-clock
+   * time. These values are monotonic but NOT contiguous: other mutations
+   * (notably `Artifact` updates) also advance `generation`, so gaps between
+   * entries are expected, and artifacts are placed relative to entries via their
+   * `start_generation`/`end_generation` (see `Task.generation`).
+   */
+  generation: number;
+}
+
+/**
+ * An event sent by the server to notify clients of a new message added to the task (e.g. client input).
+ * Emitted only to clients that negotiated a compatible protocol version (>= 1.1).
+ */
+export interface TaskMessageUpdateEvent {
+  /** The ID of the task that the message belongs to. */
+  taskId: string;
+  /** The ID of the context that this task belongs to. */
+  contextId: string;
+  /** The message that was appended to the task. */
+  message:
+    | Message
+    | undefined;
+  /** Optional. Metadata associated with the message update. */
+  metadata?:
+    | { [key: string]: any }
+    | undefined;
+  /**
+   * The task's `generation` after this message was appended, allowing clients
+   * to order it correctly in the timeline and detect missed events.
+   */
+  generation: number;
 }
 
 /** An event sent by the agent to notify the client of a change in a task's status. */
@@ -312,7 +346,15 @@ export interface TaskStatusUpdateEvent {
   /** The new status of the task. */
   status: TaskStatus;
   /** Optional. Metadata associated with the task update. */
-  metadata?: { [key: string]: any } | undefined;
+  metadata?:
+    | { [key: string]: any }
+    | undefined;
+  /**
+   * The task's generation after this update was applied. Clients can use this
+   * to detect missed events (a gap in generation values) and to correlate
+   * events with a specific task snapshot.
+   */
+  generation?: number;
 }
 
 /** A task delta where an artifact has been generated. */
@@ -327,11 +369,19 @@ export interface TaskArtifactUpdateEvent {
    * If true, the content of this artifact should be appended to a previously
    * sent artifact with the same ID.
    */
-  append?: boolean | undefined;
+  append?: boolean;
   /** If true, this is the final chunk of the artifact. */
-  lastChunk?: boolean | undefined;
+  lastChunk?: boolean;
   /** Optional. Metadata associated with the artifact update. */
-  metadata?: { [key: string]: any } | undefined;
+  metadata?:
+    | { [key: string]: any }
+    | undefined;
+  /**
+   * The task's generation after this artifact update was applied. Clients can
+   * use this to detect missed events (a gap in generation values) and to
+   * correlate events with a specific task snapshot.
+   */
+  generation?: number;
 }
 
 /** Defines authentication details, used for push notifications. */
@@ -343,7 +393,7 @@ export interface AuthenticationInfo {
    */
   scheme: string;
   /** Push Notification credentials. Format depends on the scheme (e.g., token for Bearer). */
-  credentials?: string | undefined;
+  credentials?: string;
 }
 
 /**
@@ -352,8 +402,9 @@ export interface AuthenticationInfo {
  */
 export interface AgentInterface {
   /**
-   * The URL where this interface is available. Must be a valid absolute HTTPS URL in production.
-   * Example: "https://api.example.com/a2a/v1", "https://grpc.example.com/a2a"
+   * The URL or address where this interface is available. For HTTP-based transports, must be a valid absolute
+   * HTTPS URL in production. For gRPC, the address should be in the format "hostname:port".
+   * Example: "https://api.example.com/a2a/v1", "grpc.example.com:443"
    */
   url: string;
   /**
@@ -362,8 +413,15 @@ export interface AgentInterface {
    * supported are `JSONRPC`, `GRPC` and `HTTP+JSON`.
    */
   protocolBinding: string;
-  /** Tenant ID to be used in the request when calling the agent. */
-  tenant?: string | undefined;
+  /**
+   * Optional. An opaque string used for routing requests to a specific agent
+   * or tenant when multiple agents are served behind a single A2A endpoint.
+   * When set, clients MUST include this value in the `tenant` field of all
+   * request messages sent to this interface. The server is responsible for
+   * interpreting the value and routing requests accordingly; the protocol
+   * does not define its format or semantics.
+   */
+  tenant?: string;
   /**
    * The version of the A2A protocol this interface exposes.
    * Use the latest supported minor version per major version.
@@ -408,9 +466,9 @@ export interface AgentCard {
   /** A2A Capability set supported by the agent. */
   capabilities: AgentCapabilities;
   /** The security scheme details used for authenticating with this agent. */
-  securitySchemes?: { [key: string]: SecurityScheme } | undefined;
+  securitySchemes?: { [key: string]: SecurityScheme };
   /** Security requirements for contacting the agent. */
-  securityRequirements?: SecurityRequirement[] | undefined;
+  securityRequirements?: SecurityRequirement[];
   /**
    * protolint:enable REPEATED_FIELD_NAMES_PLURALIZED
    * The set of interaction modes that the agent supports across all skills.
@@ -426,7 +484,7 @@ export interface AgentCard {
    */
   skills: AgentSkill[];
   /** JSON Web Signatures computed for this `AgentCard`. */
-  signatures?: AgentCardSignature[] | undefined;
+  signatures?: AgentCardSignature[];
   /** Optional. A URL to an icon for the agent. */
   iconUrl?: string | undefined;
 }
@@ -461,19 +519,26 @@ export interface AgentCapabilities {
     | boolean
     | undefined;
   /** A list of protocol extensions supported by the agent. */
-  extensions?: AgentExtension[] | undefined;
+  extensions?: AgentExtension[];
   /** Indicates if the agent supports providing an extended agent card when authenticated. */
-  extendedAgentCard?: boolean | undefined;
+  extendedAgentCard?:
+    | boolean
+    | undefined;
+  /**
+   * Indicates if the agent accepts client-written artifacts (`ROLE_USER`) in
+   * `SendMessageRequest.artifact_updates`.
+   */
+  userArtifacts?: boolean | undefined;
 }
 
 /** A declaration of a protocol extension supported by an Agent. */
 export interface AgentExtension {
   /** The unique URI identifying the extension. */
-  uri?: string | undefined;
+  uri?: string;
   /** A human-readable description of how this agent uses the extension. */
-  description?: string | undefined;
+  description?: string;
   /** If true, the client must understand and comply with the extension's requirements. */
-  required?: boolean | undefined;
+  required?: boolean;
   /** Optional. Extension-specific configuration parameters. */
   params?: { [key: string]: any } | undefined;
 }
@@ -489,13 +554,13 @@ export interface AgentSkill {
   /** A set of keywords describing the skill's capabilities. */
   tags: string[];
   /** Example prompts or scenarios that this skill can handle. */
-  examples?: string[] | undefined;
+  examples?: string[];
   /** The set of supported input media types for this skill, overriding the agent's defaults. */
-  inputModes?: string[] | undefined;
+  inputModes?: string[];
   /** The set of supported output media types for this skill, overriding the agent's defaults. */
-  outputModes?: string[] | undefined;
+  outputModes?: string[];
   /** Security schemes necessary for this skill. */
-  securityRequirements?: SecurityRequirement[] | undefined;
+  securityRequirements?: SecurityRequirement[];
 }
 
 /**
@@ -518,21 +583,32 @@ export interface AgentCardSignature {
 
 /** A container associating a push notification configuration with a specific task. */
 export interface TaskPushNotificationConfig {
-  /** Optional. Tenant ID. */
-  tenant?: string | undefined;
+  /**
+   * Optional. Opaque routing identifier. Must match the `tenant` value from
+   * the selected `AgentInterface` in the Agent Card when that field is set.
+   */
+  tenant?: string;
   /**
    * The push notification configuration details.
    * A unique identifier (e.g. UUID) for this push notification configuration.
    */
-  id?: string | undefined;
+  id?: string;
   /** The ID of the task this configuration is associated with. */
-  taskId?: string | undefined;
+  taskId?: string;
   /** The URL where the notification should be sent. */
   url: string;
   /** A token unique for this task or session. */
-  token?: string | undefined;
+  token?: string;
   /** Authentication information required to send the notification. */
-  authentication?: AuthenticationInfo | undefined;
+  authentication?:
+    | AuthenticationInfo
+    | undefined;
+  /**
+   * Optional. The A2A protocol version to use when delivering the notification.
+   * Defaults to the version of the request that created the configuration,
+   * or "1.0" if unset.
+   */
+  protocolVersion?: string;
 }
 
 /**
@@ -541,13 +617,13 @@ export interface TaskPushNotificationConfig {
  */
 export interface StringList {
   /** The individual string values. */
-  list?: string[] | undefined;
+  list?: string[];
 }
 
 /** Defines the security requirements for an agent. */
 export interface SecurityRequirement {
   /** A map of security schemes to the required scopes. */
-  schemes?: { [key: string]: StringList } | undefined;
+  schemes?: { [key: string]: StringList };
 }
 
 export interface SecurityRequirement_SchemesEntry {
@@ -583,7 +659,7 @@ export interface SecurityScheme {
 /** Defines a security scheme using an API key. */
 export interface APIKeySecurityScheme {
   /** An optional description for the security scheme. */
-  description?: string | undefined;
+  description?: string;
   /** The location of the API key. Valid values are "query", "header", or "cookie". */
   location: string;
   /** The name of the header, query, or cookie parameter to be used. */
@@ -593,7 +669,7 @@ export interface APIKeySecurityScheme {
 /** Defines a security scheme using HTTP authentication. */
 export interface HTTPAuthSecurityScheme {
   /** An optional description for the security scheme. */
-  description?: string | undefined;
+  description?: string;
   /**
    * The name of the HTTP Authentication scheme to be used in the Authorization header,
    * as defined in RFC7235 (e.g., "Bearer").
@@ -604,26 +680,26 @@ export interface HTTPAuthSecurityScheme {
    * A hint to the client to identify how the bearer token is formatted (e.g., "JWT").
    * Primarily for documentation purposes.
    */
-  bearerFormat?: string | undefined;
+  bearerFormat?: string;
 }
 
 /** Defines a security scheme using OAuth 2.0. */
 export interface OAuth2SecurityScheme {
   /** An optional description for the security scheme. */
-  description?: string | undefined;
+  description?: string;
   /** An object containing configuration information for the supported OAuth 2.0 flows. */
   flows: OAuthFlows;
   /**
    * URL to the OAuth2 authorization server metadata [RFC 8414](https://datatracker.ietf.org/doc/html/rfc8414).
    * TLS is required.
    */
-  oauth2MetadataUrl?: string | undefined;
+  oauth2MetadataUrl?: string;
 }
 
 /** Defines a security scheme using OpenID Connect. */
 export interface OpenIdConnectSecurityScheme {
   /** An optional description for the security scheme. */
-  description?: string | undefined;
+  description?: string;
   /** The [OpenID Connect Discovery URL](https://openid.net/specs/openid-connect-discovery-1_0.html) for the OIDC provider's metadata. */
   openIdConnectUrl: string;
 }
@@ -631,7 +707,7 @@ export interface OpenIdConnectSecurityScheme {
 /** Defines a security scheme using mTLS authentication. */
 export interface MutualTlsSecurityScheme {
   /** An optional description for the security scheme. */
-  description?: string | undefined;
+  description?: string;
 }
 
 /** Defines the configuration for the supported OAuth 2.0 flows. */
@@ -662,14 +738,14 @@ export interface AuthorizationCodeOAuthFlow {
   /** The token URL to be used for this flow. */
   tokenUrl: string;
   /** The URL to be used for obtaining refresh tokens. */
-  refreshUrl?: string | undefined;
+  refreshUrl?: string;
   /** The available scopes for the OAuth2 security scheme. */
   scopes: { [key: string]: string };
   /**
    * Indicates if PKCE (RFC 7636) is required for this flow.
    * PKCE should always be used for public clients and is recommended for all clients.
    */
-  pkceRequired?: boolean | undefined;
+  pkceRequired?: boolean;
 }
 
 export interface AuthorizationCodeOAuthFlow_ScopesEntry {
@@ -682,7 +758,7 @@ export interface ClientCredentialsOAuthFlow {
   /** The token URL to be used for this flow. */
   tokenUrl: string;
   /** The URL to be used for obtaining refresh tokens. */
-  refreshUrl?: string | undefined;
+  refreshUrl?: string;
   /** The available scopes for the OAuth2 security scheme. */
   scopes: { [key: string]: string };
 }
@@ -698,17 +774,17 @@ export interface ImplicitOAuthFlow {
    * The authorization URL to be used for this flow. This MUST be in the
    * form of a URL. The OAuth2 standard requires the use of TLS
    */
-  authorizationUrl?: string | undefined;
+  authorizationUrl?: string;
   /**
    * The URL to be used for obtaining refresh tokens. This MUST be in the
    * form of a URL. The OAuth2 standard requires the use of TLS.
    */
-  refreshUrl?: string | undefined;
+  refreshUrl?: string;
   /**
    * The available scopes for the OAuth2 security scheme. A map between the
    * scope name and a short description for it. The map MAY be empty.
    */
-  scopes?: { [key: string]: string } | undefined;
+  scopes?: { [key: string]: string };
 }
 
 export interface ImplicitOAuthFlow_ScopesEntry {
@@ -722,17 +798,17 @@ export interface PasswordOAuthFlow {
    * The token URL to be used for this flow. This MUST be in the form of a URL.
    * The OAuth2 standard requires the use of TLS.
    */
-  tokenUrl?: string | undefined;
+  tokenUrl?: string;
   /**
    * The URL to be used for obtaining refresh tokens. This MUST be in the
    * form of a URL. The OAuth2 standard requires the use of TLS.
    */
-  refreshUrl?: string | undefined;
+  refreshUrl?: string;
   /**
    * The available scopes for the OAuth2 security scheme. A map between the
    * scope name and a short description for it. The map MAY be empty.
    */
-  scopes?: { [key: string]: string } | undefined;
+  scopes?: { [key: string]: string };
 }
 
 export interface PasswordOAuthFlow_ScopesEntry {
@@ -751,7 +827,7 @@ export interface DeviceCodeOAuthFlow {
   /** The token URL to be used for this flow. */
   tokenUrl: string;
   /** The URL to be used for obtaining refresh tokens. */
-  refreshUrl?: string | undefined;
+  refreshUrl?: string;
   /** The available scopes for the OAuth2 security scheme. */
   scopes: { [key: string]: string };
 }
@@ -763,41 +839,115 @@ export interface DeviceCodeOAuthFlow_ScopesEntry {
 
 /** Represents a request for the `SendMessage` method. */
 export interface SendMessageRequest {
-  /** Optional. Tenant ID, provided as a path parameter. */
-  tenant?: string | undefined;
-  /** The message to send to the agent. */
-  message: Message;
+  /**
+   * Optional. Opaque routing identifier. Must match the `tenant` value from
+   * the selected `AgentInterface` in the Agent Card when that field is set.
+   */
+  tenant?: string;
+  /**
+   * The message to send to the agent. Required when creating a task (when no
+   * `task_id` is provided); may be omitted only when sending `artifact_updates`
+   * to an existing task.
+   */
+  message?:
+    | Message
+    | undefined;
   /** Configuration for the send request. */
   configuration?:
     | SendMessageConfiguration
     | undefined;
   /** A flexible key-value map for passing additional context or parameters. */
-  metadata?: { [key: string]: any } | undefined;
+  metadata?:
+    | { [key: string]: any }
+    | undefined;
+  /**
+   * Optional. Client-written artifact updates to send alongside `message` (for
+   * example, initial input artifacts when creating a task) or on their own to
+   * an existing task. Requires `AgentCard.capabilities.user_artifacts` to be
+   * `true`. The `generation` field on each update is owned by the server:
+   * clients MUST leave it unset and servers MUST ignore any value sent.
+   */
+  artifactUpdates?: TaskArtifactUpdateEvent[];
+}
+
+/**
+ * A wrapper object used in streaming operations to encapsulate different types of client input.
+ * New `payload` kinds MAY be added in future minor versions. A server that
+ * receives a request whose payload kind it does not recognise MUST reject that
+ * request (on a live stream, with a `StreamError`) rather than terminating the
+ * stream.
+ */
+export interface StreamRequest {
+  /**
+   * Optional. Opaque routing identifier. Must match the `tenant` value from
+   * the selected `AgentInterface` in the Agent Card when that field is set.
+   */
+  tenant?: string;
+  /** The payload of the stream request. */
+  payload?:
+    | //
+    /** Send a message on the stream, optionally with per-request configuration. */
+    { $case: "sendMessage"; value: SendMessageRequest }
+    | //
+    /**
+     * Attach to an existing task. Only valid as the first request of a stream;
+     * a server that receives it later MUST reject it with a `StreamError`.
+     */
+    { $case: "subscribe"; value: SubscribeToTaskRequest }
+    | undefined;
 }
 
 /** Represents a request for the `GetTask` method. */
 export interface GetTaskRequest {
-  /** Optional. Tenant ID, provided as a path parameter. */
-  tenant?: string | undefined;
+  /**
+   * Optional. Opaque routing identifier. Must match the `tenant` value from
+   * the selected `AgentInterface` in the Agent Card when that field is set.
+   */
+  tenant?: string;
   /** The resource ID of the task to retrieve. */
   id: string;
   /**
-   * The maximum number of most recent messages from the task's history to retrieve. An
-   * unset value means the client does not impose any limit. A value of zero is
-   * a request to not include any messages. The server MUST NOT return more
-   * messages than the provided value, but MAY apply a lower limit.
+   * Deprecated: use `timeline_length` instead. The maximum number of most recent
+   * messages from the task's history to retrieve. An unset value means the
+   * client does not impose any limit. A value of zero is a request to not
+   * include any messages. The server MUST NOT return more messages than the
+   * provided value, but MAY apply a lower limit. Removed in 2.0. See ADR-002.
+   *
+   * @deprecated
    */
-  historyLength?: number | undefined;
+  historyLength?:
+    | number
+    | undefined;
+  /**
+   * Optional. The maximum number of most recent `timeline` entries to retrieve.
+   * An unset value means the client does not impose any limit; a value of zero
+   * requests no entries. The server MUST NOT return more entries than this
+   * value, but MAY apply a lower limit. See ADR-002.
+   */
+  timelineLength?:
+    | number
+    | undefined;
+  /**
+   * Optional. If set, the server SHOULD NOT return until the task's generation
+   * is strictly greater than this value, enabling efficient long-polling.
+   * The server MAY return earlier (e.g. on timeout) with the current task state.
+   * If the task's current generation already exceeds this value the server
+   * MUST return immediately.
+   */
+  currentGeneration?: number | undefined;
 }
 
 /** Parameters for listing tasks with optional filtering criteria. */
 export interface ListTasksRequest {
-  /** Tenant ID, provided as a path parameter. */
-  tenant?: string | undefined;
+  /**
+   * Optional. Opaque routing identifier. Must match the `tenant` value from
+   * the selected `AgentInterface` in the Agent Card when that field is set.
+   */
+  tenant?: string;
   /** Filter tasks by context ID to get tasks from a specific conversation or session. */
-  contextId?: string | undefined;
+  contextId?: string;
   /** Filter tasks by their current status state. */
-  status?: TaskState | undefined;
+  status?: TaskState;
   /**
    * The maximum number of tasks to return. The service may return fewer than this value.
    * If unspecified, at most 50 tasks will be returned.
@@ -812,9 +962,21 @@ export interface ListTasksRequest {
    * `ListTasksResponse.next_page_token`.
    * Provide this to retrieve the subsequent page.
    */
-  pageToken?: string | undefined;
-  /** The maximum number of messages to include in each task's history. */
+  pageToken?: string;
+  /**
+   * Deprecated: use `timeline_length` instead. The maximum number of messages to
+   * include in each task's history. Removed in 2.0. See ADR-002.
+   *
+   * @deprecated
+   */
   historyLength?:
+    | number
+    | undefined;
+  /**
+   * Optional. The maximum number of `timeline` entries to include in each task.
+   * See ADR-002.
+   */
+  timelineLength?:
     | number
     | undefined;
   /**
@@ -845,8 +1007,11 @@ export interface ListTasksResponse {
 
 /** Represents a request for the `CancelTask` method. */
 export interface CancelTaskRequest {
-  /** Optional. Tenant ID, provided as a path parameter. */
-  tenant?: string | undefined;
+  /**
+   * Optional. Opaque routing identifier. Must match the `tenant` value from
+   * the selected `AgentInterface` in the Agent Card when that field is set.
+   */
+  tenant?: string;
   /** The resource ID of the task to cancel. */
   id: string;
   /** A flexible key-value map for passing additional context or parameters. */
@@ -855,8 +1020,11 @@ export interface CancelTaskRequest {
 
 /** Represents a request for the `GetTaskPushNotificationConfig` method. */
 export interface GetTaskPushNotificationConfigRequest {
-  /** Optional. Tenant ID, provided as a path parameter. */
-  tenant?: string | undefined;
+  /**
+   * Optional. Opaque routing identifier. Must match the `tenant` value from
+   * the selected `AgentInterface` in the Agent Card when that field is set.
+   */
+  tenant?: string;
   /** The parent task resource ID. */
   taskId: string;
   /** The resource ID of the configuration to retrieve. */
@@ -865,8 +1033,11 @@ export interface GetTaskPushNotificationConfigRequest {
 
 /** Represents a request for the `DeleteTaskPushNotificationConfig` method. */
 export interface DeleteTaskPushNotificationConfigRequest {
-  /** Optional. Tenant ID, provided as a path parameter. */
-  tenant?: string | undefined;
+  /**
+   * Optional. Opaque routing identifier. Must match the `tenant` value from
+   * the selected `AgentInterface` in the Agent Card when that field is set.
+   */
+  tenant?: string;
   /** The parent task resource ID. */
   taskId: string;
   /** The resource ID of the configuration to delete. */
@@ -875,28 +1046,43 @@ export interface DeleteTaskPushNotificationConfigRequest {
 
 /** Represents a request for the `SubscribeToTask` method. */
 export interface SubscribeToTaskRequest {
-  /** Optional. Tenant ID, provided as a path parameter. */
-  tenant?: string | undefined;
+  /**
+   * Optional. Opaque routing identifier. Must match the `tenant` value from
+   * the selected `AgentInterface` in the Agent Card when that field is set.
+   */
+  tenant?: string;
   /** The resource ID of the task to subscribe to. */
   id: string;
+  /**
+   * Optional. Resume after this `generation`: the server replays only what
+   * followed it and does NOT open with a `Task` snapshot. When unset, the
+   * server opens with a `Task` snapshot and streams onward from it.
+   */
+  lastSeenGeneration?: number | undefined;
 }
 
 /** Represents a request for the `ListTaskPushNotificationConfigs` method. */
 export interface ListTaskPushNotificationConfigsRequest {
-  /** Optional. Tenant ID, provided as a path parameter. */
-  tenant?: string | undefined;
+  /**
+   * Optional. Opaque routing identifier. Must match the `tenant` value from
+   * the selected `AgentInterface` in the Agent Card when that field is set.
+   */
+  tenant?: string;
   /** The parent task resource ID. */
   taskId: string;
   /** The maximum number of configurations to return. */
-  pageSize?: number | undefined;
+  pageSize?: number;
   /** A page token received from a previous `ListTaskPushNotificationConfigsRequest` call. */
-  pageToken?: string | undefined;
+  pageToken?: string;
 }
 
 /** Represents a request for the `GetExtendedAgentCard` method. */
 export interface GetExtendedAgentCardRequest {
-  /** Optional. Tenant ID, provided as a path parameter. */
-  tenant?: string | undefined;
+  /**
+   * Optional. Opaque routing identifier. Must match the `tenant` value from
+   * the selected `AgentInterface` in the Agent Card when that field is set.
+   */
+  tenant?: string;
 }
 
 /** Represents the response for the `SendMessage` method. */
@@ -912,7 +1098,12 @@ export interface SendMessageResponse {
     | undefined;
 }
 
-/** A wrapper object used in streaming operations to encapsulate different types of response data. */
+/**
+ * A wrapper object used in streaming operations to encapsulate different types of response data.
+ * New `payload` kinds MAY be added in future minor versions. A client that
+ * receives a response whose payload kind it does not recognise MUST skip it and
+ * continue reading the stream, rather than failing or closing the stream.
+ */
 export interface StreamResponse {
   /** The payload of the stream response. */
   payload?:
@@ -928,7 +1119,40 @@ export interface StreamResponse {
     | //
     /** An event indicating a task artifact update. */
     { $case: "artifactUpdate"; value: TaskArtifactUpdateEvent }
+    | //
+    /** An event indicating a new message was appended to the task (e.g. client input). */
+    { $case: "messageUpdate"; value: TaskMessageUpdateEvent }
+    | //
+    /** A non-fatal rejection of a single client request on the uplink. */
+    { $case: "error"; value: StreamError }
     | undefined;
+}
+
+/**
+ * A non-fatal error reported on a live stream. It rejects a single client
+ * request without terminating the stream, so the client can correct and retry.
+ * Conditions that make the stream itself unusable remain transport-level errors
+ * and close the stream as before.
+ */
+export interface StreamError {
+  /** The ID of the task the rejected request applied to, when known. */
+  taskId?: string;
+  /**
+   * A machine-readable identifier for the rejection, using the same codes as
+   * the equivalent unary operation (e.g. `INVALID_ARGUMENT` for a malformed
+   * request, `UNAVAILABLE` when the agent is not accepting input right now).
+   */
+  code: string;
+  /** A human readable description of why the request was rejected. */
+  message: string;
+  /**
+   * Optional. The `message_id` of the rejected client `Message`, or the
+   * `artifact_id` of the rejected artifact update, so the client can correlate
+   * the rejection with what it sent.
+   */
+  referenceId?: string;
+  /** Optional. Metadata associated with the rejection. */
+  metadata?: { [key: string]: any } | undefined;
 }
 
 /**
@@ -937,1806 +1161,7 @@ export interface StreamResponse {
  */
 export interface ListTaskPushNotificationConfigsResponse {
   /** The list of push notification configurations. */
-  configs?: TaskPushNotificationConfig[] | undefined;
+  configs?: TaskPushNotificationConfig[];
   /** A token to retrieve the next page of results, or empty if there are no more results in the list. */
-  nextPageToken?: string | undefined;
-}
-
-export const SendMessageConfiguration: MessageFns<SendMessageConfiguration> = {
-  fromJSON(object: any): SendMessageConfiguration {
-    return {
-      acceptedOutputModes: globalThis.Array.isArray(object?.acceptedOutputModes)
-        ? object.acceptedOutputModes.map((e: any) => globalThis.String(e))
-        : globalThis.Array.isArray(object?.accepted_output_modes)
-        ? object.accepted_output_modes.map((e: any) =>
-          globalThis.String(e)
-        )
-        : [],
-      taskPushNotificationConfig: isSet(object.taskPushNotificationConfig)
-        ? TaskPushNotificationConfig.fromJSON(object.taskPushNotificationConfig)
-        : isSet(object.task_push_notification_config)
-        ? TaskPushNotificationConfig.fromJSON(object.task_push_notification_config)
-        : undefined,
-      historyLength: isSet(object.historyLength)
-        ? globalThis.Number(object.historyLength)
-        : isSet(object.history_length)
-        ? globalThis.Number(object.history_length)
-        : undefined,
-      returnImmediately: isSet(object.returnImmediately)
-        ? globalThis.Boolean(object.returnImmediately)
-        : isSet(object.return_immediately)
-        ? globalThis.Boolean(object.return_immediately)
-        : false,
-    };
-  },
-
-  toJSON(message: SendMessageConfiguration): unknown {
-    const obj: any = {};
-    if (message.acceptedOutputModes?.length) {
-      obj.acceptedOutputModes = message.acceptedOutputModes;
-    }
-    if (message.taskPushNotificationConfig !== undefined) {
-      obj.taskPushNotificationConfig = TaskPushNotificationConfig.toJSON(message.taskPushNotificationConfig);
-    }
-    if (message.historyLength !== undefined) {
-      obj.historyLength = Math.round(message.historyLength);
-    }
-    if (message.returnImmediately !== false && message.returnImmediately !== undefined) {
-      obj.returnImmediately = message.returnImmediately;
-    }
-    return obj;
-  },
-};
-
-export const Task: MessageFns<Task> = {
-  fromJSON(object: any): Task {
-    return {
-      id: isSet(object.id) ? globalThis.String(object.id) : "",
-      contextId: isSet(object.contextId)
-        ? globalThis.String(object.contextId)
-        : isSet(object.context_id)
-        ? globalThis.String(object.context_id)
-        : "",
-      status: isSet(object.status) ? TaskStatus.fromJSON(object.status) : (undefined as any),
-      artifacts: globalThis.Array.isArray(object?.artifacts)
-        ? object.artifacts.map((e: any) => Artifact.fromJSON(e))
-        : [],
-      history: globalThis.Array.isArray(object?.history)
-        ? object.history.map((e: any) => Message.fromJSON(e))
-        : [],
-      metadata: isObject(object.metadata) ? object.metadata : undefined,
-    };
-  },
-
-  toJSON(message: Task): unknown {
-    const obj: any = {};
-    if (message.id !== "" && message.id !== undefined) {
-      obj.id = message.id;
-    }
-    if (message.contextId !== "" && message.contextId !== undefined) {
-      obj.contextId = message.contextId;
-    }
-    if (message.status !== undefined) {
-      obj.status = TaskStatus.toJSON(message.status);
-    }
-    if (message.artifacts?.length) {
-      obj.artifacts = message.artifacts.map((e) => Artifact.toJSON(e));
-    }
-    if (message.history?.length) {
-      obj.history = message.history.map((e) => Message.toJSON(e));
-    }
-    if (message.metadata !== undefined) {
-      obj.metadata = message.metadata;
-    }
-    return obj;
-  },
-};
-
-export const TaskStatus: MessageFns<TaskStatus> = {
-  fromJSON(object: any): TaskStatus {
-    return {
-      state: isSet(object.state) ? taskStateFromJSON(object.state) : 0,
-      message: isSet(object.message) ? Message.fromJSON(object.message) : undefined,
-      timestamp: isSet(object.timestamp) ? globalThis.String(object.timestamp) : undefined,
-    };
-  },
-
-  toJSON(message: TaskStatus): unknown {
-    const obj: any = {};
-    if (message.state !== 0 && message.state !== undefined) {
-      obj.state = taskStateToJSON(message.state);
-    }
-    if (message.message !== undefined) {
-      obj.message = Message.toJSON(message.message);
-    }
-    if (message.timestamp !== undefined) {
-      obj.timestamp = message.timestamp;
-    }
-    return obj;
-  },
-};
-
-export const Part: MessageFns<Part> = {
-  fromJSON(object: any): Part {
-    return {
-      content: isSet(object.text)
-        ? { $case: "text", value: globalThis.String(object.text) }
-        : isSet(object.raw)
-        ? { $case: "raw", value: Buffer.from(bytesFromBase64(object.raw)) }
-        : isSet(object.url)
-        ? { $case: "url", value: globalThis.String(object.url) }
-        : isSet(object.data)
-        ? { $case: "data", value: object.data }
-        : undefined,
-      metadata: isObject(object.metadata) ? object.metadata : undefined,
-      filename: isSet(object.filename) ? globalThis.String(object.filename) : "",
-      mediaType: isSet(object.mediaType)
-        ? globalThis.String(object.mediaType)
-        : isSet(object.media_type)
-        ? globalThis.String(object.media_type)
-        : "",
-    };
-  },
-
-  toJSON(message: Part): unknown {
-    const obj: any = {};
-    if (message.content?.$case === "text") {
-      obj.text = message.content.value;
-    } else if (message.content?.$case === "raw") {
-      obj.raw = base64FromBytes(message.content.value);
-    } else if (message.content?.$case === "url") {
-      obj.url = message.content.value;
-    } else if (message.content?.$case === "data") {
-      obj.data = message.content.value;
-    }
-    if (message.metadata !== undefined) {
-      obj.metadata = message.metadata;
-    }
-    if (message.filename !== "" && message.filename !== undefined) {
-      obj.filename = message.filename;
-    }
-    if (message.mediaType !== "" && message.mediaType !== undefined) {
-      obj.mediaType = message.mediaType;
-    }
-    return obj;
-  },
-};
-
-export const Message: MessageFns<Message> = {
-  fromJSON(object: any): Message {
-    return {
-      messageId: isSet(object.messageId)
-        ? globalThis.String(object.messageId)
-        : isSet(object.message_id)
-        ? globalThis.String(object.message_id)
-        : "",
-      contextId: isSet(object.contextId)
-        ? globalThis.String(object.contextId)
-        : isSet(object.context_id)
-        ? globalThis.String(object.context_id)
-        : "",
-      taskId: isSet(object.taskId)
-        ? globalThis.String(object.taskId)
-        : isSet(object.task_id)
-        ? globalThis.String(object.task_id)
-        : "",
-      role: isSet(object.role) ? roleFromJSON(object.role) : 0,
-      parts: globalThis.Array.isArray(object?.parts)
-        ? object.parts.map((e: any) => Part.fromJSON(e))
-        : [],
-      metadata: isObject(object.metadata) ? object.metadata : undefined,
-      extensions: globalThis.Array.isArray(object?.extensions)
-        ? object.extensions.map((e: any) => globalThis.String(e))
-        : [],
-      referenceTaskIds: globalThis.Array.isArray(object?.referenceTaskIds)
-        ? object.referenceTaskIds.map((e: any) => globalThis.String(e))
-        : globalThis.Array.isArray(object?.reference_task_ids)
-        ? object.reference_task_ids.map((e: any) => globalThis.String(e))
-        : [],
-    };
-  },
-
-  toJSON(message: Message): unknown {
-    const obj: any = {};
-    if (message.messageId !== "" && message.messageId !== undefined) {
-      obj.messageId = message.messageId;
-    }
-    if (message.contextId !== "" && message.contextId !== undefined) {
-      obj.contextId = message.contextId;
-    }
-    if (message.taskId !== "" && message.taskId !== undefined) {
-      obj.taskId = message.taskId;
-    }
-    if (message.role !== 0 && message.role !== undefined) {
-      obj.role = roleToJSON(message.role);
-    }
-    if (message.parts?.length) {
-      obj.parts = message.parts.map((e) => Part.toJSON(e));
-    }
-    if (message.metadata !== undefined) {
-      obj.metadata = message.metadata;
-    }
-    if (message.extensions?.length) {
-      obj.extensions = message.extensions;
-    }
-    if (message.referenceTaskIds?.length) {
-      obj.referenceTaskIds = message.referenceTaskIds;
-    }
-    return obj;
-  },
-};
-
-export const Artifact: MessageFns<Artifact> = {
-  fromJSON(object: any): Artifact {
-    return {
-      artifactId: isSet(object.artifactId)
-        ? globalThis.String(object.artifactId)
-        : isSet(object.artifact_id)
-        ? globalThis.String(object.artifact_id)
-        : "",
-      name: isSet(object.name) ? globalThis.String(object.name) : "",
-      description: isSet(object.description) ? globalThis.String(object.description) : "",
-      parts: globalThis.Array.isArray(object?.parts)
-        ? object.parts.map((e: any) => Part.fromJSON(e))
-        : [],
-      metadata: isObject(object.metadata) ? object.metadata : undefined,
-      extensions: globalThis.Array.isArray(object?.extensions)
-        ? object.extensions.map((e: any) => globalThis.String(e))
-        : [],
-    };
-  },
-
-  toJSON(message: Artifact): unknown {
-    const obj: any = {};
-    if (message.artifactId !== "" && message.artifactId !== undefined) {
-      obj.artifactId = message.artifactId;
-    }
-    if (message.name !== "" && message.name !== undefined) {
-      obj.name = message.name;
-    }
-    if (message.description !== "" && message.description !== undefined) {
-      obj.description = message.description;
-    }
-    if (message.parts?.length) {
-      obj.parts = message.parts.map((e) => Part.toJSON(e));
-    }
-    if (message.metadata !== undefined) {
-      obj.metadata = message.metadata;
-    }
-    if (message.extensions?.length) {
-      obj.extensions = message.extensions;
-    }
-    return obj;
-  },
-};
-
-export const TaskStatusUpdateEvent: MessageFns<TaskStatusUpdateEvent> = {
-  fromJSON(object: any): TaskStatusUpdateEvent {
-    return {
-      taskId: isSet(object.taskId)
-        ? globalThis.String(object.taskId)
-        : isSet(object.task_id)
-        ? globalThis.String(object.task_id)
-        : "",
-      contextId: isSet(object.contextId)
-        ? globalThis.String(object.contextId)
-        : isSet(object.context_id)
-        ? globalThis.String(object.context_id)
-        : "",
-      status: isSet(object.status) ? TaskStatus.fromJSON(object.status) : (undefined as any),
-      metadata: isObject(object.metadata) ? object.metadata : undefined,
-    };
-  },
-
-  toJSON(message: TaskStatusUpdateEvent): unknown {
-    const obj: any = {};
-    if (message.taskId !== "" && message.taskId !== undefined) {
-      obj.taskId = message.taskId;
-    }
-    if (message.contextId !== "" && message.contextId !== undefined) {
-      obj.contextId = message.contextId;
-    }
-    if (message.status !== undefined) {
-      obj.status = TaskStatus.toJSON(message.status);
-    }
-    if (message.metadata !== undefined) {
-      obj.metadata = message.metadata;
-    }
-    return obj;
-  },
-};
-
-export const TaskArtifactUpdateEvent: MessageFns<TaskArtifactUpdateEvent> = {
-  fromJSON(object: any): TaskArtifactUpdateEvent {
-    return {
-      taskId: isSet(object.taskId)
-        ? globalThis.String(object.taskId)
-        : isSet(object.task_id)
-        ? globalThis.String(object.task_id)
-        : "",
-      contextId: isSet(object.contextId)
-        ? globalThis.String(object.contextId)
-        : isSet(object.context_id)
-        ? globalThis.String(object.context_id)
-        : "",
-      artifact: isSet(object.artifact) ? Artifact.fromJSON(object.artifact) : (undefined as any),
-      append: isSet(object.append) ? globalThis.Boolean(object.append) : false,
-      lastChunk: isSet(object.lastChunk)
-        ? globalThis.Boolean(object.lastChunk)
-        : isSet(object.last_chunk)
-        ? globalThis.Boolean(object.last_chunk)
-        : false,
-      metadata: isObject(object.metadata) ? object.metadata : undefined,
-    };
-  },
-
-  toJSON(message: TaskArtifactUpdateEvent): unknown {
-    const obj: any = {};
-    if (message.taskId !== "" && message.taskId !== undefined) {
-      obj.taskId = message.taskId;
-    }
-    if (message.contextId !== "" && message.contextId !== undefined) {
-      obj.contextId = message.contextId;
-    }
-    if (message.artifact !== undefined) {
-      obj.artifact = Artifact.toJSON(message.artifact);
-    }
-    if (message.append !== false && message.append !== undefined) {
-      obj.append = message.append;
-    }
-    if (message.lastChunk !== false && message.lastChunk !== undefined) {
-      obj.lastChunk = message.lastChunk;
-    }
-    if (message.metadata !== undefined) {
-      obj.metadata = message.metadata;
-    }
-    return obj;
-  },
-};
-
-export const AuthenticationInfo: MessageFns<AuthenticationInfo> = {
-  fromJSON(object: any): AuthenticationInfo {
-    return {
-      scheme: isSet(object.scheme) ? globalThis.String(object.scheme) : "",
-      credentials: isSet(object.credentials) ? globalThis.String(object.credentials) : "",
-    };
-  },
-
-  toJSON(message: AuthenticationInfo): unknown {
-    const obj: any = {};
-    if (message.scheme !== "" && message.scheme !== undefined) {
-      obj.scheme = message.scheme;
-    }
-    if (message.credentials !== "" && message.credentials !== undefined) {
-      obj.credentials = message.credentials;
-    }
-    return obj;
-  },
-};
-
-export const AgentInterface: MessageFns<AgentInterface> = {
-  fromJSON(object: any): AgentInterface {
-    return {
-      url: isSet(object.url) ? globalThis.String(object.url) : "",
-      protocolBinding: isSet(object.protocolBinding)
-        ? globalThis.String(object.protocolBinding)
-        : isSet(object.protocol_binding)
-        ? globalThis.String(object.protocol_binding)
-        : "",
-      tenant: isSet(object.tenant) ? globalThis.String(object.tenant) : "",
-      protocolVersion: isSet(object.protocolVersion)
-        ? globalThis.String(object.protocolVersion)
-        : isSet(object.protocol_version)
-        ? globalThis.String(object.protocol_version)
-        : "",
-    };
-  },
-
-  toJSON(message: AgentInterface): unknown {
-    const obj: any = {};
-    if (message.url !== "" && message.url !== undefined) {
-      obj.url = message.url;
-    }
-    if (message.protocolBinding !== "" && message.protocolBinding !== undefined) {
-      obj.protocolBinding = message.protocolBinding;
-    }
-    if (message.tenant !== "" && message.tenant !== undefined) {
-      obj.tenant = message.tenant;
-    }
-    if (message.protocolVersion !== "" && message.protocolVersion !== undefined) {
-      obj.protocolVersion = message.protocolVersion;
-    }
-    return obj;
-  },
-};
-
-export const AgentCard: MessageFns<AgentCard> = {
-  fromJSON(object: any): AgentCard {
-    return {
-      name: isSet(object.name) ? globalThis.String(object.name) : "",
-      description: isSet(object.description) ? globalThis.String(object.description) : "",
-      supportedInterfaces: globalThis.Array.isArray(object?.supportedInterfaces)
-        ? object.supportedInterfaces.map((e: any) => AgentInterface.fromJSON(e))
-        : globalThis.Array.isArray(object?.supported_interfaces)
-        ? object.supported_interfaces.map((e: any) => AgentInterface.fromJSON(e))
-        : [],
-      provider: isSet(object.provider) ? AgentProvider.fromJSON(object.provider) : undefined,
-      version: isSet(object.version) ? globalThis.String(object.version) : "",
-      documentationUrl: isSet(object.documentationUrl)
-        ? globalThis.String(object.documentationUrl)
-        : isSet(object.documentation_url)
-        ? globalThis.String(object.documentation_url)
-        : undefined,
-      capabilities: isSet(object.capabilities) ? AgentCapabilities.fromJSON(object.capabilities) : (undefined as any),
-      securitySchemes: isObject(object.securitySchemes)
-        ? (globalThis.Object.entries(object.securitySchemes) as [string, any][]).reduce(
-          (acc: { [key: string]: SecurityScheme }, [key, value]: [string, any]) => {
-            acc[key] = SecurityScheme.fromJSON(value);
-            return acc;
-          },
-          {},
-        )
-        : isObject(object.security_schemes)
-        ? (globalThis.Object.entries(object.security_schemes) as [string, any][]).reduce(
-          (acc: { [key: string]: SecurityScheme }, [key, value]: [string, any]) => {
-            acc[key] = SecurityScheme.fromJSON(value);
-            return acc;
-          },
-          {},
-        )
-        : {},
-      securityRequirements: globalThis.Array.isArray(object?.securityRequirements)
-        ? object.securityRequirements.map((e: any) => SecurityRequirement.fromJSON(e))
-        : globalThis.Array.isArray(object?.security_requirements)
-        ? object.security_requirements.map((e: any) => SecurityRequirement.fromJSON(e))
-        : [],
-      defaultInputModes: globalThis.Array.isArray(object?.defaultInputModes)
-        ? object.defaultInputModes.map((e: any) => globalThis.String(e))
-        : globalThis.Array.isArray(object?.default_input_modes)
-        ? object.default_input_modes.map((e: any) => globalThis.String(e))
-        : [],
-      defaultOutputModes: globalThis.Array.isArray(object?.defaultOutputModes)
-        ? object.defaultOutputModes.map((e: any) => globalThis.String(e))
-        : globalThis.Array.isArray(object?.default_output_modes)
-        ? object.default_output_modes.map((e: any) => globalThis.String(e))
-        : [],
-      skills: globalThis.Array.isArray(object?.skills)
-        ? object.skills.map((e: any) => AgentSkill.fromJSON(e))
-        : [],
-      signatures: globalThis.Array.isArray(object?.signatures)
-        ? object.signatures.map((e: any) => AgentCardSignature.fromJSON(e))
-        : [],
-      iconUrl: isSet(object.iconUrl)
-        ? globalThis.String(object.iconUrl)
-        : isSet(object.icon_url)
-        ? globalThis.String(object.icon_url)
-        : undefined,
-    };
-  },
-
-  toJSON(message: AgentCard): unknown {
-    const obj: any = {};
-    if (message.name !== "" && message.name !== undefined) {
-      obj.name = message.name;
-    }
-    if (message.description !== "" && message.description !== undefined) {
-      obj.description = message.description;
-    }
-    if (message.supportedInterfaces?.length) {
-      obj.supportedInterfaces = message.supportedInterfaces.map((e) => AgentInterface.toJSON(e));
-    }
-    if (message.provider !== undefined) {
-      obj.provider = AgentProvider.toJSON(message.provider);
-    }
-    if (message.version !== "" && message.version !== undefined) {
-      obj.version = message.version;
-    }
-    if (message.documentationUrl !== undefined) {
-      obj.documentationUrl = message.documentationUrl;
-    }
-    if (message.capabilities !== undefined) {
-      obj.capabilities = AgentCapabilities.toJSON(message.capabilities);
-    }
-    if (message.securitySchemes) {
-      const entries = globalThis.Object.entries(message.securitySchemes) as [string, SecurityScheme][];
-      if (entries.length > 0) {
-        obj.securitySchemes = {};
-        entries.forEach(([k, v]) => {
-          obj.securitySchemes[k] = SecurityScheme.toJSON(v);
-        });
-      }
-    }
-    if (message.securityRequirements?.length) {
-      obj.securityRequirements = message.securityRequirements.map((e) => SecurityRequirement.toJSON(e));
-    }
-    if (message.defaultInputModes?.length) {
-      obj.defaultInputModes = message.defaultInputModes;
-    }
-    if (message.defaultOutputModes?.length) {
-      obj.defaultOutputModes = message.defaultOutputModes;
-    }
-    if (message.skills?.length) {
-      obj.skills = message.skills.map((e) => AgentSkill.toJSON(e));
-    }
-    if (message.signatures?.length) {
-      obj.signatures = message.signatures.map((e) => AgentCardSignature.toJSON(e));
-    }
-    if (message.iconUrl !== undefined) {
-      obj.iconUrl = message.iconUrl;
-    }
-    return obj;
-  },
-};
-
-export const AgentCard_SecuritySchemesEntry: MessageFns<AgentCard_SecuritySchemesEntry> = {
-  fromJSON(object: any): AgentCard_SecuritySchemesEntry {
-    return {
-      key: isSet(object.key) ? globalThis.String(object.key) : "",
-      value: isSet(object.value) ? SecurityScheme.fromJSON(object.value) : undefined,
-    };
-  },
-
-  toJSON(message: AgentCard_SecuritySchemesEntry): unknown {
-    const obj: any = {};
-    if (message.key !== "") {
-      obj.key = message.key;
-    }
-    if (message.value !== undefined) {
-      obj.value = SecurityScheme.toJSON(message.value);
-    }
-    return obj;
-  },
-};
-
-export const AgentProvider: MessageFns<AgentProvider> = {
-  fromJSON(object: any): AgentProvider {
-    return {
-      url: isSet(object.url) ? globalThis.String(object.url) : "",
-      organization: isSet(object.organization) ? globalThis.String(object.organization) : "",
-    };
-  },
-
-  toJSON(message: AgentProvider): unknown {
-    const obj: any = {};
-    if (message.url !== "") {
-      obj.url = message.url;
-    }
-    if (message.organization !== "") {
-      obj.organization = message.organization;
-    }
-    return obj;
-  },
-};
-
-export const AgentCapabilities: MessageFns<AgentCapabilities> = {
-  fromJSON(object: any): AgentCapabilities {
-    return {
-      streaming: isSet(object.streaming) ? globalThis.Boolean(object.streaming) : undefined,
-      pushNotifications: isSet(object.pushNotifications)
-        ? globalThis.Boolean(object.pushNotifications)
-        : isSet(object.push_notifications)
-        ? globalThis.Boolean(object.push_notifications)
-        : undefined,
-      extensions: globalThis.Array.isArray(object?.extensions)
-        ? object.extensions.map((e: any) => AgentExtension.fromJSON(e))
-        : [],
-      extendedAgentCard: isSet(object.extendedAgentCard)
-        ? globalThis.Boolean(object.extendedAgentCard)
-        : isSet(object.extended_agent_card)
-        ? globalThis.Boolean(object.extended_agent_card)
-        : undefined,
-    };
-  },
-
-  toJSON(message: AgentCapabilities): unknown {
-    const obj: any = {};
-    if (message.streaming !== undefined) {
-      obj.streaming = message.streaming;
-    }
-    if (message.pushNotifications !== undefined) {
-      obj.pushNotifications = message.pushNotifications;
-    }
-    if (message.extensions?.length) {
-      obj.extensions = message.extensions.map((e) => AgentExtension.toJSON(e));
-    }
-    if (message.extendedAgentCard !== undefined) {
-      obj.extendedAgentCard = message.extendedAgentCard;
-    }
-    return obj;
-  },
-};
-
-export const AgentExtension: MessageFns<AgentExtension> = {
-  fromJSON(object: any): AgentExtension {
-    return {
-      uri: isSet(object.uri) ? globalThis.String(object.uri) : "",
-      description: isSet(object.description) ? globalThis.String(object.description) : "",
-      required: isSet(object.required) ? globalThis.Boolean(object.required) : false,
-      params: isObject(object.params) ? object.params : undefined,
-    };
-  },
-
-  toJSON(message: AgentExtension): unknown {
-    const obj: any = {};
-    if (message.uri !== "" && message.uri !== undefined) {
-      obj.uri = message.uri;
-    }
-    if (message.description !== "" && message.description !== undefined) {
-      obj.description = message.description;
-    }
-    if (message.required !== false && message.required !== undefined) {
-      obj.required = message.required;
-    }
-    if (message.params !== undefined) {
-      obj.params = message.params;
-    }
-    return obj;
-  },
-};
-
-export const AgentSkill: MessageFns<AgentSkill> = {
-  fromJSON(object: any): AgentSkill {
-    return {
-      id: isSet(object.id) ? globalThis.String(object.id) : "",
-      name: isSet(object.name) ? globalThis.String(object.name) : "",
-      description: isSet(object.description) ? globalThis.String(object.description) : "",
-      tags: globalThis.Array.isArray(object?.tags) ? object.tags.map((e: any) => globalThis.String(e)) : [],
-      examples: globalThis.Array.isArray(object?.examples) ? object.examples.map((e: any) => globalThis.String(e)) : [],
-      inputModes: globalThis.Array.isArray(object?.inputModes)
-        ? object.inputModes.map((e: any) => globalThis.String(e))
-        : globalThis.Array.isArray(object?.input_modes)
-        ? object.input_modes.map((e: any) => globalThis.String(e))
-        : [],
-      outputModes: globalThis.Array.isArray(object?.outputModes)
-        ? object.outputModes.map((e: any) => globalThis.String(e))
-        : globalThis.Array.isArray(object?.output_modes)
-        ? object.output_modes.map((e: any) => globalThis.String(e))
-        : [],
-      securityRequirements: globalThis.Array.isArray(object?.securityRequirements)
-        ? object.securityRequirements.map((e: any) => SecurityRequirement.fromJSON(e))
-        : globalThis.Array.isArray(object?.security_requirements)
-        ? object.security_requirements.map((e: any) => SecurityRequirement.fromJSON(e))
-        : [],
-    };
-  },
-
-  toJSON(message: AgentSkill): unknown {
-    const obj: any = {};
-    if (message.id !== "" && message.id !== undefined) {
-      obj.id = message.id;
-    }
-    if (message.name !== "" && message.name !== undefined) {
-      obj.name = message.name;
-    }
-    if (message.description !== "" && message.description !== undefined) {
-      obj.description = message.description;
-    }
-    if (message.tags?.length) {
-      obj.tags = message.tags;
-    }
-    if (message.examples?.length) {
-      obj.examples = message.examples;
-    }
-    if (message.inputModes?.length) {
-      obj.inputModes = message.inputModes;
-    }
-    if (message.outputModes?.length) {
-      obj.outputModes = message.outputModes;
-    }
-    if (message.securityRequirements?.length) {
-      obj.securityRequirements = message.securityRequirements.map((e) => SecurityRequirement.toJSON(e));
-    }
-    return obj;
-  },
-};
-
-export const AgentCardSignature: MessageFns<AgentCardSignature> = {
-  fromJSON(object: any): AgentCardSignature {
-    return {
-      protected: isSet(object.protected) ? globalThis.String(object.protected) : "",
-      signature: isSet(object.signature) ? globalThis.String(object.signature) : "",
-      header: isObject(object.header) ? object.header : undefined,
-    };
-  },
-
-  toJSON(message: AgentCardSignature): unknown {
-    const obj: any = {};
-    if (message.protected !== "" && message.protected !== undefined) {
-      obj.protected = message.protected;
-    }
-    if (message.signature !== "" && message.signature !== undefined) {
-      obj.signature = message.signature;
-    }
-    if (message.header !== undefined) {
-      obj.header = message.header;
-    }
-    return obj;
-  },
-};
-
-export const TaskPushNotificationConfig: MessageFns<TaskPushNotificationConfig> = {
-  fromJSON(object: any): TaskPushNotificationConfig {
-    return {
-      tenant: isSet(object.tenant) ? globalThis.String(object.tenant) : "",
-      id: isSet(object.id) ? globalThis.String(object.id) : "",
-      taskId: isSet(object.taskId)
-        ? globalThis.String(object.taskId)
-        : isSet(object.task_id)
-        ? globalThis.String(object.task_id)
-        : "",
-      url: isSet(object.url) ? globalThis.String(object.url) : "",
-      token: isSet(object.token) ? globalThis.String(object.token) : "",
-      authentication: isSet(object.authentication) ? AuthenticationInfo.fromJSON(object.authentication) : undefined,
-    };
-  },
-
-  toJSON(message: TaskPushNotificationConfig): unknown {
-    const obj: any = {};
-    if (message.tenant !== "" && message.tenant !== undefined) {
-      obj.tenant = message.tenant;
-    }
-    if (message.id !== "" && message.id !== undefined) {
-      obj.id = message.id;
-    }
-    if (message.taskId !== "" && message.taskId !== undefined) {
-      obj.taskId = message.taskId;
-    }
-    if (message.url !== "" && message.url !== undefined) {
-      obj.url = message.url;
-    }
-    if (message.token !== "" && message.token !== undefined) {
-      obj.token = message.token;
-    }
-    if (message.authentication !== undefined) {
-      obj.authentication = AuthenticationInfo.toJSON(message.authentication);
-    }
-    return obj;
-  },
-};
-
-export const StringList: MessageFns<StringList> = {
-  fromJSON(object: any): StringList {
-    return { list: globalThis.Array.isArray(object?.list) ? object.list.map((e: any) => globalThis.String(e)) : [] };
-  },
-
-  toJSON(message: StringList): unknown {
-    const obj: any = {};
-    if (message.list?.length) {
-      obj.list = message.list;
-    }
-    return obj;
-  },
-};
-
-export const SecurityRequirement: MessageFns<SecurityRequirement> = {
-  fromJSON(object: any): SecurityRequirement {
-    return {
-      schemes: isObject(object.schemes)
-        ? (globalThis.Object.entries(object.schemes) as [string, any][]).reduce(
-          (acc: { [key: string]: StringList }, [key, value]: [string, any]) => {
-            acc[key] = StringList.fromJSON(value);
-            return acc;
-          },
-          {},
-        )
-        : {},
-    };
-  },
-
-  toJSON(message: SecurityRequirement): unknown {
-    const obj: any = {};
-    if (message.schemes) {
-      const entries = globalThis.Object.entries(message.schemes) as [string, StringList][];
-      if (entries.length > 0) {
-        obj.schemes = {};
-        entries.forEach(([k, v]) => {
-          obj.schemes[k] = StringList.toJSON(v);
-        });
-      }
-    }
-    return obj;
-  },
-};
-
-export const SecurityRequirement_SchemesEntry: MessageFns<SecurityRequirement_SchemesEntry> = {
-  fromJSON(object: any): SecurityRequirement_SchemesEntry {
-    return {
-      key: isSet(object.key) ? globalThis.String(object.key) : "",
-      value: isSet(object.value) ? StringList.fromJSON(object.value) : undefined,
-    };
-  },
-
-  toJSON(message: SecurityRequirement_SchemesEntry): unknown {
-    const obj: any = {};
-    if (message.key !== "" && message.key !== undefined) {
-      obj.key = message.key;
-    }
-    if (message.value !== undefined) {
-      obj.value = StringList.toJSON(message.value);
-    }
-    return obj;
-  },
-};
-
-export const SecurityScheme: MessageFns<SecurityScheme> = {
-  fromJSON(object: any): SecurityScheme {
-    return {
-      scheme: isSet(object.apiKeySecurityScheme)
-        ? { $case: "apiKeySecurityScheme", value: APIKeySecurityScheme.fromJSON(object.apiKeySecurityScheme) }
-        : isSet(object.api_key_security_scheme)
-        ? { $case: "apiKeySecurityScheme", value: APIKeySecurityScheme.fromJSON(object.api_key_security_scheme) }
-        : isSet(object.httpAuthSecurityScheme)
-        ? { $case: "httpAuthSecurityScheme", value: HTTPAuthSecurityScheme.fromJSON(object.httpAuthSecurityScheme) }
-        : isSet(object.http_auth_security_scheme)
-        ? { $case: "httpAuthSecurityScheme", value: HTTPAuthSecurityScheme.fromJSON(object.http_auth_security_scheme) }
-        : isSet(object.oauth2SecurityScheme)
-        ? { $case: "oauth2SecurityScheme", value: OAuth2SecurityScheme.fromJSON(object.oauth2SecurityScheme) }
-        : isSet(object.oauth2_security_scheme)
-        ? { $case: "oauth2SecurityScheme", value: OAuth2SecurityScheme.fromJSON(object.oauth2_security_scheme) }
-        : isSet(object.openIdConnectSecurityScheme)
-        ? {
-          $case: "openIdConnectSecurityScheme",
-          value: OpenIdConnectSecurityScheme.fromJSON(object.openIdConnectSecurityScheme),
-        }
-        : isSet(object.open_id_connect_security_scheme)
-        ? {
-          $case: "openIdConnectSecurityScheme",
-          value: OpenIdConnectSecurityScheme.fromJSON(object.open_id_connect_security_scheme),
-        }
-        : isSet(object.mtlsSecurityScheme)
-        ? { $case: "mtlsSecurityScheme", value: MutualTlsSecurityScheme.fromJSON(object.mtlsSecurityScheme) }
-        : isSet(object.mtls_security_scheme)
-        ? { $case: "mtlsSecurityScheme", value: MutualTlsSecurityScheme.fromJSON(object.mtls_security_scheme) }
-        : undefined,
-    };
-  },
-
-  toJSON(message: SecurityScheme): unknown {
-    const obj: any = {};
-    if (message.scheme?.$case === "apiKeySecurityScheme") {
-      obj.apiKeySecurityScheme = APIKeySecurityScheme.toJSON(message.scheme.value);
-    } else if (message.scheme?.$case === "httpAuthSecurityScheme") {
-      obj.httpAuthSecurityScheme = HTTPAuthSecurityScheme.toJSON(message.scheme.value);
-    } else if (message.scheme?.$case === "oauth2SecurityScheme") {
-      obj.oauth2SecurityScheme = OAuth2SecurityScheme.toJSON(message.scheme.value);
-    } else if (message.scheme?.$case === "openIdConnectSecurityScheme") {
-      obj.openIdConnectSecurityScheme = OpenIdConnectSecurityScheme.toJSON(message.scheme.value);
-    } else if (message.scheme?.$case === "mtlsSecurityScheme") {
-      obj.mtlsSecurityScheme = MutualTlsSecurityScheme.toJSON(message.scheme.value);
-    }
-    return obj;
-  },
-};
-
-export const APIKeySecurityScheme: MessageFns<APIKeySecurityScheme> = {
-  fromJSON(object: any): APIKeySecurityScheme {
-    return {
-      description: isSet(object.description) ? globalThis.String(object.description) : "",
-      location: isSet(object.location) ? globalThis.String(object.location) : "",
-      name: isSet(object.name) ? globalThis.String(object.name) : "",
-    };
-  },
-
-  toJSON(message: APIKeySecurityScheme): unknown {
-    const obj: any = {};
-    if (message.description !== "" && message.description !== undefined) {
-      obj.description = message.description;
-    }
-    if (message.location !== "" && message.location !== undefined) {
-      obj.location = message.location;
-    }
-    if (message.name !== "" && message.name !== undefined) {
-      obj.name = message.name;
-    }
-    return obj;
-  },
-};
-
-export const HTTPAuthSecurityScheme: MessageFns<HTTPAuthSecurityScheme> = {
-  fromJSON(object: any): HTTPAuthSecurityScheme {
-    return {
-      description: isSet(object.description) ? globalThis.String(object.description) : "",
-      scheme: isSet(object.scheme) ? globalThis.String(object.scheme) : "",
-      bearerFormat: isSet(object.bearerFormat)
-        ? globalThis.String(object.bearerFormat)
-        : isSet(object.bearer_format)
-        ? globalThis.String(object.bearer_format)
-        : "",
-    };
-  },
-
-  toJSON(message: HTTPAuthSecurityScheme): unknown {
-    const obj: any = {};
-    if (message.description !== "" && message.description !== undefined) {
-      obj.description = message.description;
-    }
-    if (message.scheme !== "" && message.scheme !== undefined) {
-      obj.scheme = message.scheme;
-    }
-    if (message.bearerFormat !== "" && message.bearerFormat !== undefined) {
-      obj.bearerFormat = message.bearerFormat;
-    }
-    return obj;
-  },
-};
-
-export const OAuth2SecurityScheme: MessageFns<OAuth2SecurityScheme> = {
-  fromJSON(object: any): OAuth2SecurityScheme {
-    return {
-      description: isSet(object.description) ? globalThis.String(object.description) : "",
-      flows: isSet(object.flows) ? OAuthFlows.fromJSON(object.flows) : (undefined as any),
-      oauth2MetadataUrl: isSet(object.oauth2MetadataUrl)
-        ? globalThis.String(object.oauth2MetadataUrl)
-        : isSet(object.oauth2_metadata_url)
-        ? globalThis.String(object.oauth2_metadata_url)
-        : "",
-    };
-  },
-
-  toJSON(message: OAuth2SecurityScheme): unknown {
-    const obj: any = {};
-    if (message.description !== "" && message.description !== undefined) {
-      obj.description = message.description;
-    }
-    if (message.flows !== undefined) {
-      obj.flows = OAuthFlows.toJSON(message.flows);
-    }
-    if (message.oauth2MetadataUrl !== "" && message.oauth2MetadataUrl !== undefined) {
-      obj.oauth2MetadataUrl = message.oauth2MetadataUrl;
-    }
-    return obj;
-  },
-};
-
-export const OpenIdConnectSecurityScheme: MessageFns<OpenIdConnectSecurityScheme> = {
-  fromJSON(object: any): OpenIdConnectSecurityScheme {
-    return {
-      description: isSet(object.description) ? globalThis.String(object.description) : "",
-      openIdConnectUrl: isSet(object.openIdConnectUrl)
-        ? globalThis.String(object.openIdConnectUrl)
-        : isSet(object.open_id_connect_url)
-        ? globalThis.String(object.open_id_connect_url)
-        : "",
-    };
-  },
-
-  toJSON(message: OpenIdConnectSecurityScheme): unknown {
-    const obj: any = {};
-    if (message.description !== "" && message.description !== undefined) {
-      obj.description = message.description;
-    }
-    if (message.openIdConnectUrl !== "" && message.openIdConnectUrl !== undefined) {
-      obj.openIdConnectUrl = message.openIdConnectUrl;
-    }
-    return obj;
-  },
-};
-
-export const MutualTlsSecurityScheme: MessageFns<MutualTlsSecurityScheme> = {
-  fromJSON(object: any): MutualTlsSecurityScheme {
-    return { description: isSet(object.description) ? globalThis.String(object.description) : "" };
-  },
-
-  toJSON(message: MutualTlsSecurityScheme): unknown {
-    const obj: any = {};
-    if (message.description !== "" && message.description !== undefined) {
-      obj.description = message.description;
-    }
-    return obj;
-  },
-};
-
-export const OAuthFlows: MessageFns<OAuthFlows> = {
-  fromJSON(object: any): OAuthFlows {
-    return {
-      flow: isSet(object.authorizationCode)
-        ? { $case: "authorizationCode", value: AuthorizationCodeOAuthFlow.fromJSON(object.authorizationCode) }
-        : isSet(object.authorization_code)
-        ? { $case: "authorizationCode", value: AuthorizationCodeOAuthFlow.fromJSON(object.authorization_code) }
-        : isSet(object.clientCredentials)
-        ? { $case: "clientCredentials", value: ClientCredentialsOAuthFlow.fromJSON(object.clientCredentials) }
-        : isSet(object.client_credentials)
-        ? { $case: "clientCredentials", value: ClientCredentialsOAuthFlow.fromJSON(object.client_credentials) }
-        : isSet(object.implicit)
-        ? { $case: "implicit", value: ImplicitOAuthFlow.fromJSON(object.implicit) }
-        : isSet(object.password)
-        ? { $case: "password", value: PasswordOAuthFlow.fromJSON(object.password) }
-        : isSet(object.deviceCode)
-        ? { $case: "deviceCode", value: DeviceCodeOAuthFlow.fromJSON(object.deviceCode) }
-        : isSet(object.device_code)
-        ? { $case: "deviceCode", value: DeviceCodeOAuthFlow.fromJSON(object.device_code) }
-        : undefined,
-    };
-  },
-
-  toJSON(message: OAuthFlows): unknown {
-    const obj: any = {};
-    if (message.flow?.$case === "authorizationCode") {
-      obj.authorizationCode = AuthorizationCodeOAuthFlow.toJSON(message.flow.value);
-    } else if (message.flow?.$case === "clientCredentials") {
-      obj.clientCredentials = ClientCredentialsOAuthFlow.toJSON(message.flow.value);
-    } else if (message.flow?.$case === "implicit") {
-      obj.implicit = ImplicitOAuthFlow.toJSON(message.flow.value);
-    } else if (message.flow?.$case === "password") {
-      obj.password = PasswordOAuthFlow.toJSON(message.flow.value);
-    } else if (message.flow?.$case === "deviceCode") {
-      obj.deviceCode = DeviceCodeOAuthFlow.toJSON(message.flow.value);
-    }
-    return obj;
-  },
-};
-
-export const AuthorizationCodeOAuthFlow: MessageFns<AuthorizationCodeOAuthFlow> = {
-  fromJSON(object: any): AuthorizationCodeOAuthFlow {
-    return {
-      authorizationUrl: isSet(object.authorizationUrl)
-        ? globalThis.String(object.authorizationUrl)
-        : isSet(object.authorization_url)
-        ? globalThis.String(object.authorization_url)
-        : "",
-      tokenUrl: isSet(object.tokenUrl)
-        ? globalThis.String(object.tokenUrl)
-        : isSet(object.token_url)
-        ? globalThis.String(object.token_url)
-        : "",
-      refreshUrl: isSet(object.refreshUrl)
-        ? globalThis.String(object.refreshUrl)
-        : isSet(object.refresh_url)
-        ? globalThis.String(object.refresh_url)
-        : "",
-      scopes: isObject(object.scopes)
-        ? (globalThis.Object.entries(object.scopes) as [string, any][]).reduce(
-          (acc: { [key: string]: string }, [key, value]: [string, any]) => {
-            acc[key] = globalThis.String(value);
-            return acc;
-          },
-          {},
-        )
-        : {},
-      pkceRequired: isSet(object.pkceRequired)
-        ? globalThis.Boolean(object.pkceRequired)
-        : isSet(object.pkce_required)
-        ? globalThis.Boolean(object.pkce_required)
-        : false,
-    };
-  },
-
-  toJSON(message: AuthorizationCodeOAuthFlow): unknown {
-    const obj: any = {};
-    if (message.authorizationUrl !== "" && message.authorizationUrl !== undefined) {
-      obj.authorizationUrl = message.authorizationUrl;
-    }
-    if (message.tokenUrl !== "" && message.tokenUrl !== undefined) {
-      obj.tokenUrl = message.tokenUrl;
-    }
-    if (message.refreshUrl !== "" && message.refreshUrl !== undefined) {
-      obj.refreshUrl = message.refreshUrl;
-    }
-    if (message.scopes) {
-      const entries = globalThis.Object.entries(message.scopes) as [string, string][];
-      if (entries.length > 0) {
-        obj.scopes = {};
-        entries.forEach(([k, v]) => {
-          obj.scopes[k] = v;
-        });
-      }
-    }
-    if (message.pkceRequired !== false && message.pkceRequired !== undefined) {
-      obj.pkceRequired = message.pkceRequired;
-    }
-    return obj;
-  },
-};
-
-export const AuthorizationCodeOAuthFlow_ScopesEntry: MessageFns<AuthorizationCodeOAuthFlow_ScopesEntry> = {
-  fromJSON(object: any): AuthorizationCodeOAuthFlow_ScopesEntry {
-    return {
-      key: isSet(object.key) ? globalThis.String(object.key) : "",
-      value: isSet(object.value) ? globalThis.String(object.value) : "",
-    };
-  },
-
-  toJSON(message: AuthorizationCodeOAuthFlow_ScopesEntry): unknown {
-    const obj: any = {};
-    if (message.key !== "") {
-      obj.key = message.key;
-    }
-    if (message.value !== "") {
-      obj.value = message.value;
-    }
-    return obj;
-  },
-};
-
-export const ClientCredentialsOAuthFlow: MessageFns<ClientCredentialsOAuthFlow> = {
-  fromJSON(object: any): ClientCredentialsOAuthFlow {
-    return {
-      tokenUrl: isSet(object.tokenUrl)
-        ? globalThis.String(object.tokenUrl)
-        : isSet(object.token_url)
-        ? globalThis.String(object.token_url)
-        : "",
-      refreshUrl: isSet(object.refreshUrl)
-        ? globalThis.String(object.refreshUrl)
-        : isSet(object.refresh_url)
-        ? globalThis.String(object.refresh_url)
-        : "",
-      scopes: isObject(object.scopes)
-        ? (globalThis.Object.entries(object.scopes) as [string, any][]).reduce(
-          (acc: { [key: string]: string }, [key, value]: [string, any]) => {
-            acc[key] = globalThis.String(value);
-            return acc;
-          },
-          {},
-        )
-        : {},
-    };
-  },
-
-  toJSON(message: ClientCredentialsOAuthFlow): unknown {
-    const obj: any = {};
-    if (message.tokenUrl !== "" && message.tokenUrl !== undefined) {
-      obj.tokenUrl = message.tokenUrl;
-    }
-    if (message.refreshUrl !== "" && message.refreshUrl !== undefined) {
-      obj.refreshUrl = message.refreshUrl;
-    }
-    if (message.scopes) {
-      const entries = globalThis.Object.entries(message.scopes) as [string, string][];
-      if (entries.length > 0) {
-        obj.scopes = {};
-        entries.forEach(([k, v]) => {
-          obj.scopes[k] = v;
-        });
-      }
-    }
-    return obj;
-  },
-};
-
-export const ClientCredentialsOAuthFlow_ScopesEntry: MessageFns<ClientCredentialsOAuthFlow_ScopesEntry> = {
-  fromJSON(object: any): ClientCredentialsOAuthFlow_ScopesEntry {
-    return {
-      key: isSet(object.key) ? globalThis.String(object.key) : "",
-      value: isSet(object.value) ? globalThis.String(object.value) : "",
-    };
-  },
-
-  toJSON(message: ClientCredentialsOAuthFlow_ScopesEntry): unknown {
-    const obj: any = {};
-    if (message.key !== "" && message.key !== undefined) {
-      obj.key = message.key;
-    }
-    if (message.value !== "" && message.value !== undefined) {
-      obj.value = message.value;
-    }
-    return obj;
-  },
-};
-
-export const ImplicitOAuthFlow: MessageFns<ImplicitOAuthFlow> = {
-  fromJSON(object: any): ImplicitOAuthFlow {
-    return {
-      authorizationUrl: isSet(object.authorizationUrl)
-        ? globalThis.String(object.authorizationUrl)
-        : isSet(object.authorization_url)
-        ? globalThis.String(object.authorization_url)
-        : "",
-      refreshUrl: isSet(object.refreshUrl)
-        ? globalThis.String(object.refreshUrl)
-        : isSet(object.refresh_url)
-        ? globalThis.String(object.refresh_url)
-        : "",
-      scopes: isObject(object.scopes)
-        ? (globalThis.Object.entries(object.scopes) as [string, any][]).reduce(
-          (acc: { [key: string]: string }, [key, value]: [string, any]) => {
-            acc[key] = globalThis.String(value);
-            return acc;
-          },
-          {},
-        )
-        : {},
-    };
-  },
-
-  toJSON(message: ImplicitOAuthFlow): unknown {
-    const obj: any = {};
-    if (message.authorizationUrl !== "" && message.authorizationUrl !== undefined) {
-      obj.authorizationUrl = message.authorizationUrl;
-    }
-    if (message.refreshUrl !== "" && message.refreshUrl !== undefined) {
-      obj.refreshUrl = message.refreshUrl;
-    }
-    if (message.scopes) {
-      const entries = globalThis.Object.entries(message.scopes) as [string, string][];
-      if (entries.length > 0) {
-        obj.scopes = {};
-        entries.forEach(([k, v]) => {
-          obj.scopes[k] = v;
-        });
-      }
-    }
-    return obj;
-  },
-};
-
-export const ImplicitOAuthFlow_ScopesEntry: MessageFns<ImplicitOAuthFlow_ScopesEntry> = {
-  fromJSON(object: any): ImplicitOAuthFlow_ScopesEntry {
-    return {
-      key: isSet(object.key) ? globalThis.String(object.key) : "",
-      value: isSet(object.value) ? globalThis.String(object.value) : "",
-    };
-  },
-
-  toJSON(message: ImplicitOAuthFlow_ScopesEntry): unknown {
-    const obj: any = {};
-    if (message.key !== "" && message.key !== undefined) {
-      obj.key = message.key;
-    }
-    if (message.value !== "" && message.value !== undefined) {
-      obj.value = message.value;
-    }
-    return obj;
-  },
-};
-
-export const PasswordOAuthFlow: MessageFns<PasswordOAuthFlow> = {
-  fromJSON(object: any): PasswordOAuthFlow {
-    return {
-      tokenUrl: isSet(object.tokenUrl)
-        ? globalThis.String(object.tokenUrl)
-        : isSet(object.token_url)
-        ? globalThis.String(object.token_url)
-        : "",
-      refreshUrl: isSet(object.refreshUrl)
-        ? globalThis.String(object.refreshUrl)
-        : isSet(object.refresh_url)
-        ? globalThis.String(object.refresh_url)
-        : "",
-      scopes: isObject(object.scopes)
-        ? (globalThis.Object.entries(object.scopes) as [string, any][]).reduce(
-          (acc: { [key: string]: string }, [key, value]: [string, any]) => {
-            acc[key] = globalThis.String(value);
-            return acc;
-          },
-          {},
-        )
-        : {},
-    };
-  },
-
-  toJSON(message: PasswordOAuthFlow): unknown {
-    const obj: any = {};
-    if (message.tokenUrl !== "" && message.tokenUrl !== undefined) {
-      obj.tokenUrl = message.tokenUrl;
-    }
-    if (message.refreshUrl !== "" && message.refreshUrl !== undefined) {
-      obj.refreshUrl = message.refreshUrl;
-    }
-    if (message.scopes) {
-      const entries = globalThis.Object.entries(message.scopes) as [string, string][];
-      if (entries.length > 0) {
-        obj.scopes = {};
-        entries.forEach(([k, v]) => {
-          obj.scopes[k] = v;
-        });
-      }
-    }
-    return obj;
-  },
-};
-
-export const PasswordOAuthFlow_ScopesEntry: MessageFns<PasswordOAuthFlow_ScopesEntry> = {
-  fromJSON(object: any): PasswordOAuthFlow_ScopesEntry {
-    return {
-      key: isSet(object.key) ? globalThis.String(object.key) : "",
-      value: isSet(object.value) ? globalThis.String(object.value) : "",
-    };
-  },
-
-  toJSON(message: PasswordOAuthFlow_ScopesEntry): unknown {
-    const obj: any = {};
-    if (message.key !== "" && message.key !== undefined) {
-      obj.key = message.key;
-    }
-    if (message.value !== "" && message.value !== undefined) {
-      obj.value = message.value;
-    }
-    return obj;
-  },
-};
-
-export const DeviceCodeOAuthFlow: MessageFns<DeviceCodeOAuthFlow> = {
-  fromJSON(object: any): DeviceCodeOAuthFlow {
-    return {
-      deviceAuthorizationUrl: isSet(object.deviceAuthorizationUrl)
-        ? globalThis.String(object.deviceAuthorizationUrl)
-        : isSet(object.device_authorization_url)
-        ? globalThis.String(object.device_authorization_url)
-        : "",
-      tokenUrl: isSet(object.tokenUrl)
-        ? globalThis.String(object.tokenUrl)
-        : isSet(object.token_url)
-        ? globalThis.String(object.token_url)
-        : "",
-      refreshUrl: isSet(object.refreshUrl)
-        ? globalThis.String(object.refreshUrl)
-        : isSet(object.refresh_url)
-        ? globalThis.String(object.refresh_url)
-        : "",
-      scopes: isObject(object.scopes)
-        ? (globalThis.Object.entries(object.scopes) as [string, any][]).reduce(
-          (acc: { [key: string]: string }, [key, value]: [string, any]) => {
-            acc[key] = globalThis.String(value);
-            return acc;
-          },
-          {},
-        )
-        : {},
-    };
-  },
-
-  toJSON(message: DeviceCodeOAuthFlow): unknown {
-    const obj: any = {};
-    if (message.deviceAuthorizationUrl !== "" && message.deviceAuthorizationUrl !== undefined) {
-      obj.deviceAuthorizationUrl = message.deviceAuthorizationUrl;
-    }
-    if (message.tokenUrl !== "" && message.tokenUrl !== undefined) {
-      obj.tokenUrl = message.tokenUrl;
-    }
-    if (message.refreshUrl !== "" && message.refreshUrl !== undefined) {
-      obj.refreshUrl = message.refreshUrl;
-    }
-    if (message.scopes) {
-      const entries = globalThis.Object.entries(message.scopes) as [string, string][];
-      if (entries.length > 0) {
-        obj.scopes = {};
-        entries.forEach(([k, v]) => {
-          obj.scopes[k] = v;
-        });
-      }
-    }
-    return obj;
-  },
-};
-
-export const DeviceCodeOAuthFlow_ScopesEntry: MessageFns<DeviceCodeOAuthFlow_ScopesEntry> = {
-  fromJSON(object: any): DeviceCodeOAuthFlow_ScopesEntry {
-    return {
-      key: isSet(object.key) ? globalThis.String(object.key) : "",
-      value: isSet(object.value) ? globalThis.String(object.value) : "",
-    };
-  },
-
-  toJSON(message: DeviceCodeOAuthFlow_ScopesEntry): unknown {
-    const obj: any = {};
-    if (message.key !== "" && message.key !== undefined) {
-      obj.key = message.key;
-    }
-    if (message.value !== "" && message.value !== undefined) {
-      obj.value = message.value;
-    }
-    return obj;
-  },
-};
-
-export const SendMessageRequest: MessageFns<SendMessageRequest> = {
-  fromJSON(object: any): SendMessageRequest {
-    return {
-      tenant: isSet(object.tenant) ? globalThis.String(object.tenant) : "",
-      message: isSet(object.message) ? Message.fromJSON(object.message) : (undefined as any),
-      configuration: isSet(object.configuration) ? SendMessageConfiguration.fromJSON(object.configuration) : undefined,
-      metadata: isObject(object.metadata) ? object.metadata : undefined,
-    };
-  },
-
-  toJSON(message: SendMessageRequest): unknown {
-    const obj: any = {};
-    if (message.tenant !== "" && message.tenant !== undefined) {
-      obj.tenant = message.tenant;
-    }
-    if (message.message !== undefined) {
-      obj.message = Message.toJSON(message.message);
-    }
-    if (message.configuration !== undefined) {
-      obj.configuration = SendMessageConfiguration.toJSON(message.configuration);
-    }
-    if (message.metadata !== undefined) {
-      obj.metadata = message.metadata;
-    }
-    return obj;
-  },
-};
-
-export const GetTaskRequest: MessageFns<GetTaskRequest> = {
-  fromJSON(object: any): GetTaskRequest {
-    return {
-      tenant: isSet(object.tenant) ? globalThis.String(object.tenant) : "",
-      id: isSet(object.id) ? globalThis.String(object.id) : "",
-      historyLength: isSet(object.historyLength)
-        ? globalThis.Number(object.historyLength)
-        : isSet(object.history_length)
-        ? globalThis.Number(object.history_length)
-        : undefined,
-    };
-  },
-
-  toJSON(message: GetTaskRequest): unknown {
-    const obj: any = {};
-    if (message.tenant !== "" && message.tenant !== undefined) {
-      obj.tenant = message.tenant;
-    }
-    if (message.id !== "" && message.id !== undefined) {
-      obj.id = message.id;
-    }
-    if (message.historyLength !== undefined) {
-      obj.historyLength = Math.round(message.historyLength);
-    }
-    return obj;
-  },
-};
-
-export const ListTasksRequest: MessageFns<ListTasksRequest> = {
-  fromJSON(object: any): ListTasksRequest {
-    return {
-      tenant: isSet(object.tenant) ? globalThis.String(object.tenant) : "",
-      contextId: isSet(object.contextId)
-        ? globalThis.String(object.contextId)
-        : isSet(object.context_id)
-        ? globalThis.String(object.context_id)
-        : "",
-      status: isSet(object.status) ? taskStateFromJSON(object.status) : 0,
-      pageSize: isSet(object.pageSize)
-        ? globalThis.Number(object.pageSize)
-        : isSet(object.page_size)
-        ? globalThis.Number(object.page_size)
-        : undefined,
-      pageToken: isSet(object.pageToken)
-        ? globalThis.String(object.pageToken)
-        : isSet(object.page_token)
-        ? globalThis.String(object.page_token)
-        : "",
-      historyLength: isSet(object.historyLength)
-        ? globalThis.Number(object.historyLength)
-        : isSet(object.history_length)
-        ? globalThis.Number(object.history_length)
-        : undefined,
-      statusTimestampAfter: isSet(object.statusTimestampAfter)
-        ? globalThis.String(object.statusTimestampAfter)
-        : isSet(object.status_timestamp_after)
-        ? globalThis.String(object.status_timestamp_after)
-        : undefined,
-      includeArtifacts: isSet(object.includeArtifacts)
-        ? globalThis.Boolean(object.includeArtifacts)
-        : isSet(object.include_artifacts)
-        ? globalThis.Boolean(object.include_artifacts)
-        : undefined,
-    };
-  },
-
-  toJSON(message: ListTasksRequest): unknown {
-    const obj: any = {};
-    if (message.tenant !== "" && message.tenant !== undefined) {
-      obj.tenant = message.tenant;
-    }
-    if (message.contextId !== "" && message.contextId !== undefined) {
-      obj.contextId = message.contextId;
-    }
-    if (message.status !== 0 && message.status !== undefined) {
-      obj.status = taskStateToJSON(message.status);
-    }
-    if (message.pageSize !== undefined) {
-      obj.pageSize = Math.round(message.pageSize);
-    }
-    if (message.pageToken !== "" && message.pageToken !== undefined) {
-      obj.pageToken = message.pageToken;
-    }
-    if (message.historyLength !== undefined) {
-      obj.historyLength = Math.round(message.historyLength);
-    }
-    if (message.statusTimestampAfter !== undefined) {
-      obj.statusTimestampAfter = message.statusTimestampAfter;
-    }
-    if (message.includeArtifacts !== undefined) {
-      obj.includeArtifacts = message.includeArtifacts;
-    }
-    return obj;
-  },
-};
-
-export const ListTasksResponse: MessageFns<ListTasksResponse> = {
-  fromJSON(object: any): ListTasksResponse {
-    return {
-      tasks: globalThis.Array.isArray(object?.tasks) ? object.tasks.map((e: any) => Task.fromJSON(e)) : [],
-      nextPageToken: isSet(object.nextPageToken)
-        ? globalThis.String(object.nextPageToken)
-        : isSet(object.next_page_token)
-        ? globalThis.String(object.next_page_token)
-        : "",
-      pageSize: isSet(object.pageSize)
-        ? globalThis.Number(object.pageSize)
-        : isSet(object.page_size)
-        ? globalThis.Number(object.page_size)
-        : 0,
-      totalSize: isSet(object.totalSize)
-        ? globalThis.Number(object.totalSize)
-        : isSet(object.total_size)
-        ? globalThis.Number(object.total_size)
-        : 0,
-    };
-  },
-
-  toJSON(message: ListTasksResponse): unknown {
-    const obj: any = {};
-    if (message.tasks?.length) {
-      obj.tasks = message.tasks.map((e) => Task.toJSON(e));
-    }
-    if (message.nextPageToken !== "" && message.nextPageToken !== undefined) {
-      obj.nextPageToken = message.nextPageToken;
-    }
-    if (message.pageSize !== 0 && message.pageSize !== undefined) {
-      obj.pageSize = Math.round(message.pageSize);
-    }
-    if (message.totalSize !== 0 && message.totalSize !== undefined) {
-      obj.totalSize = Math.round(message.totalSize);
-    }
-    return obj;
-  },
-};
-
-export const CancelTaskRequest: MessageFns<CancelTaskRequest> = {
-  fromJSON(object: any): CancelTaskRequest {
-    return {
-      tenant: isSet(object.tenant) ? globalThis.String(object.tenant) : "",
-      id: isSet(object.id) ? globalThis.String(object.id) : "",
-      metadata: isObject(object.metadata) ? object.metadata : undefined,
-    };
-  },
-
-  toJSON(message: CancelTaskRequest): unknown {
-    const obj: any = {};
-    if (message.tenant !== "" && message.tenant !== undefined) {
-      obj.tenant = message.tenant;
-    }
-    if (message.id !== "" && message.id !== undefined) {
-      obj.id = message.id;
-    }
-    if (message.metadata !== undefined) {
-      obj.metadata = message.metadata;
-    }
-    return obj;
-  },
-};
-
-export const GetTaskPushNotificationConfigRequest: MessageFns<GetTaskPushNotificationConfigRequest> = {
-  fromJSON(object: any): GetTaskPushNotificationConfigRequest {
-    return {
-      tenant: isSet(object.tenant) ? globalThis.String(object.tenant) : "",
-      taskId: isSet(object.taskId)
-        ? globalThis.String(object.taskId)
-        : isSet(object.task_id)
-        ? globalThis.String(object.task_id)
-        : "",
-      id: isSet(object.id) ? globalThis.String(object.id) : "",
-    };
-  },
-
-  toJSON(message: GetTaskPushNotificationConfigRequest): unknown {
-    const obj: any = {};
-    if (message.tenant !== "" && message.tenant !== undefined) {
-      obj.tenant = message.tenant;
-    }
-    if (message.taskId !== "" && message.taskId !== undefined) {
-      obj.taskId = message.taskId;
-    }
-    if (message.id !== "" && message.id !== undefined) {
-      obj.id = message.id;
-    }
-    return obj;
-  },
-};
-
-export const DeleteTaskPushNotificationConfigRequest: MessageFns<DeleteTaskPushNotificationConfigRequest> = {
-  fromJSON(object: any): DeleteTaskPushNotificationConfigRequest {
-    return {
-      tenant: isSet(object.tenant) ? globalThis.String(object.tenant) : "",
-      taskId: isSet(object.taskId)
-        ? globalThis.String(object.taskId)
-        : isSet(object.task_id)
-        ? globalThis.String(object.task_id)
-        : "",
-      id: isSet(object.id) ? globalThis.String(object.id) : "",
-    };
-  },
-
-  toJSON(message: DeleteTaskPushNotificationConfigRequest): unknown {
-    const obj: any = {};
-    if (message.tenant !== "" && message.tenant !== undefined) {
-      obj.tenant = message.tenant;
-    }
-    if (message.taskId !== "" && message.taskId !== undefined) {
-      obj.taskId = message.taskId;
-    }
-    if (message.id !== "" && message.id !== undefined) {
-      obj.id = message.id;
-    }
-    return obj;
-  },
-};
-
-export const SubscribeToTaskRequest: MessageFns<SubscribeToTaskRequest> = {
-  fromJSON(object: any): SubscribeToTaskRequest {
-    return {
-      tenant: isSet(object.tenant) ? globalThis.String(object.tenant) : "",
-      id: isSet(object.id) ? globalThis.String(object.id) : "",
-    };
-  },
-
-  toJSON(message: SubscribeToTaskRequest): unknown {
-    const obj: any = {};
-    if (message.tenant !== "" && message.tenant !== undefined) {
-      obj.tenant = message.tenant;
-    }
-    if (message.id !== "" && message.id !== undefined) {
-      obj.id = message.id;
-    }
-    return obj;
-  },
-};
-
-export const ListTaskPushNotificationConfigsRequest: MessageFns<ListTaskPushNotificationConfigsRequest> = {
-  fromJSON(object: any): ListTaskPushNotificationConfigsRequest {
-    return {
-      tenant: isSet(object.tenant) ? globalThis.String(object.tenant) : "",
-      taskId: isSet(object.taskId)
-        ? globalThis.String(object.taskId)
-        : isSet(object.task_id)
-        ? globalThis.String(object.task_id)
-        : "",
-      pageSize: isSet(object.pageSize)
-        ? globalThis.Number(object.pageSize)
-        : isSet(object.page_size)
-        ? globalThis.Number(object.page_size)
-        : 0,
-      pageToken: isSet(object.pageToken)
-        ? globalThis.String(object.pageToken)
-        : isSet(object.page_token)
-        ? globalThis.String(object.page_token)
-        : "",
-    };
-  },
-
-  toJSON(message: ListTaskPushNotificationConfigsRequest): unknown {
-    const obj: any = {};
-    if (message.tenant !== "" && message.tenant !== undefined) {
-      obj.tenant = message.tenant;
-    }
-    if (message.taskId !== "" && message.taskId !== undefined) {
-      obj.taskId = message.taskId;
-    }
-    if (message.pageSize !== 0 && message.pageSize !== undefined) {
-      obj.pageSize = Math.round(message.pageSize);
-    }
-    if (message.pageToken !== "" && message.pageToken !== undefined) {
-      obj.pageToken = message.pageToken;
-    }
-    return obj;
-  },
-};
-
-export const GetExtendedAgentCardRequest: MessageFns<GetExtendedAgentCardRequest> = {
-  fromJSON(object: any): GetExtendedAgentCardRequest {
-    return { tenant: isSet(object.tenant) ? globalThis.String(object.tenant) : "" };
-  },
-
-  toJSON(message: GetExtendedAgentCardRequest): unknown {
-    const obj: any = {};
-    if (message.tenant !== "" && message.tenant !== undefined) {
-      obj.tenant = message.tenant;
-    }
-    return obj;
-  },
-};
-
-export const SendMessageResponse: MessageFns<SendMessageResponse> = {
-  fromJSON(object: any): SendMessageResponse {
-    return {
-      payload: isSet(object.task)
-        ? { $case: "task", value: Task.fromJSON(object.task) }
-        : isSet(object.message)
-        ? { $case: "message", value: Message.fromJSON(object.message) }
-        : undefined,
-    };
-  },
-
-  toJSON(message: SendMessageResponse): unknown {
-    const obj: any = {};
-    if (message.payload?.$case === "task") {
-      obj.task = Task.toJSON(message.payload.value);
-    } else if (message.payload?.$case === "message") {
-      obj.message = Message.toJSON(message.payload.value);
-    }
-    return obj;
-  },
-};
-
-export const StreamResponse: MessageFns<StreamResponse> = {
-  fromJSON(object: any): StreamResponse {
-    return {
-      payload: isSet(object.task)
-        ? { $case: "task", value: Task.fromJSON(object.task) }
-        : isSet(object.message)
-        ? { $case: "message", value: Message.fromJSON(object.message) }
-        : isSet(object.statusUpdate)
-        ? { $case: "statusUpdate", value: TaskStatusUpdateEvent.fromJSON(object.statusUpdate) }
-        : isSet(object.status_update)
-        ? { $case: "statusUpdate", value: TaskStatusUpdateEvent.fromJSON(object.status_update) }
-        : isSet(object.artifactUpdate)
-        ? { $case: "artifactUpdate", value: TaskArtifactUpdateEvent.fromJSON(object.artifactUpdate) }
-        : isSet(object.artifact_update)
-        ? { $case: "artifactUpdate", value: TaskArtifactUpdateEvent.fromJSON(object.artifact_update) }
-        : undefined,
-    };
-  },
-
-  toJSON(message: StreamResponse): unknown {
-    const obj: any = {};
-    if (message.payload?.$case === "task") {
-      obj.task = Task.toJSON(message.payload.value);
-    } else if (message.payload?.$case === "message") {
-      obj.message = Message.toJSON(message.payload.value);
-    } else if (message.payload?.$case === "statusUpdate") {
-      obj.statusUpdate = TaskStatusUpdateEvent.toJSON(message.payload.value);
-    } else if (message.payload?.$case === "artifactUpdate") {
-      obj.artifactUpdate = TaskArtifactUpdateEvent.toJSON(message.payload.value);
-    }
-    return obj;
-  },
-};
-
-export const ListTaskPushNotificationConfigsResponse: MessageFns<ListTaskPushNotificationConfigsResponse> = {
-  fromJSON(object: any): ListTaskPushNotificationConfigsResponse {
-    return {
-      configs: globalThis.Array.isArray(object?.configs)
-        ? object.configs.map((e: any) => TaskPushNotificationConfig.fromJSON(e))
-        : [],
-      nextPageToken: isSet(object.nextPageToken)
-        ? globalThis.String(object.nextPageToken)
-        : isSet(object.next_page_token)
-        ? globalThis.String(object.next_page_token)
-        : "",
-    };
-  },
-
-  toJSON(message: ListTaskPushNotificationConfigsResponse): unknown {
-    const obj: any = {};
-    if (message.configs?.length) {
-      obj.configs = message.configs.map((e) => TaskPushNotificationConfig.toJSON(e));
-    }
-    if (message.nextPageToken !== "" && message.nextPageToken !== undefined) {
-      obj.nextPageToken = message.nextPageToken;
-    }
-    return obj;
-  },
-};
-
-function bytesFromBase64(b64: string): Uint8Array {
-  return Uint8Array.from(globalThis.Buffer.from(b64, "base64"));
-}
-
-function base64FromBytes(arr: Uint8Array): string {
-  return globalThis.Buffer.from(arr).toString("base64");
-}
-
-function isObject(value: any): boolean {
-  return typeof value === "object" && value !== null;
-}
-
-function isSet(value: any): boolean {
-  return value !== null && value !== undefined;
-}
-
-export interface MessageFns<T> {
-  fromJSON(object: any): T;
-  toJSON(message: T): unknown;
+  nextPageToken?: string;
 }
