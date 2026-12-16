@@ -42,7 +42,10 @@ export interface ExecutionEventBusManager {
 
   /**
    * Optional. Offers the manager the chance to decide the fate of a task's
-   * event bus once the agent executor returns.
+   * event bus once the agent executor returns. When several executions run on
+   * one bus (a follow-up sent while an earlier turn is still running), it is
+   * called once, when the last of them returns, or as soon as one of them
+   * returns with the task in a terminal state.
    *
    * Return `true` to take ownership: the request handler then does nothing,
    * and settling the bus — `eventBus.finished()` plus {@link cleanupByTaskId} —
@@ -59,8 +62,9 @@ export interface ExecutionEventBusManager {
    * policy.
    *
    * `lastObservedState` is the most recent task state *delivered* to
-   * subscribers before the executor returned. It is `undefined` when nothing
-   * was delivered, which has two very different causes:
+   * subscribers before the executor returned, across all the executions on
+   * the bus; once a terminal state was delivered, it stays. It is `undefined`
+   * when nothing was delivered, which has two very different causes:
    *
    * - the executor published no task or status event at all; or
    * - the bus defers delivery, and the events have not arrived *yet*.
