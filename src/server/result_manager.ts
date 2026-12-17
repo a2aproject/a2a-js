@@ -21,12 +21,11 @@ import type { PluginManager, TaskEventInfo } from '../plugins/types.js';
 /**
  * Per-(tenant, owner, taskId) write serializer shared across every
  * `ResultManager` instance in this process. Multiple RMs can run
- * concurrently against the same task (e.g. an AUTH_REQUIRED background
- * drain holds one while a follow-up `sendMessage` constructs a new one,
- * or `cancelTask` overlaps with a background drain). Without
- * serialization, two RMs racing on the same row would each load a
- * pre-sibling snapshot, merge against it, and the last writer would
- * silently overwrite the other's contribution.
+ * concurrently against the same task (e.g. two handlers sharing a bus, a
+ * follow-up's message write next to a drain's save, or a direct cancel on a
+ * task with no bus). Without serialization, two RMs racing on the same row
+ * would each load a pre-sibling snapshot, merge against it, and the last
+ * writer would silently overwrite the other's contribution.
  *
  * The lock key mirrors the {@link TaskStore} scoping contract so two
  * tenants (or two owners within the same tenant) reusing the same

@@ -111,6 +111,23 @@ describe('DefaultRequestHandler.cancelTask idempotency (§3.3.1)', () => {
     // Idempotency is a no-op — the executor must not be re-signaled.
     expect(mockExecutor.cancelTask).not.toHaveBeenCalled();
   });
+
+  it('detaches its bus listeners when agentExecutor.cancelTask throws on an idle kept-alive bus', async () => {
+    const taskId = 'task-idle-cancel-throw';
+    await taskStore.save(makeTask(taskId, TaskState.TASK_STATE_INPUT_REQUIRED), serverContext);
+    const bus = eventBusManager.createOrGetByTaskId(taskId, serverContext);
+    const added = vi.spyOn(bus, 'on');
+    const removed = vi.spyOn(bus, 'off');
+    mockExecutor.cancelTask.mockRejectedValueOnce(new Error('executor cancel failed'));
+
+    await expect(handler.cancelTask(cancelReq(taskId), serverContext)).rejects.toThrow(
+      'executor cancel failed'
+    );
+
+    const listeners = (calls: unknown[][]) => new Set(calls.map((call) => call[1]));
+    expect(added).toHaveBeenCalled();
+    expect(listeners(removed.mock.calls)).toEqual(listeners(added.mock.calls));
+  });
 });
 
 describe('DefaultRequestHandler.cancelTask persistence ownership (#798)', () => {
