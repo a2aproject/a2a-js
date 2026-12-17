@@ -21,4 +21,4 @@
 export * from './protojson.js';
 
 // The enums and the package name have no codec and stay in the generated file.
-export { protobufPackage, Role, TaskState } from './pb/a2a.js';
+export { protobufPackage, Role, TaskState, TaskView } from './pb/a2a.js';

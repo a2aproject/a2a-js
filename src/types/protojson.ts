@@ -1,5 +1,5 @@
 import * as pb from './pb/a2a.js';
-import { Role, TaskState } from './pb/a2a.js';
+import { Role, TaskState, TaskView } from './pb/a2a.js';
 
 /**
  * Decoded JSON handed to a `fromJSON` codec.
@@ -129,6 +129,38 @@ export function taskStateToJSON(object: TaskState): string {
   }
 }
 
+export function taskViewFromJSON(object: JsonInput): TaskView {
+  switch (object) {
+    case 0:
+    case 'TASK_VIEW_UNSPECIFIED':
+      return TaskView.TASK_VIEW_UNSPECIFIED;
+    case 1:
+    case 'TASK_VIEW_FULL':
+      return TaskView.TASK_VIEW_FULL;
+    case 2:
+    case 'TASK_VIEW_SUMMARY':
+      return TaskView.TASK_VIEW_SUMMARY;
+    case -1:
+    case 'UNRECOGNIZED':
+    default:
+      return TaskView.UNRECOGNIZED;
+  }
+}
+
+export function taskViewToJSON(object: TaskView): string {
+  switch (object) {
+    case TaskView.TASK_VIEW_UNSPECIFIED:
+      return 'TASK_VIEW_UNSPECIFIED';
+    case TaskView.TASK_VIEW_FULL:
+      return 'TASK_VIEW_FULL';
+    case TaskView.TASK_VIEW_SUMMARY:
+      return 'TASK_VIEW_SUMMARY';
+    case TaskView.UNRECOGNIZED:
+    default:
+      return 'UNRECOGNIZED';
+  }
+}
+
 export function roleFromJSON(object: JsonInput): Role {
   switch (object) {
     case 0:
@@ -194,6 +226,7 @@ export const SendMessageConfiguration: MessageFns<SendMessageConfiguration> = {
         : isSet(object.if_generation_match)
           ? longFromJSON(object.if_generation_match)
           : undefined,
+      ...optional('taskView', object.taskView ?? object.task_view, taskViewFromJSON),
     };
   },
 
@@ -218,6 +251,9 @@ export const SendMessageConfiguration: MessageFns<SendMessageConfiguration> = {
     }
     if (message.ifGenerationMatch !== undefined) {
       obj.ifGenerationMatch = longToJSON(message.ifGenerationMatch);
+    }
+    if (message.taskView) {
+      obj.taskView = taskViewToJSON(message.taskView);
     }
     return obj;
   },
@@ -247,6 +283,8 @@ export const Task: MessageFns<Task> = {
       ),
       metadata: isObject(object.metadata) ? object.metadata : undefined,
       ...optional('generation', object.generation, longFromJSON),
+      ...optional('updatedAt', object.updatedAt ?? object.updated_at, globalThis.String),
+      ...optional('createdAt', object.createdAt ?? object.created_at, globalThis.String),
     };
   },
 
@@ -275,6 +313,12 @@ export const Task: MessageFns<Task> = {
     }
     if (message.generation) {
       obj.generation = longToJSON(message.generation);
+    }
+    if (message.updatedAt !== undefined) {
+      obj.updatedAt = message.updatedAt;
+    }
+    if (message.createdAt !== undefined) {
+      obj.createdAt = message.createdAt;
     }
     return obj;
   },
@@ -438,6 +482,7 @@ export const Artifact: MessageFns<Artifact> = {
       ),
       ...optional('endGeneration', object.endGeneration ?? object.end_generation, longFromJSON),
       ...optional('role', object.role, roleFromJSON),
+      ...optional('updatedAt', object.updatedAt ?? object.updated_at, globalThis.String),
     };
   },
 
@@ -470,6 +515,9 @@ export const Artifact: MessageFns<Artifact> = {
     if (message.role) {
       obj.role = roleToJSON(message.role);
     }
+    if (message.updatedAt !== undefined) {
+      obj.updatedAt = message.updatedAt;
+    }
     return obj;
   },
 };
@@ -483,6 +531,7 @@ export const TimelineEntry: MessageFns<TimelineEntry> = {
           ? { $case: 'status', value: TaskStatus.fromJSON(object.status) }
           : undefined,
       generation: isSet(object.generation) ? longFromJSON(object.generation) : 0,
+      ...optional('timestamp', object.timestamp, globalThis.String),
     };
   },
 
@@ -495,6 +544,9 @@ export const TimelineEntry: MessageFns<TimelineEntry> = {
     }
     if (message.generation !== 0) {
       obj.generation = longToJSON(message.generation);
+    }
+    if (message.timestamp !== undefined) {
+      obj.timestamp = message.timestamp;
     }
     return obj;
   },
@@ -516,6 +568,7 @@ export const TaskMessageUpdateEvent: MessageFns<TaskMessageUpdateEvent> = {
       message: isSet(object.message) ? Message.fromJSON(object.message) : undefined,
       metadata: isObject(object.metadata) ? object.metadata : undefined,
       generation: isSet(object.generation) ? longFromJSON(object.generation) : 0,
+      ...optional('timestamp', object.timestamp, globalThis.String),
     };
   },
 
@@ -535,6 +588,9 @@ export const TaskMessageUpdateEvent: MessageFns<TaskMessageUpdateEvent> = {
     }
     if (message.generation !== 0) {
       obj.generation = longToJSON(message.generation);
+    }
+    if (message.timestamp !== undefined) {
+      obj.timestamp = message.timestamp;
     }
     return obj;
   },
@@ -556,6 +612,7 @@ export const TaskStatusUpdateEvent: MessageFns<TaskStatusUpdateEvent> = {
       status: isSet(object.status) ? TaskStatus.fromJSON(object.status) : undefined,
       metadata: isObject(object.metadata) ? object.metadata : undefined,
       ...optional('generation', object.generation, longFromJSON),
+      ...optional('timestamp', object.timestamp, globalThis.String),
     };
   },
 
@@ -575,6 +632,9 @@ export const TaskStatusUpdateEvent: MessageFns<TaskStatusUpdateEvent> = {
     }
     if (message.generation) {
       obj.generation = longToJSON(message.generation);
+    }
+    if (message.timestamp !== undefined) {
+      obj.timestamp = message.timestamp;
     }
     return obj;
   },
@@ -1787,13 +1847,11 @@ export const StreamRequest: MessageFns<StreamRequest> = {
   fromJSON(object: JsonInput): StreamRequest {
     return {
       tenant: isSet(object.tenant) ? globalThis.String(object.tenant) : '',
-      payload: isSet(object.sendMessage)
-        ? { $case: 'sendMessage', value: SendMessageRequest.fromJSON(object.sendMessage) }
-        : isSet(object.send_message)
-          ? { $case: 'sendMessage', value: SendMessageRequest.fromJSON(object.send_message) }
-          : isSet(object.subscribe)
-            ? { $case: 'subscribe', value: SubscribeToTaskRequest.fromJSON(object.subscribe) }
-            : undefined,
+      payload: isSet(object.request)
+        ? { $case: 'request', value: SendMessageRequest.fromJSON(object.request) }
+        : isSet(object.subscribe)
+          ? { $case: 'subscribe', value: SubscribeToTaskRequest.fromJSON(object.subscribe) }
+          : undefined,
     };
   },
 
@@ -1802,8 +1860,8 @@ export const StreamRequest: MessageFns<StreamRequest> = {
     if (message.tenant !== '') {
       obj.tenant = message.tenant;
     }
-    if (message.payload?.$case === 'sendMessage') {
-      obj.sendMessage = SendMessageRequest.toJSON(message.payload.value);
+    if (message.payload?.$case === 'request') {
+      obj.request = SendMessageRequest.toJSON(message.payload.value);
     } else if (message.payload?.$case === 'subscribe') {
       obj.subscribe = SubscribeToTaskRequest.toJSON(message.payload.value);
     }
@@ -1831,6 +1889,7 @@ export const GetTaskRequest: MessageFns<GetTaskRequest> = {
         : isSet(object.current_generation)
           ? longFromJSON(object.current_generation)
           : undefined,
+      ...optional('view', object.view, taskViewFromJSON),
     };
   },
 
@@ -1850,6 +1909,9 @@ export const GetTaskRequest: MessageFns<GetTaskRequest> = {
     }
     if (message.currentGeneration !== undefined) {
       obj.currentGeneration = longToJSON(message.currentGeneration);
+    }
+    if (message.view) {
+      obj.view = taskViewToJSON(message.view);
     }
     return obj;
   },
@@ -1895,6 +1957,7 @@ export const ListTasksRequest: MessageFns<ListTasksRequest> = {
         : isSet(object.timeline_length)
           ? strictNumberFromJSON(object.timeline_length)
           : undefined,
+      ...optional('view', object.view, taskViewFromJSON),
     };
   },
 
@@ -1926,6 +1989,9 @@ export const ListTasksRequest: MessageFns<ListTasksRequest> = {
     }
     if (message.timelineLength !== undefined) {
       obj.timelineLength = Math.round(message.timelineLength);
+    }
+    if (message.view) {
+      obj.view = taskViewToJSON(message.view);
     }
     return obj;
   },
