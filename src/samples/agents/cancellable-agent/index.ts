@@ -39,8 +39,8 @@ const cancellableAgentCard: AgentCard = {
   },
   securitySchemes: {},
   securityRequirements: [],
-  defaultInputModes: ['text'],
-  defaultOutputModes: ['text', 'task-status'],
+  defaultInputModes: ['text/plain'],
+  defaultOutputModes: ['text/plain'],
   skills: [
     {
       id: 'cancellable_task',
@@ -48,8 +48,8 @@ const cancellableAgentCard: AgentCard = {
       description: 'Runs a multi-step long task that can be cancelled mid-flight.',
       tags: ['cancellation', 'long-running'],
       examples: ['start a long task'],
-      inputModes: ['text'],
-      outputModes: ['text', 'task-status'],
+      inputModes: ['text/plain'],
+      outputModes: ['text/plain'],
       securityRequirements: [],
     },
   ],

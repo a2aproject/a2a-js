@@ -67,8 +67,8 @@ const multiTransportAgentCard: AgentCard = {
   },
   securitySchemes: {},
   securityRequirements: [],
-  defaultInputModes: ['text'],
-  defaultOutputModes: ['text', 'task-status'],
+  defaultInputModes: ['text/plain'],
+  defaultOutputModes: ['text/plain'],
   skills: [
     {
       id: 'sample_agent',
@@ -76,8 +76,8 @@ const multiTransportAgentCard: AgentCard = {
       description: 'Reuses the SampleAgentExecutor across all transports.',
       tags: ['sample', 'multi-transport'],
       examples: ['hi', 'hello', 'how are you'],
-      inputModes: ['text'],
-      outputModes: ['text', 'task-status'],
+      inputModes: ['text/plain'],
+      outputModes: ['text/plain'],
       securityRequirements: [],
     },
   ],
