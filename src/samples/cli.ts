@@ -227,7 +227,7 @@ function printAgentEvent(event: AgentExecutionEvent) {
     );
 
     if (update.status?.message) {
-      printMessageContent(update.status.message);
+      printParts(update.status.message.parts);
     }
   } else if (event.kind === 'artifactUpdate') {
     const update = event.data;
@@ -236,17 +236,7 @@ function printAgentEvent(event: AgentExecutionEvent) {
         update.artifact?.name || '(unnamed)'
       } (ID: ${update.artifact?.artifactId}, Task: ${update.taskId}, Context: ${update.contextId})`
     );
-    // Create a temporary message-like structure to reuse printMessageContent
-    printMessageContent({
-      messageId: generateId(),
-      role: Role.ROLE_AGENT,
-      parts: update.artifact?.parts || [],
-      taskId: update.taskId,
-      contextId: update.contextId,
-      extensions: [],
-      metadata: {},
-      referenceTaskIds: [],
-    });
+    printParts(update.artifact?.parts ?? []);
   } else {
     // This case should ideally not be reached if called correctly
     console.log(
@@ -257,8 +247,8 @@ function printAgentEvent(event: AgentExecutionEvent) {
   }
 }
 
-function printMessageContent(message: Message) {
-  message.parts.forEach((part: Part, index: number) => {
+function printParts(parts: Part[]) {
+  parts.forEach((part, index) => {
     const partPrefix = colorize('red', `  Part ${index + 1}:`);
     const p = part.content;
 
@@ -441,7 +431,8 @@ async function main() {
       // Use sendMessageStream
       const stream = client.sendMessageStream(params, { serviceParameters });
 
-      // Iterate over the events from the stream
+      // A task snapshot can include artifacts already printed as stream updates.
+      const streamedArtifactIds = new Set<string>();
       for await (const event of stream) {
         const timestamp = new Date().toLocaleTimeString(); // Get fresh timestamp for each event
         const prefix = colorize('magenta', `\n${agentName} [${timestamp}]:`);
@@ -470,12 +461,13 @@ async function main() {
           case 'artifactUpdate': {
             const typedEvent = payload.value as TaskArtifactUpdateEvent;
             printAgentEvent(AgentEvent.artifactUpdate(typedEvent));
+            if (typedEvent.artifact) streamedArtifactIds.add(typedEvent.artifact.artifactId);
             break;
           }
           case 'message': {
             const msg = payload.value as Message;
             console.log(`${prefix} ${colorize('green', '✉️ Message Stream Event:')}`);
-            printMessageContent(msg);
+            printParts(msg.parts);
             if (msg.taskId && msg.taskId !== currentTaskId) {
               console.log(
                 colorize(
@@ -517,12 +509,12 @@ async function main() {
             }
             if (task.status?.message) {
               console.log(colorize('gray', '   Task includes message:'));
-              printMessageContent(task.status.message);
+              printParts(task.status.message.parts);
             }
-            if (task.artifacts && task.artifacts.length > 0) {
-              console.log(
-                colorize('gray', `   Task includes ${task.artifacts.length} artifact(s).`)
-              );
+            for (const artifact of task.artifacts) {
+              if (streamedArtifactIds.has(artifact.artifactId)) continue;
+              console.log(colorize('gray', `   Artifact: ${artifact.name || artifact.artifactId}`));
+              printParts(artifact.parts);
             }
             break;
           }
