@@ -2,11 +2,11 @@ import { TransportProtocolName } from '../../core.js';
 import { fromRestErrorBody } from '../../errors/index.js';
 
 import { SendMessageResult, A2A_PROTOCOL_VERSION, A2A_CONTENT_TYPE } from '../../index.js';
-import { JSON_CONTENT_TYPE } from '../../constants.js';
+import { JSON_CONTENT_TYPE, ProtocolVersion } from '../../constants.js';
 import { RequestOptions } from '../multitransport-client.js';
 import { parseSseStream } from '../../sse_utils.js';
 import { Transport, TransportFactory } from './transport.js';
-import { isLegacyVersion, negotiateVersion } from '../../version_utils.js';
+import { isLegacyVersion, negotiateVersion, supportsVersion } from '../../version_utils.js';
 import { pickMatchingInterface } from './pick_interface.js';
 import { FromProto } from '../../types/converters/from_proto.js';
 import {
@@ -109,7 +109,7 @@ export class RestTransport implements Transport {
   ): AsyncGenerator<StreamResponse, void, undefined> {
     const requestBody = SendMessageRequest.toJSON(params);
     const path = this._buildPath('/message:stream', params.tenant);
-    yield* this._sendStreamingRequest(path, requestBody, options);
+    yield* this._sendStreamingRequest('POST', path, requestBody, options);
   }
 
   async createTaskPushNotificationConfig(
@@ -198,6 +198,12 @@ export class RestTransport implements Transport {
     if (params.timelineLength !== undefined) {
       queryParams.set('timelineLength', String(params.timelineLength));
     }
+    if (
+      params.currentGeneration !== undefined &&
+      supportsVersion(this.protocolVersion, ProtocolVersion.V1_1)
+    ) {
+      queryParams.set('currentGeneration', String(params.currentGeneration));
+    }
     const queryString = queryParams.toString();
     const path = this._buildPath(
       `/tasks/${encodeURIComponent(params.id)}${queryString ? `?${queryString}` : ''}`,
@@ -262,11 +268,18 @@ export class RestTransport implements Transport {
     params: SubscribeToTaskRequest,
     options?: RequestOptions
   ): AsyncGenerator<StreamResponse, void, undefined> {
+    // The 1.1 REST binding specifies GET. Keep POST for 1.0 peers.
+    const useGet = supportsVersion(this.protocolVersion, ProtocolVersion.V1_1);
+    const queryParams = new URLSearchParams();
+    if (useGet && params.lastSeenGeneration !== undefined) {
+      queryParams.set('lastSeenGeneration', String(params.lastSeenGeneration));
+    }
+    const queryString = queryParams.toString();
     const path = this._buildPath(
-      `/tasks/${encodeURIComponent(params.id)}:subscribe`,
+      `/tasks/${encodeURIComponent(params.id)}:subscribe${queryString ? `?${queryString}` : ''}`,
       params.tenant
     );
-    yield* this._sendStreamingRequest(path, undefined, options);
+    yield* this._sendStreamingRequest(useGet ? 'GET' : 'POST', path, undefined, options);
   }
 
   private _fetch(...args: Parameters<typeof fetch>): ReturnType<typeof fetch> {
@@ -369,13 +382,14 @@ export class RestTransport implements Transport {
   }
 
   private async *_sendStreamingRequest(
+    method: 'GET' | 'POST',
     path: string,
     body: unknown | undefined,
     options?: RequestOptions
   ): AsyncGenerator<StreamResponse, void, undefined> {
     const url = `${this.endpoint}${path}`;
     const requestInit: RequestInit = {
-      method: 'POST',
+      method,
       headers: this._buildHeaders(options, 'text/event-stream'),
       signal: options?.signal,
     };
