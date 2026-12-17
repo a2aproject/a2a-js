@@ -12,7 +12,7 @@ import { JsonRpcTransportHandler } from '../transports/jsonrpc/jsonrpc_transport
 import { ServerCallContextBuilder, defaultServerCallContextBuilder } from '../context.js';
 import { A2A_VERSION_HEADER, HTTP_EXTENSION_HEADER, JSON_CONTENT_TYPE } from '../../constants.js';
 import { isLegacyVersion } from '../../version_utils.js';
-import { UserBuilder, delegateAsyncIterator } from './common.js';
+import { UserBuilder, delegateAsyncIterator, isPayloadTooLargeError } from './common.js';
 import { SSE_HEADERS, formatSSEEvent, formatSSEErrorEvent } from '../../sse_utils.js';
 import { Extensions } from '../../extensions.js';
 import { A2A_ERROR_CODE, ContentTypeNotSupportedError } from '../../errors/index.js';
@@ -37,6 +37,12 @@ export interface JsonRpcHandlerOptions {
    */
   legacyCompat?: { enabled: boolean };
   contextBuilder?: ServerCallContextBuilder;
+  /**
+   * Maximum JSON request body size passed to `express.json({ limit })`
+   * (e.g. `'1mb'`, `'10mb'`, or a byte count). When omitted, Express's
+   * default body-parser limit (`'100kb'`) applies.
+   */
+  jsonLimit?: string | number;
 }
 
 /**
@@ -62,7 +68,10 @@ export function jsonRpcHandler(options: JsonRpcHandlerOptions): RequestHandler {
   // would silently ignore the body and the dispatcher would surface a
   // misleading InvalidParamsError (-32602).
   router.use(contentTypeGuard);
-  router.use(express.json(), jsonErrorHandler);
+  router.use(
+    express.json(options.jsonLimit !== undefined ? { limit: options.jsonLimit } : undefined),
+    jsonErrorHandler
+  );
 
   router.post('/', async (req: Request, res: Response) => {
     const useLegacy =
@@ -272,6 +281,17 @@ export const jsonErrorHandler: ErrorRequestHandler = (
       error: {
         code: A2A_ERROR_CODE.PARSE_ERROR,
         message: 'Invalid JSON payload.',
+      },
+    };
+    return res.status(200).json(errorResponse);
+  }
+  if (isPayloadTooLargeError(err)) {
+    const errorResponse: JSONRPCErrorResponse = {
+      jsonrpc: '2.0',
+      id: null,
+      error: {
+        code: A2A_ERROR_CODE.INVALID_REQUEST,
+        message: 'Payload too large.',
       },
     };
     return res.status(200).json(errorResponse);

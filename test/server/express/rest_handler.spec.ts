@@ -1040,6 +1040,80 @@ describe('restHandler', () => {
       assert.property(response.body.error, 'message');
       assert.equal(response.body.error.code, 500);
     });
+
+    it('should return a 413 A2A JSON error instead of HTML when payload exceeds default limit', async () => {
+      const response = await request(app)
+        .post('/message:send')
+        .set('A2A-Version', '1.0')
+        .set('Content-Type', 'application/json')
+        .send({
+          message: {
+            messageId: 'msg-large',
+            role: 'ROLE_USER',
+            parts: [{ text: 'a'.repeat(150_000) }],
+          },
+        })
+        .expect(413);
+
+      assert.include(response.headers['content-type'], 'application/a2a+json');
+      assert.property(response.body, 'error');
+      assert.equal(response.body.error.code, 413);
+      assert.equal(response.body.error.status, 'INVALID_ARGUMENT');
+      assert.equal(response.body.error.message, 'Payload too large.');
+      assert.equal(response.body.error.details[0]?.reason, 'INVALID_PARAMS');
+      expect(mockRequestHandler.sendMessage).not.toHaveBeenCalled();
+    });
+
+    it('should allow configuring the JSON body limit via jsonLimit', async () => {
+      (mockRequestHandler.sendMessage as Mock).mockResolvedValue(testTask);
+
+      const largeApp = express();
+      largeApp.use(
+        restHandler({
+          requestHandler: mockRequestHandler,
+          userBuilder: UserBuilder.noAuthentication,
+          jsonLimit: '1mb',
+        })
+      );
+
+      await request(largeApp)
+        .post('/message:send')
+        .set('A2A-Version', '1.0')
+        .send({
+          message: {
+            messageId: 'msg-large-ok',
+            role: 'ROLE_USER',
+            parts: [{ text: 'a'.repeat(150_000) }],
+          },
+        })
+        .expect(200);
+
+      expect(mockRequestHandler.sendMessage).toHaveBeenCalledTimes(1);
+
+      const smallApp = express();
+      smallApp.use(
+        restHandler({
+          requestHandler: mockRequestHandler,
+          userBuilder: UserBuilder.noAuthentication,
+          jsonLimit: '1kb',
+        })
+      );
+
+      const rejected = await request(smallApp)
+        .post('/message:send')
+        .set('A2A-Version', '1.0')
+        .send({
+          message: {
+            messageId: 'msg-too-big',
+            role: 'ROLE_USER',
+            parts: [{ text: 'b'.repeat(2_000) }],
+          },
+        })
+        .expect(413);
+
+      assert.equal(rejected.body.error.code, 413);
+      assert.equal(rejected.body.error.message, 'Payload too large.');
+    });
   });
 
   describe('A2A-Version header validation', () => {
@@ -1425,6 +1499,60 @@ describe('restHandler', () => {
       assert.property(response.body, 'message');
       assert.notProperty(response.body, 'error');
       assert.notProperty(response.body, 'details');
+    });
+
+    it('returns v0.3-shaped 413 JSON error when payload exceeds default limit on /v1/... paths', async () => {
+      const response = await request(dualApp)
+        .post('/v1/message:send')
+        .set('A2A-Version', '0.3')
+        .set('Content-Type', 'application/json')
+        .send({
+          message: {
+            messageId: 'msg-legacy-large',
+            role: 'ROLE_USER',
+            content: [{ text: 'a'.repeat(150_000) }],
+          },
+        })
+        .expect(413);
+
+      assert.include(response.headers['content-type'], 'application/json');
+      assert.equal(response.body.code, -32600); // INVALID_REQUEST
+      assert.equal(response.body.message, 'Payload too large.');
+      assert.notProperty(response.body, 'error');
+      expect(legacySendMessageStub).not.toHaveBeenCalled();
+    });
+
+    it('forwards jsonLimit to the legacy v0.3 REST router', async () => {
+      legacySendMessageStub.mockResolvedValue({
+        kind: 'task',
+        id: 'legacy-task-large',
+        contextId: 'ctx',
+        status: { state: 'working' },
+      });
+
+      const largeDualApp = express();
+      largeDualApp.use(
+        restHandler({
+          requestHandler: mockRequestHandler,
+          userBuilder: UserBuilder.noAuthentication,
+          legacyCompat: { enabled: true },
+          jsonLimit: '1mb',
+        })
+      );
+
+      await request(largeDualApp)
+        .post('/v1/message:send')
+        .set('A2A-Version', '0.3')
+        .send({
+          message: {
+            messageId: 'msg-legacy-large-ok',
+            role: 'ROLE_USER',
+            content: [{ text: 'a'.repeat(150_000) }],
+          },
+        })
+        .expect(201);
+
+      expect(legacySendMessageStub).toHaveBeenCalledTimes(1);
     });
 
     it('rejects /v1/message:send when legacyCompat is omitted (flag default)', async () => {
