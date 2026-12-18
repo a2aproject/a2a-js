@@ -59,6 +59,13 @@ export interface ClientRequest {
   payload: unknown;
   /** The card of the remote agent. */
   readonly agentCard: AgentCard;
+  /** The protocol version the call is sent with, as in the `A2A-Version` header. */
+  readonly protocolVersion: string;
+  /**
+   * The endpoint the call is sent to, e.g. `AgentInterface.url`. Undefined for
+   * custom transports that don't expose it.
+   */
+  readonly endpoint?: string;
   /**
    * The request options. Plugins may modify `serviceParameters` to add
    * outgoing headers and use `context` to pass per-call data to
