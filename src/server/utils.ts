@@ -2,6 +2,7 @@ import { RequestMalformedError } from '../errors/index.js';
 import { TaskStatus, TaskState, Artifact, Task, Message } from '../index.js';
 import { ServerCallContext } from './context.js';
 import { OwnerResolver } from './owner_resolver.js';
+import type { AgentExecutionEvent } from './events/execution_event_bus.js';
 
 const TERMINAL_STATE_LIST: TaskState[] = [
   TaskState.TASK_STATE_COMPLETED,
@@ -60,6 +61,21 @@ const INTERRUPTED_STATE_LIST: TaskState[] = [
   ...AUTH_REQUIRED_STATE_LIST,
 ];
 export { INTERRUPTED_STATE_LIST };
+
+/**
+ * Whether `event` ends a turn: a Message, a terminal status or INPUT_REQUIRED.
+ * AUTH_REQUIRED is not one, since the agent resumes on the same bus after an
+ * out-of-band credential.
+ */
+export function isStreamStopEvent(event: AgentExecutionEvent): boolean {
+  return (
+    event.kind === 'message' ||
+    (event.kind === 'statusUpdate' &&
+      event.data.status !== undefined &&
+      (TERMINAL_STATE_LIST.includes(event.data.status.state) ||
+        INPUT_REQUIRED_STATE_LIST.includes(event.data.status.state)))
+  );
+}
 
 /** Returns the current time as an ISO 8601 string. */
 export function getCurrentTimestamp(): string {
@@ -182,5 +198,31 @@ export class ScopedStore<T> {
     }
 
     return ownerBucket;
+  }
+}
+
+/**
+ * Applies `historyLength` and `timelineLength` semantics (§3.2.4):
+ * - undefined: return all entries
+ * - 0: omit the corresponding field
+ * - N > 0: return at most N most recent entries
+ */
+export function applyHistoryLengthSemantics(
+  task: Task,
+  params: { historyLength?: number; timelineLength?: number }
+): void {
+  if (params.historyLength !== undefined) {
+    if (params.historyLength <= 0) {
+      task.history = [];
+    } else {
+      task.history = (task.history ?? []).slice(-params.historyLength);
+    }
+  }
+  if (params.timelineLength !== undefined) {
+    if (params.timelineLength <= 0) {
+      delete task.timeline;
+    } else if (task.timeline !== undefined) {
+      task.timeline = task.timeline.slice(-params.timelineLength);
+    }
   }
 }

@@ -158,6 +158,14 @@ describe('DefaultRequestHandler bus settle seam (ExecutionEventBusManager.settle
       })
     );
 
+  const deferred = () => {
+    let resolve!: () => void;
+    const promise = new Promise<void>((resolvePromise) => {
+      resolve = resolvePromise;
+    });
+    return { promise, resolve };
+  };
+
   /** Lets the executor's `.finally()` (and therefore `_settleBus`) run. */
   const flushSettle = async () => {
     await new Promise<void>((resolve) => setImmediate(resolve));
@@ -227,6 +235,121 @@ describe('DefaultRequestHandler bus settle seam (ExecutionEventBusManager.settle
       await flushSettle();
 
       expect(eventBusManager.getByTaskId(observedTaskId)).toBeDefined();
+    });
+
+    // Follow-ups to a task that isn't terminal are allowed (§3.3), so a second
+    // execution can start on a bus while the first one is still running.
+    describe('with two executions on one bus', () => {
+      /**
+       * Starts a turn that pauses after AUTH_REQUIRED and a follow-up turn on the
+       * same task. Once released, each publishes its end state and returns.
+       */
+      const startOverlappingTurns = async (
+        eventBusManager: DefaultExecutionEventBusManager,
+        firstTurnEnd: TaskState,
+        secondTurnEnd: TaskState
+      ) => {
+        const releaseFirst = deferred();
+        const secondStarted = deferred();
+        const releaseSecond = deferred();
+        mockExecutor.execute
+          .mockImplementationOnce(async (ctx, bus) => {
+            publishTask(bus, ctx.taskId, ctx.contextId, TaskState.TASK_STATE_WORKING);
+            publishStatus(bus, ctx.taskId, ctx.contextId, TaskState.TASK_STATE_AUTH_REQUIRED);
+            await releaseFirst.promise;
+            publishStatus(bus, ctx.taskId, ctx.contextId, firstTurnEnd);
+          })
+          .mockImplementationOnce(async (ctx, bus) => {
+            secondStarted.resolve();
+            await releaseSecond.promise;
+            publishStatus(bus, ctx.taskId, ctx.contextId, secondTurnEnd);
+          });
+        const handler = makeHandler(eventBusManager);
+        const task = (await handler.sendMessage(
+          makeParams('msg-overlap-1'),
+          serverContext
+        )) as Task;
+        const followUp = makeParams('msg-overlap-2');
+        followUp.message!.taskId = task.id;
+        followUp.message!.contextId = task.contextId;
+        const followUpResult = handler.sendMessage(followUp, serverContext);
+        await secondStarted.promise;
+        return {
+          taskId: task.id,
+          releaseFirst: releaseFirst.resolve,
+          releaseSecond: releaseSecond.resolve,
+          followUpResult,
+        };
+      };
+
+      it('keeps the bus alive until the last execution returns', async () => {
+        const eventBusManager = new DefaultExecutionEventBusManager();
+        const turns = await startOverlappingTurns(
+          eventBusManager,
+          TaskState.TASK_STATE_WORKING,
+          TaskState.TASK_STATE_COMPLETED
+        );
+
+        // The first execution returns in WORKING while the follow-up still runs.
+        turns.releaseFirst();
+        await flushSettle();
+        expect(eventBusManager.getByTaskId(turns.taskId)).toBeDefined();
+
+        turns.releaseSecond();
+        await turns.followUpResult;
+        await flushSettle();
+        expect(eventBusManager.getByTaskId(turns.taskId)).toBeUndefined();
+      });
+
+      it('releases the bus as soon as one execution ends the task', async () => {
+        const eventBusManager = new DefaultExecutionEventBusManager();
+        const turns = await startOverlappingTurns(
+          eventBusManager,
+          TaskState.TASK_STATE_COMPLETED,
+          TaskState.TASK_STATE_WORKING
+        );
+
+        // A completed task takes no more turns, so the running follow-up doesn't hold the bus.
+        turns.releaseFirst();
+        await flushSettle();
+        expect(eventBusManager.getByTaskId(turns.taskId)).toBeUndefined();
+
+        turns.releaseSecond();
+        await turns.followUpResult;
+        await flushSettle();
+      });
+
+      it('releases the bus when a later state follows the terminal one', async () => {
+        const eventBusManager = new DefaultExecutionEventBusManager();
+        const completed = deferred();
+        const finishFirst = deferred();
+        const secondStarted = deferred();
+        mockExecutor.execute
+          .mockImplementationOnce(async (ctx, bus) => {
+            publishTask(bus, ctx.taskId, ctx.contextId, TaskState.TASK_STATE_WORKING);
+            publishStatus(bus, ctx.taskId, ctx.contextId, TaskState.TASK_STATE_AUTH_REQUIRED);
+            await secondStarted.promise;
+            publishStatus(bus, ctx.taskId, ctx.contextId, TaskState.TASK_STATE_COMPLETED);
+            completed.resolve();
+            // Still running, e.g. cleaning up, when the follow-up publishes its state.
+            await finishFirst.promise;
+          })
+          .mockImplementationOnce(async (ctx, bus) => {
+            secondStarted.resolve();
+            await completed.promise;
+            publishStatus(bus, ctx.taskId, ctx.contextId, TaskState.TASK_STATE_INPUT_REQUIRED);
+          });
+        const handler = makeHandler(eventBusManager);
+        const task = (await handler.sendMessage(makeParams('msg-late-1'), serverContext)) as Task;
+        const followUp = makeParams('msg-late-2');
+        followUp.message!.taskId = task.id;
+        followUp.message!.contextId = task.contextId;
+        await handler.sendMessage(followUp, serverContext);
+
+        finishFirst.resolve();
+        await flushSettle();
+        expect(eventBusManager.getByTaskId(task.id)).toBeUndefined();
+      });
     });
   });
 
