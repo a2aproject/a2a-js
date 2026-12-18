@@ -5,7 +5,7 @@ import express from 'express';
 import * as grpc from '@grpc/grpc-js';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { AgentCard, TaskState, TaskStatus } from '../../src/index.js';
+import { AgentCard, Task, TaskState, TaskStatus } from '../../src/index.js';
 import {
   AgentEvent,
   AgentExecutor,
@@ -55,9 +55,12 @@ const status = (state: TaskState): TaskStatus => ({
   timestamp: undefined,
 });
 
-/** Publishes the task, WORKING, an artifact, then COMPLETED. */
+/** Publishes the task, WORKING, an optional pause for input, an artifact, then COMPLETED. */
 class TaskAgent implements AgentExecutor {
-  async execute({ taskId, contextId }: RequestContext, bus: ExecutionEventBus): Promise<void> {
+  constructor(private readonly pauseForInput = false) {}
+
+  async execute(ctx: RequestContext, bus: ExecutionEventBus): Promise<void> {
+    const { taskId, contextId } = ctx;
     const update = (state: TaskState) =>
       AgentEvent.statusUpdate({ taskId, contextId, status: status(state), metadata: {} });
     bus.publish(
@@ -71,6 +74,10 @@ class TaskAgent implements AgentExecutor {
       })
     );
     bus.publish(update(TaskState.TASK_STATE_WORKING));
+    if (this.pauseForInput && !ctx.task) {
+      bus.publish(update(TaskState.TASK_STATE_INPUT_REQUIRED));
+      return;
+    }
     bus.publish(
       AgentEvent.artifactUpdate({
         taskId,
@@ -189,6 +196,28 @@ describe.each(bindings)('plugins over %s', (binding) => {
       [false, true, undefined],
     ]);
   }
+
+  it('expose the inferred follow-up context in history and timeline before execution', async () => {
+    const server = recorder();
+    const card = await serve(new TaskAgent(true), [server.plugin]);
+    const client = await connect(card, binding, []);
+    const first = (await client.sendMessage(makeParams(crypto.randomUUID()))) as Task;
+    expect(first.status?.state).toBe(TaskState.TASK_STATE_INPUT_REQUIRED);
+
+    const followUp = makeParams(crypto.randomUUID());
+    followUp.message!.taskId = first.id;
+    const events = await drain(client.sendMessageStream(followUp));
+    expect(lastState(events)).toBe(TaskState.TASK_STATE_COMPLETED);
+
+    const resumed: RequestContext = server.args('beforeExecution')[1];
+    expect(resumed.userMessage.contextId).toBe(first.contextId);
+    expect(resumed.task?.history).toContainEqual(resumed.userMessage);
+    expect(resumed.task?.timeline?.map(({ entry }) => entry)).toContainEqual({
+      $case: 'message',
+      value: resumed.userMessage,
+    });
+    expect(server.args('beforeHandlerRun')[1].payload.message.contextId).toBe('');
+  });
 
   it('run every hook on both sides of a streaming send', async () => {
     const server = recorder();
