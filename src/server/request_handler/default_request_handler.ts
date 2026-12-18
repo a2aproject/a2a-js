@@ -279,11 +279,16 @@ export class DefaultRequestHandler implements A2ARequestHandler {
               `does not match task '${loaded.id}' contextId '${loaded.contextId}'`
           );
         }
-        loaded.history = [...(loaded.history || []), incomingMessage];
+        // Infer the context before persisting a task-only follow-up (§3.4.3).
+        const followUp = {
+          ...incomingMessage,
+          contextId: incomingMessage.contextId || loaded.contextId,
+        };
+        loaded.history = [...(loaded.history || []), followUp];
         const generation = advanceGeneration(loaded);
         loaded.timeline = [
           ...(loaded.timeline ?? []),
-          { entry: { $case: 'message', value: structuredClone(incomingMessage) }, generation },
+          { entry: { $case: 'message', value: structuredClone(followUp) }, generation },
         ];
         await this.taskStore.save(loaded, context);
         return loaded;
