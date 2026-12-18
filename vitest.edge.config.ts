@@ -31,6 +31,10 @@ const merged = mergeConfig(defaultConfig, {
       // Runs real Express and gRPC servers to check plugin hooks across every transport.
       'test/integration/plugins.spec.ts',
       'test/server/push_notification_integration.spec.ts',
+      // The OpenTelemetry suites run the Node SDK, whose context manager needs async_hooks.
+      // `scripts/test_build.mjs` checks that the plugin's entry point itself is Workers-safe.
+      'test/integration/otel.spec.ts',
+      'test/plugins/otel.spec.ts',
       // Push-notification senders are exercised against a real Express webhook
       // (sibling pure-unit serializer tests stay in the edge suite).
       'test/server/push_notification_sender_serializer.spec.ts',

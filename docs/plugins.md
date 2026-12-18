@@ -259,6 +259,27 @@ export const tenantPropagation: A2APlugin = {
 Register it on the agent's `DefaultRequestHandler` and on the `Client` the agent
 uses for its outgoing calls.
 
+## OpenTelemetry
+
+`OpenTelemetryPlugin`, from `@a2a-js/sdk/plugins/otel`, reports each client and
+server call as a span that follows the
+[A2A semantic conventions](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/a2a.md).
+It needs the optional peer dependency `@opentelemetry/api`. The application
+sets up the OpenTelemetry SDK and its exporter; the plugin only creates spans.
+
+```ts
+import { OpenTelemetryPlugin } from '@a2a-js/sdk/plugins/otel';
+
+const tracing = new OpenTelemetryPlugin();
+```
+
+Register it on the client, the server or both, as shown above. The client
+sends the trace context to the server with the request, so both spans land in
+one trace. When an HTTP or gRPC server instrumentation has already started a
+span for the request, the plugin adds the A2A attributes to that span instead
+of starting its own. Set `A2A_OTEL_PLUGIN_ENABLED=false` to turn the plugin
+off without removing it.
+
 ## Plugins and interceptors
 
 The client also has `CallInterceptor`s (`ClientConfig.interceptors`). Both can
