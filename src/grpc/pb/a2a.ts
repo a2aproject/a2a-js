@@ -32,6 +32,7 @@ export const protobufPackage = "lf.a2a.v1";
 
 export type TaskState = pb.TaskState;
 export type Role = pb.Role;
+export type TaskView = pb.TaskView;
 export type SendMessageConfiguration = pb.SendMessageConfiguration;
 export type Task = pb.Task;
 export type TaskStatus = pb.TaskStatus;
@@ -93,9 +94,8 @@ function createBaseSendMessageConfiguration(): SendMessageConfiguration {
     acceptedOutputModes: [],
     taskPushNotificationConfig: undefined,
     historyLength: undefined,
-    timelineLength: undefined,
     returnImmediately: false,
-    ifGenerationMatch: undefined,
+    ifGenerationMatch: undefined
   };
 }
 
@@ -110,14 +110,14 @@ export const SendMessageConfiguration: MessageFns<SendMessageConfiguration> = {
     if (message.historyLength !== undefined) {
       writer.uint32(24).int32(message.historyLength);
     }
-    if (message.timelineLength !== undefined) {
-      writer.uint32(48).int32(message.timelineLength);
-    }
     if (message.returnImmediately !== false) {
       writer.uint32(32).bool(message.returnImmediately);
     }
     if (message.ifGenerationMatch !== undefined) {
       writer.uint32(40).int64(message.ifGenerationMatch);
+    }
+    if (message.taskView !== undefined && message.taskView !== 0) {
+      writer.uint32(48).int32(message.taskView);
     }
     return writer;
   },
@@ -153,14 +153,6 @@ export const SendMessageConfiguration: MessageFns<SendMessageConfiguration> = {
           message.historyLength = reader.int32();
           continue;
         }
-        case 6: {
-          if (tag !== 48) {
-            break;
-          }
-
-          message.timelineLength = reader.int32();
-          continue;
-        }
         case 4: {
           if (tag !== 32) {
             break;
@@ -175,6 +167,14 @@ export const SendMessageConfiguration: MessageFns<SendMessageConfiguration> = {
           }
 
           message.ifGenerationMatch = longToNumber(reader.int64());
+          continue;
+        }
+        case 6: {
+          if (tag !== 48) {
+            break;
+          }
+
+          message.taskView = reader.int32() as any;
           continue;
         }
       }
@@ -223,6 +223,12 @@ export const Task: MessageFns<Task> = {
     }
     if (message.generation !== undefined && message.generation !== 0) {
       writer.uint32(56).int64(message.generation);
+    }
+    if (message.updatedAt !== undefined) {
+      Timestamp.encode(toTimestamp(message.updatedAt), writer.uint32(74).fork()).join();
+    }
+    if (message.createdAt !== undefined) {
+      Timestamp.encode(toTimestamp(message.createdAt), writer.uint32(82).fork()).join();
     }
     return writer;
   },
@@ -296,6 +302,22 @@ export const Task: MessageFns<Task> = {
           }
 
           message.generation = longToNumber(reader.int64());
+          continue;
+        }
+        case 9: {
+          if (tag !== 74) {
+            break;
+          }
+
+          message.updatedAt = fromTimestamp(Timestamp.decode(reader, reader.uint32()));
+          continue;
+        }
+        case 10: {
+          if (tag !== 82) {
+            break;
+          }
+
+          message.createdAt = fromTimestamp(Timestamp.decode(reader, reader.uint32()));
           continue;
         }
       }
@@ -635,6 +657,9 @@ export const Artifact: MessageFns<Artifact> = {
     if (message.role !== undefined && message.role !== 0) {
       writer.uint32(72).int32(message.role);
     }
+    if (message.updatedAt !== undefined) {
+      Timestamp.encode(toTimestamp(message.updatedAt), writer.uint32(82).fork()).join();
+    }
     return writer;
   },
 
@@ -717,6 +742,14 @@ export const Artifact: MessageFns<Artifact> = {
           message.role = reader.int32() as any;
           continue;
         }
+        case 10: {
+          if (tag !== 82) {
+            break;
+          }
+
+          message.updatedAt = fromTimestamp(Timestamp.decode(reader, reader.uint32()));
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -743,6 +776,9 @@ export const TimelineEntry: MessageFns<TimelineEntry> = {
     }
     if (message.generation !== 0) {
       writer.uint32(24).int64(message.generation);
+    }
+    if (message.timestamp !== undefined) {
+      Timestamp.encode(toTimestamp(message.timestamp), writer.uint32(34).fork()).join();
     }
     return writer;
   },
@@ -778,6 +814,14 @@ export const TimelineEntry: MessageFns<TimelineEntry> = {
           message.generation = longToNumber(reader.int64());
           continue;
         }
+        case 4: {
+          if (tag !== 34) {
+            break;
+          }
+
+          message.timestamp = fromTimestamp(Timestamp.decode(reader, reader.uint32()));
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -808,6 +852,9 @@ export const TaskMessageUpdateEvent: MessageFns<TaskMessageUpdateEvent> = {
     }
     if (message.generation !== 0) {
       writer.uint32(40).int64(message.generation);
+    }
+    if (message.timestamp !== undefined) {
+      Timestamp.encode(toTimestamp(message.timestamp), writer.uint32(50).fork()).join();
     }
     return writer;
   },
@@ -859,6 +906,14 @@ export const TaskMessageUpdateEvent: MessageFns<TaskMessageUpdateEvent> = {
           message.generation = longToNumber(reader.int64());
           continue;
         }
+        case 6: {
+          if (tag !== 50) {
+            break;
+          }
+
+          message.timestamp = fromTimestamp(Timestamp.decode(reader, reader.uint32()));
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -889,6 +944,9 @@ export const TaskStatusUpdateEvent: MessageFns<TaskStatusUpdateEvent> = {
     }
     if (message.generation !== undefined && message.generation !== 0) {
       writer.uint32(40).int64(message.generation);
+    }
+    if (message.timestamp !== undefined) {
+      Timestamp.encode(toTimestamp(message.timestamp), writer.uint32(50).fork()).join();
     }
     return writer;
   },
@@ -938,6 +996,14 @@ export const TaskStatusUpdateEvent: MessageFns<TaskStatusUpdateEvent> = {
           }
 
           message.generation = longToNumber(reader.int64());
+          continue;
+        }
+        case 6: {
+          if (tag !== 50) {
+            break;
+          }
+
+          message.timestamp = fromTimestamp(Timestamp.decode(reader, reader.uint32()));
           continue;
         }
       }
@@ -3162,7 +3228,7 @@ export const StreamRequest: MessageFns<StreamRequest> = {
       writer.uint32(10).string(message.tenant);
     }
     switch (message.payload?.$case) {
-      case "sendMessage":
+      case "request":
         SendMessageRequest.encode(message.payload.value, writer.uint32(18).fork()).join();
         break;
       case "subscribe":
@@ -3192,7 +3258,7 @@ export const StreamRequest: MessageFns<StreamRequest> = {
             break;
           }
 
-          message.payload = { $case: "sendMessage", value: SendMessageRequest.decode(reader, reader.uint32()) };
+          message.payload = { $case: "request", value: SendMessageRequest.decode(reader, reader.uint32()) };
           continue;
         }
         case 3: {
@@ -3214,7 +3280,7 @@ export const StreamRequest: MessageFns<StreamRequest> = {
 };
 
 function createBaseGetTaskRequest(): GetTaskRequest {
-  return { tenant: "", id: "", historyLength: undefined, timelineLength: undefined, currentGeneration: undefined };
+  return { tenant: "", id: "", historyLength: undefined, currentGeneration: undefined };
 }
 
 export const GetTaskRequest: MessageFns<GetTaskRequest> = {
@@ -3228,11 +3294,11 @@ export const GetTaskRequest: MessageFns<GetTaskRequest> = {
     if (message.historyLength !== undefined) {
       writer.uint32(24).int32(message.historyLength);
     }
-    if (message.timelineLength !== undefined) {
-      writer.uint32(40).int32(message.timelineLength);
-    }
     if (message.currentGeneration !== undefined) {
       writer.uint32(32).int64(message.currentGeneration);
+    }
+    if (message.view !== undefined && message.view !== 0) {
+      writer.uint32(40).int32(message.view);
     }
     return writer;
   },
@@ -3268,20 +3334,20 @@ export const GetTaskRequest: MessageFns<GetTaskRequest> = {
           message.historyLength = reader.int32();
           continue;
         }
-        case 5: {
-          if (tag !== 40) {
-            break;
-          }
-
-          message.timelineLength = reader.int32();
-          continue;
-        }
         case 4: {
           if (tag !== 32) {
             break;
           }
 
           message.currentGeneration = longToNumber(reader.int64());
+          continue;
+        }
+        case 5: {
+          if (tag !== 40) {
+            break;
+          }
+
+          message.view = reader.int32() as any;
           continue;
         }
       }
@@ -3302,9 +3368,8 @@ function createBaseListTasksRequest(): ListTasksRequest {
     pageSize: undefined,
     pageToken: "",
     historyLength: undefined,
-    timelineLength: undefined,
     statusTimestampAfter: undefined,
-    includeArtifacts: undefined,
+    includeArtifacts: undefined
   };
 }
 
@@ -3328,14 +3393,14 @@ export const ListTasksRequest: MessageFns<ListTasksRequest> = {
     if (message.historyLength !== undefined) {
       writer.uint32(48).int32(message.historyLength);
     }
-    if (message.timelineLength !== undefined) {
-      writer.uint32(72).int32(message.timelineLength);
-    }
     if (message.statusTimestampAfter !== undefined) {
       Timestamp.encode(toTimestamp(message.statusTimestampAfter), writer.uint32(58).fork()).join();
     }
     if (message.includeArtifacts !== undefined) {
       writer.uint32(64).bool(message.includeArtifacts);
+    }
+    if (message.view !== undefined && message.view !== 0) {
+      writer.uint32(72).int32(message.view);
     }
     return writer;
   },
@@ -3395,14 +3460,6 @@ export const ListTasksRequest: MessageFns<ListTasksRequest> = {
           message.historyLength = reader.int32();
           continue;
         }
-        case 9: {
-          if (tag !== 72) {
-            break;
-          }
-
-          message.timelineLength = reader.int32();
-          continue;
-        }
         case 7: {
           if (tag !== 58) {
             break;
@@ -3417,6 +3474,14 @@ export const ListTasksRequest: MessageFns<ListTasksRequest> = {
           }
 
           message.includeArtifacts = reader.bool();
+          continue;
+        }
+        case 9: {
+          if (tag !== 72) {
+            break;
+          }
+
+          message.view = reader.int32() as any;
           continue;
         }
       }
