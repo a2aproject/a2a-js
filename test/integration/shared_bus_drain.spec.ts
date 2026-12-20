@@ -387,10 +387,10 @@ describe('shared persistence drain', () => {
     hookGate.resolve();
     frames.push(...(await drain(resubscribe)));
 
-    // INPUT_REQUIRED was published before the resubscriber attached and saved
-    // after its snapshot, so it is never delivered: the gap reported in #888.
+    // This update was published before attachment and saved after the snapshot.
     expect(frames.map(frameState)).toEqual([
       TaskState.TASK_STATE_WORKING,
+      TaskState.TASK_STATE_INPUT_REQUIRED,
       TaskState.TASK_STATE_COMPLETED,
     ]);
     expect(((await firstTurn) as Task).status?.state).toBe(TaskState.TASK_STATE_INPUT_REQUIRED);
