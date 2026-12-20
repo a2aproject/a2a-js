@@ -23,6 +23,10 @@ export interface DrainItem {
    * what you need inside `onEvent`: the object may change once it returns.
    */
   currentTask: Task | undefined;
+  /** A status or artifact update that was dropped without being saved. */
+  ignored: boolean;
+  /** A later request joined while this event was waiting to be saved. */
+  hasFollowUp: boolean;
 }
 
 export interface DrainSubscriber {
@@ -400,6 +404,8 @@ class BusPersistenceDrain {
           index,
           stampedEvent,
           currentTask: scope.resultManager.getCurrentTask(),
+          ignored: isIgnoredUpdate(event, stampedEvent),
+          hasFollowUp: this.lastJoinIndex > index,
         };
         // Copy the push payload and deliver in the same tick, before the task can change.
         const pushPayload = this.pushPayload(item, scope);

@@ -176,8 +176,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
         ? (pushContext, streamResponse, taskSnapshot) =>
             this._sendPushNotificationIfNeeded(pushContext, streamResponse, taskSnapshot)
         : undefined,
-      onSaved: (eventBus, published, item) =>
-        this._reportSaved(eventBus, published, item.stampedEvent, item.currentTask),
+      onSaved: (eventBus, published, item) => this._reportSaved(eventBus, published, item),
       onDrainEnded: (eventBus) => {
         for (const watcher of [...(this.busWatchers.get(eventBus) ?? [])]) {
           watcher.onDrainEnded();
@@ -1171,6 +1170,10 @@ export class DefaultRequestHandler implements A2ARequestHandler {
       // generation: a store that drops it gives every event the same one.
       let lastEmittedGeneration = snapshotGeneration;
       for await (const frame of deliveryBuffer.items()) {
+        // Without a snapshot generation we cannot safely replay an earlier publication.
+        if (frame.pendingAtAttach && snapshotGeneration === undefined) {
+          continue;
+        }
         if (frame.generation !== undefined && lastEmittedGeneration !== undefined) {
           if (frame.generation <= lastEmittedGeneration) {
             continue;
@@ -1178,6 +1181,9 @@ export class DefaultRequestHandler implements A2ARequestHandler {
           lastEmittedGeneration = frame.generation;
         }
         yield frame.response;
+        if (frame.pendingAtAttach === 'stop') {
+          return;
+        }
       }
     } finally {
       deliveryBuffer?.closeConsumer();
@@ -1238,15 +1244,30 @@ export class DefaultRequestHandler implements A2ARequestHandler {
       endIfDrained();
     };
     const watcher: BusWatcher = {
-      onSaved: (published, stamped, currentTask) => {
+      onSaved: (published, item) => {
+        const frame = toResubscribeFrame(taskId, published, {
+          stamped: item.stampedEvent,
+          currentTask: item.currentTask,
+        });
         const position = unsaved.indexOf(published);
         if (position === -1) {
+          // Published before attachment, but its save may have missed the snapshot.
+          // Let the reader compare generations before deciding to end the stream.
+          if (frame?.generation !== undefined) {
+            // An earlier INPUT_REQUIRED must not cut off a follow-up that already joined.
+            const continuing =
+              item.hasFollowUp &&
+              published.kind === 'statusUpdate' &&
+              published.data.status?.state === TaskState.TASK_STATE_INPUT_REQUIRED;
+            const stop = isStreamStopEvent(published) && !continuing;
+            deliveryBuffer.pushValue({ ...frame, pendingAtAttach: stop ? 'stop' : 'continue' });
+          }
           return;
         }
         // The drain saves in publish order, so the events before this one weren't saved.
         deliverUnsaved(position);
         unsaved.shift();
-        deliver(published, toResubscribeFrame(taskId, published, { stamped, currentTask }));
+        deliver(published, frame);
       },
       onDrainEnded: endIfDrained,
     };
@@ -1270,15 +1291,14 @@ export class DefaultRequestHandler implements A2ARequestHandler {
   private _reportSaved(
     eventBus: ExecutionEventBus,
     published: AgentExecutionEvent,
-    stamped: AgentExecutionEvent,
-    currentTask: Task | undefined
+    item: DrainItem
   ): void {
     const watchers = this.busWatchers.get(eventBus);
     if (!watchers?.size) {
       return;
     }
     for (const watcher of [...watchers]) {
-      watcher.onSaved(published, stamped, currentTask);
+      watcher.onSaved(published, item);
     }
   }
 
@@ -1365,17 +1385,15 @@ interface ActiveBusExecution {
 
 /** A resubscriber watching a bus that requests on this handler may be draining. */
 interface BusWatcher {
-  /** A request saved `published`; `stamped` is the saved event and `currentTask` the task after it. */
-  onSaved(
-    published: AgentExecutionEvent,
-    stamped: AgentExecutionEvent,
-    currentTask: Task | undefined
-  ): void;
+  /** A request saved `published` and reported its stamped event and task. */
+  onSaved(published: AgentExecutionEvent, item: DrainItem): void;
   /** A request stopped draining the bus. */
   onDrainEnded(): void;
 }
 
 interface ResubscribeFrame {
+  /** An earlier publication can end the stream only if the reader emits it. */
+  pendingAtAttach?: 'stop' | 'continue';
   response: StreamResponse;
   /** Server-assigned generation; unset for events delivered as published. */
   generation: number | undefined;

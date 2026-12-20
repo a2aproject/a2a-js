@@ -306,6 +306,49 @@ describe('shared persistence drain', () => {
     expect((await taskStore.load(executor.taskId, serverContext))?.history).toHaveLength(2);
   });
 
+  it.each([
+    { name: 'WORKING', pending: TaskState.TASK_STATE_WORKING },
+    { name: 'INPUT_REQUIRED', pending: TaskState.TASK_STATE_INPUT_REQUIRED },
+    { name: 'COMPLETED', pending: TaskState.TASK_STATE_COMPLETED },
+  ])(
+    'delivers $name once when a resubscriber takes its snapshot before the pending write commits',
+    async ({ pending }) => {
+      const saving = deferred();
+      const release = deferred();
+      const taskStore = new HookedTaskStore(async (task) => {
+        if (task.status?.state === pending) {
+          saving.resolve();
+          await release.promise;
+        }
+      });
+      const executor = new ScriptedExecutor(async (bus, ctx) => {
+        bus.publish(taskEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_SUBMITTED));
+        bus.publish(statusEvent(ctx.taskId, ctx.contextId, pending));
+        await release.promise;
+        if (pending === TaskState.TASK_STATE_WORKING) {
+          bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_COMPLETED));
+        }
+      });
+      const handler = makeHandler(executor, { taskStore });
+
+      const send = handler.sendMessage(makeParams('pending-save'), serverContext);
+      await saving.promise;
+      // The event has left the bus but is still absent from the stored snapshot.
+      const stream = subscribeTo(handler, executor);
+      const snapshot = await stream.next();
+      release.resolve();
+      const frames = [snapshot.value as StreamResponse, ...(await drain(stream))];
+      await send;
+
+      const expected = [TaskState.TASK_STATE_SUBMITTED, pending];
+      if (pending === TaskState.TASK_STATE_WORKING) {
+        expected.push(TaskState.TASK_STATE_COMPLETED);
+      }
+      expect(frames.map(frameState)).toEqual(expected);
+      expect(frames.map(frameGeneration)).toEqual(expected.map((_, i) => i + 1));
+    }
+  );
+
   it('a resubscriber attached while a turn retires follows the follow-up turn to COMPLETED', async () => {
     const taskStore = new InMemoryTaskStore();
     const workingHook = deferred();
@@ -344,10 +387,10 @@ describe('shared persistence drain', () => {
     hookGate.resolve();
     frames.push(...(await drain(resubscribe)));
 
-    // INPUT_REQUIRED was published before the resubscriber attached and saved
-    // after its snapshot, so it is never delivered: the gap reported in #888.
+    // This update was published before attachment and saved after the snapshot.
     expect(frames.map(frameState)).toEqual([
       TaskState.TASK_STATE_WORKING,
+      TaskState.TASK_STATE_INPUT_REQUIRED,
       TaskState.TASK_STATE_COMPLETED,
     ]);
     expect(((await firstTurn) as Task).status?.state).toBe(TaskState.TASK_STATE_INPUT_REQUIRED);
