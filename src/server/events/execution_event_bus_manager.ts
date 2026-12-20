@@ -75,13 +75,13 @@ export interface ExecutionEventBusManager {
    * state *was* delivered before the executor returned, which can happen when
    * the executor outlives its own events.
    *
-   * Taking ownership is safe with respect to callers: `ExecutionEventQueue`
-   * terminates on a `message`, a terminal status or an `INPUT_REQUIRED` event
-   * and does not depend on `finished()`, so a blocking `sendMessage` still
-   * resolves once the real terminal event is delivered. The converse is the
-   * risk to weigh: a bus whose owner never settles it, and whose executor
-   * never publishes a terminal state, leaks — and a blocking `sendMessage`
-   * against it never resolves.
+   * Taking ownership is safe with respect to callers: the request handler's
+   * persistence drain stops on a `message`, a terminal status or an
+   * `INPUT_REQUIRED` event and does not depend on `finished()`, so a blocking
+   * `sendMessage` still resolves once the real terminal event is delivered. The
+   * converse is the risk to weigh: a bus whose owner never settles it, and whose
+   * executor never publishes a terminal state, leaks — and a blocking
+   * `sendMessage` against it never resolves.
    *
    * @param taskId The task whose bus is being settled.
    * @param eventBus The bus itself, passed so implementations need not look

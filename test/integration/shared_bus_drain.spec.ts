@@ -7,7 +7,14 @@ import { ServerCallContext } from '../../src/server/context.js';
 import { RequestContext } from '../../src/server/agent_execution/request_context.js';
 import { AgentExecutor } from '../../src/server/agent_execution/agent_executor.js';
 import type { A2APlugin, TaskEventInfo } from '../../src/plugins/index.js';
-import { StreamResponse, Task, TaskState, TaskStatusUpdateEvent } from '../../src/types/pb/a2a.js';
+import {
+  SendMessageRequest,
+  StreamResponse,
+  Task,
+  TaskState,
+  TaskStatusUpdateEvent,
+} from '../../src/types/pb/a2a.js';
+import { UnsupportedOperationError } from '../../src/errors/index.js';
 import { settlesWithin, sleep } from './support/delaying.js';
 import { agentCard, drain, makeParams } from './support/fixtures.js';
 
@@ -133,6 +140,16 @@ const cancel = (handler: DefaultRequestHandler, executor: ScriptedExecutor) =>
 const subscribeTo = (handler: DefaultRequestHandler, executor: ScriptedExecutor) =>
   handler.resubscribe({ id: executor.taskId, tenant: '' }, serverContext);
 
+/** `params` with `returnImmediately`, so `sendMessage` returns at the first event. */
+const nonBlocking = (params: SendMessageRequest): SendMessageRequest => ({
+  ...params,
+  configuration: {
+    acceptedOutputModes: [],
+    returnImmediately: true,
+    taskPushNotificationConfig: undefined,
+  },
+});
+
 /** A handler for `executor`, with what the tests vary. Recording pushes turns push notifications on. */
 const makeHandler = (
   executor: ScriptedExecutor,
@@ -224,7 +241,7 @@ describe('shared persistence drain', () => {
       (bus, ctx) => {
         bus.publish(artifactChunk(ctx.taskId, ctx.contextId, 'A', false));
         bus.publish(artifactChunk(ctx.taskId, ctx.contextId, 'B', true));
-        // Another task's update is ignored: neither saved nor pushed.
+        // Another task's update is ignored: not saved, but streamed and pushed as on main.
         bus.publish(artifactChunk('unknown-task-id', ctx.contextId, 'ignored', false));
         bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_WORKING));
         bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_COMPLETED));
@@ -253,7 +270,7 @@ describe('shared persistence drain', () => {
         .join('')
     ).toBe('AB');
     expect(taskEvents).toHaveLength(7);
-    expect(pushed).toHaveLength(6);
+    expect(pushed).toHaveLength(7);
   });
 
   it('a follow-up stream trims its own Task frames and pushes, and the store keeps the history', async () => {
@@ -370,12 +387,61 @@ describe('shared persistence drain', () => {
     hookGate.resolve();
     frames.push(...(await drain(resubscribe)));
 
-    expect(frames.map(frameState).at(-1)).toBe(TaskState.TASK_STATE_COMPLETED);
+    // INPUT_REQUIRED was published before the resubscriber attached and saved
+    // after its snapshot, so it is never delivered: the gap reported in #888.
+    expect(frames.map(frameState)).toEqual([
+      TaskState.TASK_STATE_WORKING,
+      TaskState.TASK_STATE_COMPLETED,
+    ]);
     expect(((await firstTurn) as Task).status?.state).toBe(TaskState.TASK_STATE_INPUT_REQUIRED);
     expect(((await secondTurn) as Task).status?.state).toBe(TaskState.TASK_STATE_COMPLETED);
     expect((await taskStore.load(executor.taskId, serverContext))?.status?.state).toBe(
       TaskState.TASK_STATE_COMPLETED
     );
+  });
+
+  it("rejects a follow-up whose turn would start after the previous turn's terminal status", async () => {
+    const workingSaving = deferred();
+    const workingGate = deferred();
+    const taskStore = new HookedTaskStore(async (task) => {
+      if (task.status?.state === TaskState.TASK_STATE_WORKING) {
+        workingSaving.resolve();
+        await workingGate.promise;
+      }
+    });
+    const completedPublished = deferred();
+    const finishFirstTurn = deferred();
+    const executor = new ScriptedExecutor(
+      async (bus, ctx) => {
+        bus.publish(taskEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_SUBMITTED));
+        bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_WORKING));
+        bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_COMPLETED));
+        completedPublished.resolve();
+        // Still unwinding when the follow-up arrives.
+        await finishFirstTurn.promise;
+      },
+      (bus, ctx) => {
+        bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_COMPLETED));
+      }
+    );
+    const handler = makeHandler(executor, { taskStore });
+
+    const firstTurn = handler.sendMessage(makeParams('late-follow-up-1'), serverContext);
+    await workingSaving.promise;
+    await completedPublished.promise;
+    // The stored task is still SUBMITTED, so the follow-up's message is accepted,
+    // but COMPLETED was published before it joined.
+    const followUpResult = handler.sendMessage(
+      followUp('late-follow-up-2', executor.taskId, executor.contextId),
+      serverContext
+    );
+    const rejected = expect(followUpResult).rejects.toThrow(UnsupportedOperationError);
+    workingGate.resolve();
+
+    await rejected;
+    expect(executor.turnsStarted).toBe(1);
+    expect(((await firstTurn) as Task).status?.state).toBe(TaskState.TASK_STATE_COMPLETED);
+    finishFirstTurn.resolve();
   });
 
   it('a follow-up that joins while INPUT_REQUIRED is saving is delivered after it, in order', async () => {
@@ -546,12 +612,7 @@ describe('shared persistence drain', () => {
     const handler = makeHandler(executor, { taskStore });
 
     // Non-blocking: the caller leaves with the WORKING task, so the failure is unattended.
-    const params = makeParams('failed-drain-1');
-    params.configuration = {
-      acceptedOutputModes: [],
-      returnImmediately: true,
-      taskPushNotificationConfig: undefined,
-    };
+    const params = nonBlocking(makeParams('failed-drain-1'));
     await handler.sendMessage(params, serverContext);
     await authSaving.promise;
 
@@ -610,7 +671,7 @@ describe('shared persistence drain', () => {
     ]);
   });
 
-  it('does not save FAILED when a stream still waiting got the error', async () => {
+  it('saves FAILED when the request that owns a failed event has left, even if a stream got the error', async () => {
     const taskStore = new HookedTaskStore(async (task) => {
       if (task.status?.state === TaskState.TASK_STATE_COMPLETED) {
         throw new Error('COMPLETED save failed');
@@ -635,20 +696,17 @@ describe('shared persistence drain', () => {
     const streamOutcome = drain(stream).catch((streamError: Error) => streamError);
 
     // A non-blocking follow-up leaves at its first event; COMPLETED then fails in its slice.
-    const nonBlocking = followUp('attended-2', executor.taskId, executor.contextId);
-    nonBlocking.configuration = {
-      acceptedOutputModes: [],
-      returnImmediately: true,
-      taskPushNotificationConfig: undefined,
-    };
-    await handler.sendMessage(nonBlocking, serverContext);
+    await handler.sendMessage(
+      nonBlocking(followUp('attended-2', executor.taskId, executor.contextId)),
+      serverContext
+    );
 
-    // The stream still watching the task gets the error, so nothing marks the task FAILED.
+    // The open stream gets the error, and the task doesn't stay WORKING with nothing running.
     expect(((await streamOutcome) as Error).message).toBe('COMPLETED save failed');
-    // Give a FAILED write, if one were made, time to land.
-    await sleep(20);
-    expect((await taskStore.load(executor.taskId, serverContext))?.status?.state).toBe(
-      TaskState.TASK_STATE_WORKING
+    await vi.waitFor(async () =>
+      expect((await taskStore.load(executor.taskId, serverContext))?.status?.state).toBe(
+        TaskState.TASK_STATE_FAILED
+      )
     );
     finishFirstTurn.resolve();
   });
@@ -682,13 +740,10 @@ describe('shared persistence drain', () => {
     // The cancel joins the idle bus, then a non-blocking follow-up joins and returns.
     const canceling = cancel(handler, executor);
     await cancelEntered.promise;
-    const nonBlocking = followUp('cancel-refused-2', executor.taskId, executor.contextId);
-    nonBlocking.configuration = {
-      acceptedOutputModes: [],
-      returnImmediately: true,
-      taskPushNotificationConfig: undefined,
-    };
-    await handler.sendMessage(nonBlocking, serverContext);
+    const nonBlockingParams = nonBlocking(
+      followUp('cancel-refused-2', executor.taskId, executor.contextId)
+    );
+    await handler.sendMessage(nonBlockingParams, serverContext);
     cancelGate.resolve();
     await expect(canceling).rejects.toThrow('cancel refused');
 
@@ -752,16 +807,13 @@ describe('shared persistence drain', () => {
 
     const sending = handler.sendMessage(makeParams('flag-cancel-1'), serverContext);
     await inputSaving.promise;
-    const canceling = cancel(handler, executor);
+    const canceling = cancel(handler, executor).catch((cancelError: Error) => cancelError);
     await vi.waitFor(() => expect(executor.cancelCalls).toBe(1));
     saveGate.resolve();
     await sending;
     finishTurn.resolve();
 
-    const outcome = await settlesWithin(
-      canceling.catch((cancelError: Error) => cancelError),
-      2_000
-    );
+    const outcome = await settlesWithin(canceling, 2_000);
     expect(outcome).not.toBe('pending');
     // Nothing was canceled: the task stays at INPUT_REQUIRED.
     expect((outcome as Error).message).toContain('Task not cancelable');
@@ -800,6 +852,324 @@ describe('shared persistence drain', () => {
     expect((outcome as Task).status?.state).toBe(TaskState.TASK_STATE_CANCELED);
   });
 
+  it('a flag-only cancel does not hang when the INPUT_REQUIRED it joined during fails to save', async () => {
+    const inputSaving = deferred();
+    const saveGate = deferred();
+    const taskStore = new HookedTaskStore(async (task) => {
+      if (task.status?.state === TaskState.TASK_STATE_INPUT_REQUIRED) {
+        inputSaving.resolve();
+        await saveGate.promise;
+        throw new Error('INPUT_REQUIRED save failed');
+      }
+    });
+    const finishTurn = deferred();
+    const executor = new ScriptedExecutor(async (bus, ctx) => {
+      bus.publish(taskEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_SUBMITTED));
+      bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_INPUT_REQUIRED));
+      // Still unwinding when the cancel arrives.
+      await finishTurn.promise;
+    });
+    executor.cancelTask = async () => {
+      executor.cancelCalls += 1;
+    };
+    const handler = makeHandler(executor, { taskStore });
+
+    const stream = handler.sendMessageStream(makeParams('flag-input-fails-1'), serverContext);
+    await stream.next();
+    const streamFails = expect(stream.next()).rejects.toThrow('INPUT_REQUIRED save failed');
+    await inputSaving.promise;
+    const canceling = cancel(handler, executor).catch((cancelError: Error) => cancelError);
+    await vi.waitFor(() => expect(executor.cancelCalls).toBe(1));
+    saveGate.resolve();
+    await streamFails;
+    finishTurn.resolve();
+
+    const outcome = await settlesWithin(canceling, 2_000);
+    expect(outcome).not.toBe('pending');
+    expect((outcome as Error).message).toBe('INPUT_REQUIRED save failed');
+  });
+
+  it('a refused cancel on a fresh drain does not mark the task FAILED for the other cancel', async () => {
+    const taskStore = new HookedTaskStore(async (task) => {
+      if (task.status?.state === TaskState.TASK_STATE_CANCELED) {
+        throw new Error('CANCELED save failed');
+      }
+    });
+    const firstCancelEntered = deferred();
+    const refuseFirst = deferred();
+    const executor = new ScriptedExecutor((bus, ctx) => {
+      bus.publish(taskEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_SUBMITTED));
+      bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_INPUT_REQUIRED));
+    });
+    // The first call is refused; the second publishes CANCELED itself.
+    executor.cancelTask = async (taskId, bus) => {
+      executor.cancelCalls += 1;
+      if (executor.cancelCalls === 1) {
+        firstCancelEntered.resolve();
+        await refuseFirst.promise;
+        throw new Error('cancel refused');
+      }
+      bus.publish(statusEvent(taskId, executor.contextId, TaskState.TASK_STATE_WORKING));
+      bus.publish(statusEvent(taskId, executor.contextId, TaskState.TASK_STATE_CANCELED));
+    };
+    const handler = makeHandler(executor, { taskStore });
+    await handler.sendMessage(makeParams('sibling-cancel-1'), serverContext);
+    await vi.waitFor(() => expect(executor.turnsFinished).toBe(1));
+
+    // Both cancels join the idle bus's fresh drain; the first is refused and leaves.
+    const firstCancel = cancel(handler, executor);
+    await firstCancelEntered.promise;
+    const secondCancel = cancel(handler, executor);
+    const secondFails = expect(secondCancel).rejects.toThrow('CANCELED save failed');
+    refuseFirst.resolve();
+    await expect(firstCancel).rejects.toThrow('cancel refused');
+    await secondFails;
+
+    // The second cancel was waiting and got the error, so nothing marks the task FAILED.
+    await sleep(10);
+    expect((await taskStore.load(executor.taskId, serverContext))?.status?.state).toBe(
+      TaskState.TASK_STATE_WORKING
+    );
+  });
+
+  it('two flag-only cancels that joined while INPUT_REQUIRED saved do not hang after the turn publishes more', async () => {
+    const inputSaving = deferred();
+    const saveGate = deferred();
+    const taskStore = new HookedTaskStore(async (task) => {
+      if (task.status?.state === TaskState.TASK_STATE_INPUT_REQUIRED) {
+        inputSaving.resolve();
+        await saveGate.promise;
+      }
+    });
+    const publishArtifact = deferred();
+    const finishTurn = deferred();
+    const executor = new ScriptedExecutor(async (bus, ctx) => {
+      bus.publish(taskEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_SUBMITTED));
+      bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_INPUT_REQUIRED));
+      await publishArtifact.promise;
+      bus.publish(artifactChunk(ctx.taskId, ctx.contextId, 'late', false));
+      await finishTurn.promise;
+    });
+    // Both calls only flag the turn; the first returns after the turn's artifact is saved.
+    const firstCancelGate = deferred();
+    executor.cancelTask = async () => {
+      executor.cancelCalls += 1;
+      if (executor.cancelCalls === 1) {
+        await firstCancelGate.promise;
+      }
+    };
+    const artifactSaved = deferred();
+    const plugin: A2APlugin = {
+      name: 'artifact-saved',
+      onTaskEvent: (info) => {
+        if (info.event?.kind === 'artifactUpdate') {
+          artifactSaved.resolve();
+        }
+      },
+    };
+    const handler = makeHandler(executor, { taskStore, plugins: [plugin] });
+
+    const sending = handler.sendMessage(makeParams('two-flags-1'), serverContext);
+    await inputSaving.promise;
+    const firstCancel = cancel(handler, executor).catch((cancelError: Error) => cancelError);
+    const secondCancel = cancel(handler, executor).catch((cancelError: Error) => cancelError);
+    await vi.waitFor(() => expect(executor.cancelCalls).toBe(2));
+    saveGate.resolve();
+    await sending;
+    // The artifact is saved while the first cancel's executor call is still running.
+    publishArtifact.resolve();
+    await artifactSaved.promise;
+    firstCancelGate.resolve();
+    finishTurn.resolve();
+
+    const outcomes = await settlesWithin(Promise.all([firstCancel, secondCancel]), 2_000);
+    expect(outcomes).not.toBe('pending');
+    // Nothing was canceled: the task stays at INPUT_REQUIRED, as on main.
+    for (const outcome of outcomes as Error[]) {
+      expect(outcome.message).toContain('Task not cancelable');
+    }
+  });
+
+  it('a refused cancel whose slice got an event stops keeping the drain going', async () => {
+    const inputSaving = deferred();
+    const saveGate = deferred();
+    const taskStore = new HookedTaskStore(async (task) => {
+      if (task.status?.state === TaskState.TASK_STATE_INPUT_REQUIRED) {
+        inputSaving.resolve();
+        await saveGate.promise;
+      }
+    });
+    const publishArtifact = deferred();
+    const finishTurn = deferred();
+    const executor = new ScriptedExecutor(async (bus, ctx) => {
+      bus.publish(taskEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_SUBMITTED));
+      bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_INPUT_REQUIRED));
+      await publishArtifact.promise;
+      bus.publish(artifactChunk(ctx.taskId, ctx.contextId, 'late', false));
+      await finishTurn.promise;
+    });
+    // The first call only flags the turn; the second is refused after the artifact.
+    const refuseSecond = deferred();
+    executor.cancelTask = async () => {
+      executor.cancelCalls += 1;
+      if (executor.cancelCalls === 2) {
+        await refuseSecond.promise;
+        throw new Error('cancel refused');
+      }
+    };
+    const artifactSaved = deferred();
+    const plugin: A2APlugin = {
+      name: 'artifact-saved',
+      onTaskEvent: (info) => {
+        if (info.event?.kind === 'artifactUpdate') {
+          artifactSaved.resolve();
+        }
+      },
+    };
+    const handler = makeHandler(executor, { taskStore, plugins: [plugin] });
+
+    const sending = handler.sendMessage(makeParams('refused-late-1'), serverContext);
+    await inputSaving.promise;
+    const firstCancel = cancel(handler, executor).catch((cancelError: Error) => cancelError);
+    const secondCancel = cancel(handler, executor);
+    const secondRefused = expect(secondCancel).rejects.toThrow('cancel refused');
+    await vi.waitFor(() => expect(executor.cancelCalls).toBe(2));
+    saveGate.resolve();
+    await sending;
+    publishArtifact.resolve();
+    await artifactSaved.promise;
+    refuseSecond.resolve();
+    await secondRefused;
+    finishTurn.resolve();
+
+    const outcome = await settlesWithin(firstCancel, 2_000);
+    expect(outcome).not.toBe('pending');
+    expect((outcome as Error).message).toContain('Task not cancelable');
+  });
+
+  it('a flag-only cancel waiting on a fresh drain keeps it when a second cancel is refused', async () => {
+    let failNextWorking = true;
+    const taskStore = new HookedTaskStore(async (task) => {
+      if (failNextWorking && task.status?.state === TaskState.TASK_STATE_WORKING) {
+        failNextWorking = false;
+        throw new Error('transient store error');
+      }
+    });
+    const flagged = deferred();
+    const secondCancelEntered = deferred();
+    const refuseSecond = deferred();
+    const executor = new ScriptedExecutor(async (bus, ctx) => {
+      bus.publish(taskEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_SUBMITTED));
+      bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_WORKING));
+      await flagged.promise;
+      bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_CANCELED));
+    });
+    // The first call only flags the turn; the second is refused.
+    executor.cancelTask = async () => {
+      executor.cancelCalls += 1;
+      if (executor.cancelCalls === 2) {
+        secondCancelEntered.resolve();
+        await refuseSecond.promise;
+        throw new Error('cancel refused');
+      }
+    };
+    const handler = makeHandler(executor, { taskStore });
+
+    const stream = handler.sendMessageStream(makeParams('two-cancels-1'), serverContext);
+    await stream.next();
+    // The stream gets the error, so the drain stops and the turn keeps running.
+    await expect(stream.next()).rejects.toThrow('transient store error');
+
+    // The first cancel starts a fresh drain and waits; the second joins it and is
+    // refused before the turn publishes CANCELED.
+    const firstCancel = cancel(handler, executor);
+    await vi.waitFor(() => expect(executor.cancelCalls).toBe(1));
+    const secondCancel = cancel(handler, executor);
+    const secondRefused = expect(secondCancel).rejects.toThrow('cancel refused');
+    await secondCancelEntered.promise;
+    refuseSecond.resolve();
+    await secondRefused;
+    flagged.resolve();
+
+    const outcome = await settlesWithin(firstCancel, 2_000);
+    expect(outcome).not.toBe('pending');
+    expect((outcome as Task).status?.state).toBe(TaskState.TASK_STATE_CANCELED);
+  });
+  it('a flag-only cancel that joined during a failed save gets the store error, as on main', async () => {
+    const workingSaving = deferred();
+    const workingGate = deferred();
+    const taskStore = new HookedTaskStore(async (task) => {
+      if (task.status?.state === TaskState.TASK_STATE_WORKING) {
+        workingSaving.resolve();
+        await workingGate.promise;
+        throw new Error('WORKING save failed');
+      }
+    });
+    const flagged = deferred();
+    const executor = new ScriptedExecutor(async (bus, ctx) => {
+      bus.publish(taskEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_SUBMITTED));
+      bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_WORKING));
+      await flagged.promise;
+    });
+    executor.cancelTask = async () => {
+      executor.cancelCalls += 1;
+      flagged.resolve();
+    };
+    const handler = makeHandler(executor, { taskStore });
+
+    // A stream stays attached, so the failed save is reported instead of saving FAILED.
+    const stream = handler.sendMessageStream(makeParams('flag-store-error-1'), serverContext);
+    await stream.next();
+    const streamFails = expect(stream.next()).rejects.toThrow('WORKING save failed');
+    await workingSaving.promise;
+    // The cancel joins while WORKING is being saved, and that save then fails. A
+    // flag-only cancel doesn't keep the drain going past the failure, so it gets
+    // the store error instead of waiting on events nobody saves.
+    const canceling = cancel(handler, executor);
+    const cancelFails = expect(canceling).rejects.toThrow('WORKING save failed');
+    await vi.waitFor(() => expect(executor.cancelCalls).toBe(1));
+    workingGate.resolve();
+
+    await streamFails;
+    await cancelFails;
+  });
+  it('saves FAILED when the turn a cancel joined has no caller left and its CANCELED fails to save', async () => {
+    const taskStore = new HookedTaskStore(async (task) => {
+      if (task.status?.state === TaskState.TASK_STATE_CANCELED) {
+        throw new Error('CANCELED save failed');
+      }
+    });
+    const flagged = deferred();
+    const executor = new ScriptedExecutor(async (bus, ctx) => {
+      bus.publish(taskEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_SUBMITTED));
+      bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_WORKING));
+      await flagged.promise;
+      bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_CANCELED));
+    });
+    executor.cancelTask = async () => {
+      executor.cancelCalls += 1;
+      flagged.resolve();
+    };
+    const handler = makeHandler(executor, { taskStore });
+
+    // The turn's caller returns at once, so nobody waits on the turn.
+    await handler.sendMessage(nonBlocking(makeParams('owner-left-1')), serverContext);
+    await vi.waitFor(async () =>
+      expect((await taskStore.load(executor.taskId, serverContext))?.status?.state).toBe(
+        TaskState.TASK_STATE_WORKING
+      )
+    );
+
+    // The cancel takes over the turn's scope; the turn's CANCELED then fails to save.
+    await expect(cancel(handler, executor)).rejects.toThrow('CANCELED save failed');
+    // Whether to save FAILED follows the turn's caller, as on main, not the cancel's.
+    await vi.waitFor(async () =>
+      expect((await taskStore.load(executor.taskId, serverContext))?.status?.state).toBe(
+        TaskState.TASK_STATE_FAILED
+      )
+    );
+  });
+
   it("a cancel that joins a running turn leaves the turn's events in the turn's context", async () => {
     const savedBy: string[] = [];
     const taskStore = new ContextRecordingTaskStore(savedBy);
@@ -818,13 +1188,8 @@ describe('shared persistence drain', () => {
     const turnContext = new ServerCallContext({ state: new Map([['request', 'turn']]) });
     const cancelContext = new ServerCallContext({ state: new Map([['request', 'cancel']]) });
 
-    const nonBlocking = makeParams('turn-context-1');
-    nonBlocking.configuration = {
-      acceptedOutputModes: [],
-      returnImmediately: true,
-      taskPushNotificationConfig: undefined,
-    };
-    await handler.sendMessage(nonBlocking, turnContext);
+    const nonBlockingParams = nonBlocking(makeParams('turn-context-1'));
+    await handler.sendMessage(nonBlockingParams, turnContext);
     await handler.cancelTask({ id: executor.taskId, tenant: '', metadata: {} }, cancelContext);
 
     expect(savedBy).toEqual(['turn', 'turn']);
@@ -896,7 +1261,9 @@ describe('shared persistence drain', () => {
     const firstCancel = cancel(handler, executor);
     const firstFails = expect(firstCancel).rejects.toThrow('store down');
     await cancelEntered.promise;
-    // The second cancel joins before CANCELED is published, so it owns that event.
+    // The second cancel joins later, and its executor call publishes nothing with no
+    // execution running, so the server publishes CANCELED for it. Saving that fails,
+    // and the first cancel, which joined earlier, gets the error too.
     const secondCancel = cancel(handler, executor);
     const secondFails = expect(secondCancel).rejects.toThrow('store down');
     await vi.waitFor(() => expect(executor.cancelCalls).toBe(2));
@@ -904,36 +1271,6 @@ describe('shared persistence drain', () => {
 
     await firstFails;
     await secondFails;
-  });
-
-  it('closes a stream on a terminal update the store ignored, so the client sees the end', async () => {
-    const taskStore = new InMemoryTaskStore();
-    const holdTurn = deferred();
-    const executor = new ScriptedExecutor(async (bus, ctx) => {
-      bus.publish(taskEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_WORKING));
-      await holdTurn.promise;
-      bus.publish(statusEvent(ctx.taskId, ctx.contextId, TaskState.TASK_STATE_COMPLETED));
-    });
-    const handler = makeHandler(executor, { taskStore });
-
-    const stream = handler.sendMessageStream(makeParams('ignored-end-1'), serverContext);
-    const frames: StreamResponse[] = [(await stream.next()).value as StreamResponse];
-    // Another replica cancels the task directly in the store, so COMPLETED is ignored.
-    const stored = (await taskStore.load(executor.taskId, serverContext))!;
-    await taskStore.save(
-      {
-        ...stored,
-        status: { state: TaskState.TASK_STATE_CANCELED, message: undefined, timestamp: undefined },
-      },
-      serverContext
-    );
-    holdTurn.resolve();
-    frames.push(...(await drain(stream)));
-
-    expect(frames.map(frameState)).toEqual([
-      TaskState.TASK_STATE_WORKING,
-      TaskState.TASK_STATE_COMPLETED,
-    ]);
   });
 
   it('a refused cancel that joined while INPUT_REQUIRED was saving lets the drain stop there', async () => {

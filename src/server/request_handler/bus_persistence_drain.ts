@@ -57,12 +57,23 @@ export interface DrainMembership {
   /** Stops delivery: the request has its result, or its caller went away. */
   leave(): void;
   /**
-   * Withdraws a join that published nothing, such as a cancel the executor
-   * refused. With `keepIfAlone`, a request alone on the drain stays, so the
-   * drain still saves what a running execution publishes next.
+   * Withdraws a join, such as a cancel the executor refused. A join whose
+   * slice already got events can't be withdrawn: it stops extending the drain.
    */
-  abandon(keepIfAlone?: boolean): void;
-  /** Resolves when the drain stops; rejects if one of this request's events failed to save. */
+  abandon(): void;
+  /**
+   * Keeps the request on the drain without extending it past a stop event,
+   * such as a cancel the executor only flagged: the drain stops where it would
+   * have without it, but still saves what a running execution publishes before then.
+   */
+  stopExtending(): void;
+  /** Whether a terminal status was published before the request joined and isn't processed yet. */
+  joinedAfterTerminal(): boolean;
+  /**
+   * Resolves when the drain stops; rejects if one of this request's events
+   * failed to save, or if the drain stopped on a failed save before anything
+   * was published after the request joined.
+   */
   wait(): Promise<void>;
 }
 
@@ -149,7 +160,9 @@ export class DrainRegistry {
         unsubscribe();
         scope.callerAttached = false;
       },
-      abandon: (keepIfAlone) => joinedDrain.abandonScope(scope, keepIfAlone),
+      abandon: () => joinedDrain.abandonScope(scope),
+      stopExtending: () => joinedDrain.stopExtending(scope),
+      joinedAfterTerminal: () => joinedDrain.terminalPendingBefore(scope.fromIndex),
       wait: () => joinedDrain.wait(scope),
     };
   }
@@ -161,15 +174,20 @@ interface ExecutionScope {
   readonly resultManager: ResultManager;
   readonly pushConfig?: SendMessageConfiguration;
   callerAttached: boolean;
+  /** Whether the drain keeps going past a stop event for this request. */
+  extendsDrain: boolean;
+  /**
+   * The request whose caller decides whether a failed event is saved as FAILED:
+   * the request itself, or for a cancel, the turn it joined (none on a fresh drain).
+   */
+  owner?: ExecutionScope;
 }
 
-function isTerminalUpdate(event: AgentExecutionEvent, ignored: boolean): boolean {
-  return (
-    !ignored &&
-    event.kind === 'statusUpdate' &&
-    event.data.status !== undefined &&
-    TERMINAL_STATE_LIST.includes(event.data.status.state)
-  );
+/** A status update or Task whose state is terminal. */
+function hasTerminalState(event: AgentExecutionEvent): boolean {
+  const state =
+    event.kind === 'statusUpdate' || event.kind === 'task' ? event.data.status?.state : undefined;
+  return state !== undefined && TERMINAL_STATE_LIST.includes(state);
 }
 
 function isIgnoredUpdate(published: AgentExecutionEvent, stamped: AgentExecutionEvent): boolean {
@@ -180,13 +198,13 @@ function isIgnoredUpdate(published: AgentExecutionEvent, stamped: AgentExecution
 }
 
 /**
- * Saves a bus's events in publish order, once each, and delivers every saved
- * event to the subscribers whose slice includes it. Each request that joins
- * adds a scope, so its events are saved and pushed in its own context.
+ * Saves a bus's events in publish order, once each, and delivers every
+ * processed event to the subscribers whose slice includes it. Each request
+ * that joins adds a scope, so its events are saved and pushed in its own context.
  *
- * The drain stops at a Message, a terminal status or INPUT_REQUIRED, unless a
- * request joined after that event was published; the events after it then
- * belong to that request. It also stops once the bus finishes.
+ * The drain stops at a Message or INPUT_REQUIRED, unless a request joined after
+ * that event was published; the events after it then belong to that request.
+ * A terminal status always stops it, and so does the end of the bus.
  */
 class BusPersistenceDrain {
   private readonly eventBus: ExecutionEventBus;
@@ -197,13 +215,22 @@ class BusPersistenceDrain {
   private readonly scopes: ExecutionScope[] = [];
   /** Events that failed to save, by index, for `wait`. */
   private readonly failures: { index: number; cause: unknown }[] = [];
+  /** Indexes of published events with a terminal state that the drain hasn't moved past. */
+  private readonly pendingTerminals: number[] = [];
   /** Each subscriber with the index of the first event it receives. */
   private readonly subscribers = new Map<DrainSubscriber, number>();
   private readonly settled: Promise<void>;
   private publishedCount = 0;
   private dispatchedCount = 0;
   private lastJoinIndex = 0;
-  /** Index of the last turn-ending event processed; -1 before any. */
+  /**
+   * Scopes `scopeFor` dropped while they kept the drain going, back to the last
+   * turn's: a cancel among them can still stop extending it.
+   */
+  private passedScopes: ExecutionScope[] = [];
+  /** Set while the last event the drain handled failed to save. */
+  private trailingFailure?: { index: number; cause: unknown };
+  /** Index of the last event the drain could have stopped at: a stop event or a failed save; -1 before any. */
   private lastStopIndex = -1;
   private busFinished = false;
   private retired = false;
@@ -247,10 +274,17 @@ class BusPersistenceDrain {
       resultManager,
       pushConfig: running?.pushConfig ?? init.pushConfig,
       callerAttached: true,
+      extendsDrain: true,
     };
+    scope.owner = init.isCancel ? running?.owner : scope;
     this.scopes.push(scope);
     this.lastJoinIndex = scope.fromIndex;
     return scope;
+  }
+
+  /** Whether a terminal state published before `index` is still waiting to be processed. */
+  terminalPendingBefore(index: number): boolean {
+    return this.pendingTerminals.some((terminalIndex) => terminalIndex < index);
   }
 
   subscribe(subscriber: DrainSubscriber, firstIndex: number): () => void {
@@ -260,37 +294,66 @@ class BusPersistenceDrain {
     };
   }
 
-  abandonScope(scope: ExecutionScope, keepIfAlone = false): void {
-    // Once something was published, the scope's context applies to it.
+  abandonScope(scope: ExecutionScope): void {
+    // Once something was published, the scope's context applies to it, but it
+    // no longer keeps the drain going.
     if (this.publishedCount !== scope.fromIndex) {
-      return;
-    }
-    if (keepIfAlone && this.scopes.length === 1) {
+      this.stopExtending(scope);
       return;
     }
     const position = this.scopes.indexOf(scope);
     if (position !== -1) {
       this.scopes.splice(position, 1);
     }
-    this.lastJoinIndex = this.scopes.at(-1)?.fromIndex ?? 0;
     if (this.scopes.length === 0) {
       // Nothing was published, so `run` is idle: finish now, before the caller resumes.
       this.finish();
-    } else if (this.lastJoinIndex <= this.lastStopIndex) {
-      // The withdrawn scope was the only reason to continue past the last stop event.
-      this.retire();
+      return;
     }
+    this.stopExtendingIfUnneeded();
+  }
+
+  stopExtending(scope: ExecutionScope): void {
+    // A terminal state published since it joined, such as a CANCELED from the
+    // executor, must still be saved.
+    if (this.pendingTerminals.some((terminalIndex) => terminalIndex >= scope.fromIndex)) {
+      return;
+    }
+    scope.extendsDrain = false;
+    this.stopExtendingIfUnneeded();
   }
 
   async wait(scope: ExecutionScope): Promise<void> {
     await this.settled;
-    const failure = this.failures.find((failed) => failed.index >= scope.fromIndex);
+    // Its own event's failure, or, when nothing was published for it, the
+    // failure the drain ended on.
+    const failure =
+      this.failures.find((failed) => failed.index >= scope.fromIndex) ??
+      (this.publishedCount === scope.fromIndex ? this.trailingFailure : undefined);
     if (failure) {
       throw failure.cause;
     }
   }
 
+  /** Recomputes the last join that keeps the drain going, and retires it if none does past the last stop. */
+  private stopExtendingIfUnneeded(): void {
+    let lastExtending = 0;
+    for (const remaining of [...this.passedScopes, ...this.scopes]) {
+      if (remaining.extendsDrain) {
+        lastExtending = remaining.fromIndex;
+      }
+    }
+    this.lastJoinIndex = lastExtending;
+    if (this.lastJoinIndex <= this.lastStopIndex) {
+      // No remaining request needs the drain past the last stop event.
+      this.retire();
+    }
+  }
+
   private readonly handleEvent = (event: AgentExecutionEvent): void => {
+    if (hasTerminalState(event)) {
+      this.pendingTerminals.push(this.publishedCount);
+    }
     this.inbox.push(event);
     this.publishedCount += 1;
     this.wake();
@@ -308,6 +371,10 @@ class BusPersistenceDrain {
     try {
       for (let event = await this.nextEvent(); event; event = await this.nextEvent()) {
         const index = this.dispatchedCount++;
+        // A terminal status stays pending until the drain moves past it.
+        while (this.pendingTerminals.length > 0 && this.pendingTerminals[0] < index) {
+          this.pendingTerminals.shift();
+        }
         if (index < skipBelow) {
           continue;
         }
@@ -319,8 +386,11 @@ class BusPersistenceDrain {
         } catch (processingError) {
           await this.fail(index, scope, processingError);
           // Requests that joined after the failed event, even while it was
-          // being handled, still get their events processed.
-          const nextScope = this.scopes.find((laterScope) => laterScope.fromIndex > index);
+          // being handled, still get their events processed. A flag-only cancel
+          // doesn't keep the drain going past it, as on main.
+          const nextScope = this.scopes.find(
+            (laterScope) => laterScope.fromIndex > index && laterScope.extendsDrain
+          );
           if (!nextScope) {
             break;
           }
@@ -329,6 +399,7 @@ class BusPersistenceDrain {
           continue;
         }
 
+        this.trailingFailure = undefined;
         const item: DrainItem = {
           index,
           stampedEvent,
@@ -337,10 +408,7 @@ class BusPersistenceDrain {
           hasFollowUp: this.lastJoinIndex > index,
         };
         // Copy the push payload and deliver in the same tick, before the task can change.
-        const pushPayload =
-          item.ignored || !this.dependencies.sendPushNotification
-            ? undefined
-            : this.pushPayload(item, scope);
+        const pushPayload = this.pushPayload(item, scope);
         this.fanOut(item);
         this.dependencies.onSaved(this.eventBus, event, item);
         if (pushPayload) {
@@ -350,7 +418,10 @@ class BusPersistenceDrain {
         // drain. A terminal task takes no more turns, so it always ends the drain.
         if (isStreamStopEvent(event)) {
           this.lastStopIndex = index;
-          if (this.lastJoinIndex <= index || isTerminalUpdate(stampedEvent, item.ignored)) {
+          if (
+            this.lastJoinIndex <= index ||
+            (hasTerminalState(event) && !isIgnoredUpdate(event, stampedEvent))
+          ) {
             break;
           }
         }
@@ -393,7 +464,11 @@ class BusPersistenceDrain {
   /** The latest scope that joined at or before `index`; older ones are no longer needed. */
   private scopeFor(index: number): ExecutionScope {
     while (this.scopes.length > 1 && this.scopes[1].fromIndex <= index) {
-      this.scopes.shift();
+      const passed = this.scopes.shift()!;
+      if (passed.extendsDrain) {
+        // A turn never stops extending, so the scopes before it no longer count.
+        this.passedScopes = passed.owner === passed ? [passed] : [...this.passedScopes, passed];
+      }
     }
     return this.scopes[0];
   }
@@ -406,18 +481,27 @@ class BusPersistenceDrain {
     }
   }
 
+  /** Unset when push notifications are off, or when the payload can't be copied (logged). */
   private pushPayload(
     item: DrainItem,
     scope: ExecutionScope
-  ): { streamResponse: StreamResponse; task?: Task } {
-    const streamResponse = toClonedStreamResponse(item);
-    if (scope.pushConfig && streamResponse.payload?.$case === 'task') {
-      applyHistoryLengthSemantics(streamResponse.payload.value, scope.pushConfig);
+  ): { streamResponse: StreamResponse; task?: Task } | undefined {
+    if (!this.dependencies.sendPushNotification) {
+      return undefined;
     }
-    return {
-      streamResponse,
-      task: item.currentTask ? structuredClone(item.currentTask) : undefined,
-    };
+    try {
+      const streamResponse = toClonedStreamResponse(item);
+      if (scope.pushConfig && streamResponse.payload?.$case === 'task') {
+        applyHistoryLengthSemantics(streamResponse.payload.value, scope.pushConfig);
+      }
+      return {
+        streamResponse,
+        task: item.currentTask ? structuredClone(item.currentTask) : undefined,
+      };
+    } catch (copyError) {
+      console.error(`Error sending push notification: ${copyError}`);
+      return undefined;
+    }
   }
 
   private async push(
@@ -437,9 +521,8 @@ class BusPersistenceDrain {
 
   /**
    * Reports a failed event to the subscribers whose slice includes it. When
-   * nobody is told, because the request it belongs to left and no subscriber
-   * gets it, saves a FAILED status instead, so the task does not stay in
-   * progress unnoticed.
+   * the turn it belongs to has no caller waiting, also saves a FAILED status,
+   * so the task does not stay in progress with nothing running.
    */
   private async fail(
     index: number,
@@ -447,16 +530,16 @@ class BusPersistenceDrain {
     processingError: unknown
   ): Promise<void> {
     console.error(`Event processing loop failed for task ${this.taskId}:`, processingError);
-    this.failures.push({ index, cause: processingError });
+    this.trailingFailure = { index, cause: processingError };
+    this.failures.push(this.trailingFailure);
     // Decide first: a subscriber leaves its scope when it receives the error.
-    let notified = scope.callerAttached;
+    const unattended = scope.owner !== undefined && !scope.owner.callerAttached;
     for (const [subscriber, firstIndex] of [...this.subscribers]) {
       if (index >= firstIndex) {
         subscriber.onError(processingError);
-        notified = true;
       }
     }
-    if (!notified) {
+    if (unattended) {
       await this.persistFailedStatus(scope, processingError);
     }
   }
