@@ -44,6 +44,10 @@ in each `buf.gen.yaml`, then `scripts/postprocess_generated_types.js`, which:
   field without the proto `optional` keyword as required. That would turn each
   additive minor release into a compile break for code that builds these
   objects. Add new fields of that kind to `OPTIONAL_FIELDS` in the script.
+- adds back `timelineLength`, deprecated, to `SendMessageConfiguration`,
+  `GetTaskRequest` and `ListTasksRequest`. The 1.1 release candidate had it,
+  and the final proto replaced it with the task view. Code on `main` uses it,
+  so it stays for JSON-RPC and REST; gRPC has no field for it.
 - replaces the message types in `src/grpc/pb/a2a.ts` with aliases of the ones
   here (see `src/grpc/README.md`).
 
