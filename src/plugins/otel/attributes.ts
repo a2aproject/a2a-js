@@ -70,24 +70,15 @@ export function setServerRequestAttributes(state: CallState, request: ServerRequ
 }
 
 /**
- * Records the task attributes a response carries. The task state is recorded
- * for unary calls only: a stream moves through several states, which no
- * single value describes.
+ * Records the task attributes a response carries. Across the events of a
+ * stream, the task state is only reported when they all carry the same one.
  */
-export function collectResponse(
-  state: CallState,
-  method: A2AMethodName,
-  payload: unknown,
-  isStreamEvent: boolean
-): void {
+export function collectResponse(state: CallState, method: A2AMethodName, payload: unknown): void {
   if (payload === undefined || SKIP_TASK_ATTRIBUTES.has(method)) {
     return;
   }
   const value = unwrap(payload);
   collectIds(state, value, method);
-  if (isStreamEvent) {
-    return;
-  }
   const status = fields(fields(value)?.status);
   if (status) {
     state.taskState.add(taskStateName(status.state as TaskState));

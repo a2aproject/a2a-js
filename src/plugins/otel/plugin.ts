@@ -89,7 +89,7 @@ export class OpenTelemetryPlugin implements A2APlugin {
     if (!state) {
       return;
     }
-    collectResponse(state, response.method, response.payload, response.isStreamEvent);
+    collectResponse(state, response.method, response.payload);
     if (response.isFinal) {
       this.clientCalls.delete(response.options);
       finish(state, response.error);
@@ -131,7 +131,7 @@ export class OpenTelemetryPlugin implements A2APlugin {
     if (!state) {
       return;
     }
-    collectResponse(state, response.method, response.payload, response.isStreamEvent);
+    collectResponse(state, response.method, response.payload);
     if (response.isFinal) {
       response.context.state.delete(STATE_KEY);
       finish(state, response.error);

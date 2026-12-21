@@ -35,6 +35,9 @@ const task = {
 const statusUpdate = (taskId: string, state: TaskState) => ({
   payload: { $case: 'statusUpdate', value: { taskId, contextId: 'c1', status: { state } } },
 });
+const artifactUpdate = {
+  payload: { $case: 'artifactUpdate', value: { taskId: 't1', contextId: 'c1' } },
+};
 
 const spans = () => exporter.getFinishedSpans();
 
@@ -105,13 +108,19 @@ describe('OpenTelemetryPlugin', () => {
       expect(active?.spanContext().spanId).toBe(spans()[0].spanContext().spanId);
     });
 
-    it('ends a stream at its final response, without a task state', () => {
+    it.each([
+      ['leaves out a task state that changes', TaskState.TASK_STATE_COMPLETED, undefined],
+      ['reports one that repeats', TaskState.TASK_STATE_WORKING, 'TASK_STATE_WORKING'],
+    ])('ends a stream at its final response and %s', (_, lastState, expectedState) => {
       const plugin = new OpenTelemetryPlugin();
       const request = clientRequest('SendStreamingMessage', { tenant: '', message });
 
       plugin.beforeClientRequest(request);
-      for (const state of [TaskState.TASK_STATE_WORKING, TaskState.TASK_STATE_COMPLETED]) {
-        const payload = statusUpdate('t1', state);
+      for (const payload of [
+        statusUpdate('t1', TaskState.TASK_STATE_WORKING),
+        artifactUpdate,
+        statusUpdate('t1', lastState),
+      ]) {
         plugin.afterClientRequest(
           clientResponse(request, { payload, isStreamEvent: true, isFinal: false })
         );
@@ -123,7 +132,7 @@ describe('OpenTelemetryPlugin', () => {
         'a2a.task.id': 't1',
         'gen_ai.conversation.id': 'c1',
       });
-      expect(spans()[0].attributes).not.toHaveProperty('a2a.task.state');
+      expect(spans()[0].attributes['a2a.task.state']).toBe(expectedState);
     });
 
     it('leaves out a task ID that differs across the call', () => {
