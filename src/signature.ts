@@ -188,6 +188,11 @@ export type AgentCardSignatureVerifier = (agentCard: AgentCard) => Promise<void>
  * {@link MAX_AGENT_CARD_SIGNATURES} entries are rejected before key lookup.
  * Both defaults can be configured via `options`.
  *
+ * Because `kid` and `jku` come from the untrusted card's protected header,
+ * `retrievePublicKey` should validate `jku` against a trusted HTTPS origin
+ * for the expected provider, or resolve keys from a trusted key store
+ * (per A2A spec §8.4.3).
+ *
  * Note that the payload is normalized by {@link canonicalizeAgentCard}, so
  * fields outside the v1.0 schema are not covered by the signature and a
  * successful verification says nothing about them.
