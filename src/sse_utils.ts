@@ -15,6 +15,18 @@ export const SSE_HEADERS = {
   'X-Accel-Buffering': 'no', // Disable buffering in nginx
 } as const;
 
+/**
+ * Returns `true` when an HTTP `Content-Type` header has the
+ * `text/event-stream` media type (case-insensitive, ignoring parameters
+ * such as `; charset=utf-8`, per RFC 9110 §8.3.1).
+ */
+export function isEventStreamContentType(contentType: string | null | undefined): boolean {
+  if (!contentType) {
+    return false;
+  }
+  return contentType.split(';', 1)[0].trim().toLowerCase() === 'text/event-stream';
+}
+
 // ============================================================================
 // SSE Event Types
 // ============================================================================
