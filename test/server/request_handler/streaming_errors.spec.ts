@@ -151,7 +151,7 @@ describe('DefaultRequestHandler streaming error synthesis (_runStreamExecutor)',
     expect(
       (statusPayload.value.status?.message?.parts[0].content as { $case: 'text'; value: string })
         .value
-    ).toContain(errorMessage);
+    ).toBe('Agent execution failed.');
   });
 
   it('executor that throws synchronously still yields the synthetic Task and FAILED status', async () => {
@@ -293,7 +293,7 @@ describe('DefaultRequestHandler streaming error synthesis (_runStreamExecutor)',
     expect(failed.value.status?.state).toBe(TaskState.TASK_STATE_FAILED);
     expect(
       (failed.value.status?.message?.parts[0].content as { $case: 'text'; value: string }).value
-    ).toContain(errorMessage);
+    ).toBe('Agent execution failed.');
   });
 
   it('synthetic Task uses the explicit taskId the client supplied on the incoming message', async () => {
