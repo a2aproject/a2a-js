@@ -19,7 +19,11 @@ import {
   ServerCallContextBuilder,
   defaultServerCallContextBuilder,
 } from '../../../../server/context.js';
-import { UserBuilder, delegateAsyncIterator } from '../../../../server/express/common.js';
+import {
+  UserBuilder,
+  delegateAsyncIterator,
+  isPayloadTooLargeError,
+} from '../../../../server/express/common.js';
 import { type A2ARequestHandler } from '../../../../server/request_handler/a2a_request_handler.js';
 import { SSE_HEADERS, formatSSEEvent, formatSSEErrorEvent } from '../../../../sse_utils.js';
 import { validateVersion } from '../../../../server/version.js';
@@ -61,9 +65,16 @@ export interface LegacyRestHandlerOptions {
    * this router is mounted via `legacyCompat: { enabled: true }`.
    */
   contextBuilder?: ServerCallContextBuilder;
+  /**
+   * Maximum JSON request body size passed to `express.json({ limit })`
+   * (e.g. `'1mb'`, `'10mb'`, or a byte count). Auto-forwarded from the
+   * v1.0 `restHandler` options when mounted via `legacyCompat: { enabled: true }`.
+   * When omitted, Express's default body-parser limit (`'100kb'`) applies.
+   */
+  jsonLimit?: string | number;
 }
 
-/** Converts JSON parse errors from `express.json()` to v0.3-shaped 400 responses. */
+/** Converts JSON body-parser errors from `express.json()` to v0.3-shaped responses. */
 const legacyRestErrorHandler: ErrorRequestHandler = (
   err: Error,
   _req: Request,
@@ -74,6 +85,11 @@ const legacyRestErrorHandler: ErrorRequestHandler = (
     return res
       .status(HTTP_STATUS.BAD_REQUEST)
       .json(toLegacyHTTPError(LegacyA2AError.parseError('Invalid JSON payload.')));
+  }
+  if (isPayloadTooLargeError(err)) {
+    return res
+      .status(HTTP_STATUS.PAYLOAD_TOO_LARGE)
+      .json(toLegacyHTTPError(LegacyA2AError.invalidRequest('Payload too large.')));
   }
   next(err);
 };
@@ -123,7 +139,11 @@ export function legacyRestRouter(options: LegacyRestHandlerOptions): RequestHand
     // The v0.3 reference clients (a2a-go, a2a-python) issue empty
     // POSTs by marshaling `nil` to literal `null`; strict mode would
     // reject that 4-byte body with a 400 SyntaxError.
-    express.json({ type: LEGACY_JSON_CONTENT_TYPE, strict: false }),
+    express.json({
+      type: LEGACY_JSON_CONTENT_TYPE,
+      strict: false,
+      ...(options.jsonLimit !== undefined ? { limit: options.jsonLimit } : {}),
+    }),
     legacyRestErrorHandler
   );
 

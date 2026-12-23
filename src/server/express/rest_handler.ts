@@ -26,7 +26,7 @@ import {
   A2A_VERSION_HEADER,
   HTTP_EXTENSION_HEADER,
 } from '../../constants.js';
-import { UserBuilder, delegateAsyncIterator } from './common.js';
+import { UserBuilder, delegateAsyncIterator, isPayloadTooLargeError } from './common.js';
 import { Extensions } from '../../extensions.js';
 import { validateVersion } from '../version.js';
 import { legacyRestRouter } from '../../compat/v0_3/server/express/index.js';
@@ -61,9 +61,16 @@ export interface RestHandlerOptions {
    */
   legacyCompat?: { enabled: boolean };
   contextBuilder?: ServerCallContextBuilder;
+  /**
+   * Maximum JSON request body size passed to `express.json({ limit })`
+   * (e.g. `'1mb'`, `'10mb'`, or a byte count). Also forwarded to the
+   * v0.3 compat REST router when `legacyCompat.enabled` is true. When
+   * omitted, Express's default body-parser limit (`'100kb'`) applies.
+   */
+  jsonLimit?: string | number;
 }
 
-/** Catches JSON parse errors from `express.json()` and maps them to A2A. */
+/** Catches JSON body-parser errors from `express.json()` and maps them to A2A. */
 const restErrorHandler: ErrorRequestHandler = (
   err: Error,
   _req: Request,
@@ -72,8 +79,17 @@ const restErrorHandler: ErrorRequestHandler = (
 ) => {
   if (err instanceof SyntaxError && 'body' in err) {
     return res
-      .status(400)
-      .json(toHTTPError(new RequestMalformedError('Invalid JSON payload.'), 400));
+      .status(HTTP_STATUS.BAD_REQUEST)
+      .json(
+        toHTTPError(new RequestMalformedError('Invalid JSON payload.'), HTTP_STATUS.BAD_REQUEST)
+      );
+  }
+  if (isPayloadTooLargeError(err)) {
+    return res
+      .status(HTTP_STATUS.PAYLOAD_TOO_LARGE)
+      .json(
+        toHTTPError(new RequestMalformedError('Payload too large.'), HTTP_STATUS.PAYLOAD_TOO_LARGE)
+      );
   }
   next(err);
 };
@@ -140,7 +156,11 @@ export function restHandler(options: RestHandlerOptions): RequestHandler {
     // surface as ContentTypeNotSupportedError, not as the generic
     // 400 that `express.json()` would produce after silently skipping.
     restContentTypeGuard,
-    express.json({ type: [JSON_CONTENT_TYPE, A2A_CONTENT_TYPE], strict: false }),
+    express.json({
+      type: [JSON_CONTENT_TYPE, A2A_CONTENT_TYPE],
+      strict: false,
+      ...(options.jsonLimit !== undefined ? { limit: options.jsonLimit } : {}),
+    }),
     restErrorHandler
   );
 
