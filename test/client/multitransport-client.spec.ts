@@ -35,6 +35,7 @@ import {
   ListTasksResponse,
 } from '../../src/types/pb/a2a.js';
 import { ClientCallResult } from '../../src/client/interceptors.js';
+import { PushNotificationNotSupportedError } from '../../src/errors/index.js';
 
 describe('Client', () => {
   let transport: Record<
@@ -470,6 +471,101 @@ describe('Client', () => {
       params,
       defaultVersionOptions
     );
+  });
+
+  describe('push notification capability checks', () => {
+    const createParams: TaskPushNotificationConfig = {
+      tenant: '',
+      taskId: '123',
+      id: 'abc',
+      url: 'http://example.com',
+      token: 'tok',
+      authentication: undefined,
+    };
+    const getParams: GetTaskPushNotificationConfigRequest = {
+      tenant: '',
+      taskId: '123',
+      id: 'abc',
+    };
+    const listParams: ListTaskPushNotificationConfigsRequest = {
+      tenant: '',
+      taskId: '123',
+      pageSize: 0,
+      pageToken: '',
+    };
+
+    describe.each([
+      {
+        label: 'pushNotifications is false',
+        makeCard: (base: AgentCard): AgentCard => ({
+          ...base,
+          capabilities: { ...base.capabilities, pushNotifications: false },
+        }),
+      },
+      {
+        label: 'pushNotifications is undefined',
+        makeCard: (base: AgentCard): AgentCard => ({
+          ...base,
+          capabilities: { ...base.capabilities, pushNotifications: undefined },
+        }),
+      },
+      {
+        label: 'capabilities is undefined',
+        makeCard: (base: AgentCard): AgentCard => ({
+          ...base,
+          capabilities: undefined,
+        }),
+      },
+    ])('when $label', ({ makeCard }) => {
+      beforeEach(() => {
+        client = new Client(transport, makeCard(agentCard));
+      });
+
+      it('rejects createTaskPushNotificationConfig without throwing synchronously or calling transport', async () => {
+        const promise = client.createTaskPushNotificationConfig(createParams);
+        expect(promise).toBeInstanceOf(Promise);
+        await expect(promise).rejects.toThrow(PushNotificationNotSupportedError);
+        expect(transport.createTaskPushNotificationConfig).not.toHaveBeenCalled();
+      });
+
+      it('rejects getTaskPushNotificationConfig without throwing synchronously or calling transport', async () => {
+        const promise = client.getTaskPushNotificationConfig(getParams);
+        expect(promise).toBeInstanceOf(Promise);
+        await expect(promise).rejects.toThrow(PushNotificationNotSupportedError);
+        expect(transport.getTaskPushNotificationConfig).not.toHaveBeenCalled();
+      });
+
+      it('rejects listTaskPushNotificationConfig without throwing synchronously or calling transport', async () => {
+        const promise = client.listTaskPushNotificationConfig(listParams);
+        expect(promise).toBeInstanceOf(Promise);
+        await expect(promise).rejects.toThrow(PushNotificationNotSupportedError);
+        expect(transport.listTaskPushNotificationConfig).not.toHaveBeenCalled();
+      });
+
+      it('allows Promise.allSettled and .catch chains to handle unsupported push notifications', async () => {
+        const caughtByHandler = await client
+          .createTaskPushNotificationConfig(createParams)
+          .catch((error: unknown) => error);
+        expect(caughtByHandler).toBeInstanceOf(PushNotificationNotSupportedError);
+
+        const settled = await Promise.allSettled([
+          client.createTaskPushNotificationConfig(createParams),
+          client.getTaskPushNotificationConfig(getParams),
+          client.listTaskPushNotificationConfig(listParams),
+        ]);
+
+        expect(settled).toHaveLength(3);
+        for (const result of settled) {
+          expect(result.status).toBe('rejected');
+          if (result.status === 'rejected') {
+            expect(result.reason).toBeInstanceOf(PushNotificationNotSupportedError);
+          }
+        }
+        expect(transport.createTaskPushNotificationConfig).not.toHaveBeenCalled();
+        expect(transport.getTaskPushNotificationConfig).not.toHaveBeenCalled();
+        expect(transport.listTaskPushNotificationConfig).not.toHaveBeenCalled();
+      });
+    });
   });
 
   it('should call transport.getTask', async () => {
