@@ -550,3 +550,52 @@ describe('DefaultPushNotificationSender push plugin hooks', () => {
     expect((await firstPush).request.url).toBe('https://hook.example/handler');
   });
 });
+
+describe('DefaultPushNotificationSender delivery order', () => {
+  const context = new ServerCallContext({ requestedVersion: A2A_PROTOCOL_VERSION });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('delivers notifications for a task in send order when config lookups finish out of order', async () => {
+    // A store whose first lookup is slower than the second, as a database
+    // store under load can be.
+    const inner = new InMemoryPushNotificationStore();
+    await inner.save('order-t1', context, makeConfig('https://order.example/notify'));
+    const delays = [30, 0];
+    const store: PushNotificationStore = {
+      save: (taskId, ctx, config) => inner.save(taskId, ctx, config),
+      load: (taskId, ctx) => inner.load(taskId, ctx),
+      delete: (taskId, ctx, configId) => inner.delete(taskId, ctx, configId),
+      loadWithMetadata: async (taskId, ctx) => {
+        await new Promise((resolve) => setTimeout(resolve, delays.shift() ?? 0));
+        return inner.loadWithMetadata(taskId, ctx);
+      },
+    };
+    const delivered: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init: { body: string }) => {
+        // Only count this test's webhook; earlier tests may still have sends in flight.
+        if (url === 'https://order.example/notify')
+          delivered.push(JSON.parse(init.body).statusUpdate.status.state);
+        return { ok: true, status: 200, statusText: 'OK' };
+      })
+    );
+    vi.spyOn(console, 'info').mockImplementation(() => {});
+
+    const working = makeStatusUpdate('order-t1');
+    const completed = makeStatusUpdate('order-t1');
+    if (completed.payload?.$case === 'statusUpdate') {
+      completed.payload.value.status!.state = TaskState.TASK_STATE_COMPLETED;
+    }
+
+    const sender = new DefaultPushNotificationSender(store);
+    // The request handler fires sends without awaiting them, one per event.
+    await Promise.all([sender.send(working, context), sender.send(completed, context)]);
+
+    expect(delivered).toEqual(['TASK_STATE_WORKING', 'TASK_STATE_COMPLETED']);
+  });
+});

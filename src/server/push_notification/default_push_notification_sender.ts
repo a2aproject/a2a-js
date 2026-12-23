@@ -99,18 +99,20 @@ export class DefaultPushNotificationSender implements PushNotificationSender {
       return;
     }
 
-    const storedConfigs = await this._loadStoredConfigs(taskId, context);
-    if (!storedConfigs || storedConfigs.length === 0) {
-      return;
-    }
-
     const lastPromise = this.notificationChain.get(taskId) ?? Promise.resolve();
     // Chain promises so notifications for the same task are sent
     // sequentially; once resolved the GC can clean them up so memory
     // doesn't grow linearly with the number of notifications sent.
+    // The slot in the chain is taken before any await, and the config
+    // lookup runs inside it: a lookup that finishes late (e.g. a slow
+    // database query) must not let a later event overtake this one.
     const newPromise = lastPromise
       .catch(() => {})
       .then(async () => {
+        const storedConfigs = await this._loadStoredConfigs(taskId, context);
+        if (!storedConfigs || storedConfigs.length === 0) {
+          return;
+        }
         const dispatches = storedConfigs.map(async (storedConfig) => {
           try {
             await this._dispatchNotification(streamResponse, storedConfig, taskId, task);
