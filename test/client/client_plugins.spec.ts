@@ -142,6 +142,27 @@ describe('Client plugin hooks', () => {
       });
     });
 
+    it('passes the protocol version and endpoint the call is sent with', async () => {
+      transport.endpoint = 'https://agent.example.com/a2a';
+      const client = createClient([recorder()]);
+
+      await client.getTask({ id: 't1', tenant: '' });
+
+      expect(requests[0]).toMatchObject({
+        protocolVersion: '1.0',
+        endpoint: 'https://agent.example.com/a2a',
+      });
+    });
+
+    it('leaves the endpoint undefined for a transport that does not expose it', async () => {
+      const client = createClient([recorder()]);
+
+      await client.getTask({ id: 't1', tenant: '' });
+
+      expect(requests[0].protocolVersion).toBe('1.0');
+      expect(requests[0].endpoint).toBeUndefined();
+    });
+
     it('sends payload and service parameters changed by beforeClientRequest', async () => {
       const client = createClient([
         recorder('headers', {
@@ -322,6 +343,22 @@ describe('Client plugin hooks', () => {
         error: undefined,
       });
       expect(calls.filter((c) => c.startsWith('recorder.around'))).toHaveLength(3);
+    });
+
+    it('passes the protocol version and endpoint to streaming calls', async () => {
+      transport.endpoint = 'https://agent.example.com/a2a';
+      transport.sendMessageStream.mockReturnValue(events(taskEvent));
+      const client = createClient([recorder()]);
+
+      for await (const _event of client.sendMessageStream(sendParams())) {
+        void _event;
+      }
+
+      expect(requests[0]).toMatchObject({
+        method: 'SendStreamingMessage',
+        protocolVersion: '1.0',
+        endpoint: 'https://agent.example.com/a2a',
+      });
     });
 
     it('reports SubscribeToTask for resubscribeTask', async () => {

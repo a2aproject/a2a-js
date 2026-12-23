@@ -548,6 +548,8 @@ export class Client {
       method: PLUGIN_METHODS[method],
       payload,
       agentCard: this.agentCard,
+      protocolVersion: this.protocolVersion,
+      endpoint: this.endpoint,
       options: { ...options, serviceParameters: { ...options?.serviceParameters } },
     };
   }
