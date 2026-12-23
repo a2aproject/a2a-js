@@ -527,6 +527,11 @@ export class ResultManager {
             ...existingArtifact.metadata,
             ...structuredClone(artifact.metadata),
           };
+        if (artifact.extensions?.length) {
+          existingArtifact.extensions = [
+            ...new Set([...(existingArtifact.extensions ?? []), ...artifact.extensions]),
+          ];
+        }
         if (resolvedRole) existingArtifact.role = resolvedRole;
         stampArtifactGeneration(existingArtifact, startGeneration, generation);
       } else {
