@@ -36,9 +36,24 @@ export function majorMinor(version: string): string {
   return parsed ? `${parsed.major}.${parsed.minor}` : version;
 }
 
+/** Returns `true` when `version` is a valid `Major[.Minor[.Patch...]]` version string. */
+export function isValidVersion(version: string): boolean {
+  return typeof version === 'string' && parseVersion(version) !== undefined;
+}
+
 function compareVersions(left: NumericVersion, right: NumericVersion): number {
   if (left.major !== right.major) return left.major - right.major;
   return left.minor - right.minor;
+}
+
+/**
+ * Returns `true` when `version` is parseable and `>= minimum` by `(major, minor)`.
+ * Patch numbers are ignored; empty or unparseable inputs return `false`.
+ */
+export function isAtLeastVersion(version: string | null | undefined, minimum: string): boolean {
+  const parsed = parseVersion(version);
+  const threshold = parseVersion(minimum);
+  return parsed !== undefined && threshold !== undefined && compareVersions(parsed, threshold) >= 0;
 }
 
 /**

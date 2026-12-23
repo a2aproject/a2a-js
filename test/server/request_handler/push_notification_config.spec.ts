@@ -4,8 +4,10 @@ import {
   DefaultRequestHandler,
   InMemoryPushNotificationStore,
   InMemoryTaskStore,
+  PushNotificationStore,
   TaskStore,
 } from '../../../src/server/index.js';
+import { RequestMalformedError, VersionNotSupportedError } from '../../../src/errors/index.js';
 import {
   AgentCard,
   Role,
@@ -77,14 +79,83 @@ describe('DefaultRequestHandler.createTaskPushNotificationConfig (§3.1.7, §5.1
     metadata: {},
   });
 
-  const makeIdLessConfig = (taskId: string, url: string): TaskPushNotificationConfig => ({
+  const makeIdLessConfig = (
+    taskId: string,
+    url: string,
+    protocolVersion?: string
+  ): TaskPushNotificationConfig => ({
     tenant: '',
     taskId,
     id: '',
     url,
     token: '',
     authentication: undefined,
+    ...(protocolVersion !== undefined ? { protocolVersion } : {}),
   });
+
+  const makeInlineSendRequest = (
+    messageId: string,
+    taskPushNotificationConfig: TaskPushNotificationConfig
+  ): SendMessageRequest => ({
+    tenant: '',
+    metadata: {},
+    message: {
+      messageId,
+      role: Role.ROLE_USER,
+      parts: [
+        {
+          content: { $case: 'text', value: 'hi' },
+          mediaType: 'text/plain',
+          filename: '',
+          metadata: undefined,
+        },
+      ],
+      taskId: '',
+      contextId: '',
+      extensions: [],
+      metadata: {},
+      referenceTaskIds: [],
+    },
+    configuration: {
+      acceptedOutputModes: [],
+      taskPushNotificationConfig,
+      returnImmediately: false,
+    },
+  });
+
+  const createV11Handler = (
+    executor = new MockAgentExecutor(),
+    store: PushNotificationStore = pushNotificationStore,
+    pushNotificationsEnabled = true
+  ): DefaultRequestHandler =>
+    new DefaultRequestHandler(
+      {
+        ...agentCard,
+        supportedInterfaces: [
+          {
+            url: 'http://localhost/a2a',
+            protocolBinding: 'HTTP+JSON',
+            tenant: '',
+            protocolVersion: '1.1',
+          },
+          {
+            url: 'http://localhost/a2a-v03',
+            protocolBinding: 'HTTP+JSON',
+            tenant: '',
+            protocolVersion: '0.3',
+          },
+        ],
+        capabilities: {
+          ...agentCard.capabilities!,
+          pushNotifications: pushNotificationsEnabled,
+        },
+      },
+      taskStore,
+      executor,
+      new DefaultExecutionEventBusManager(),
+      store,
+      new MockPushNotificationSender()
+    );
 
   // §RFC 4122 v4: 8-4-4-4-12 hex digits, version nibble 4. The handler
   // uses `uuid.v4`; this matcher catches accidental swaps to other id
@@ -325,5 +396,231 @@ describe('DefaultRequestHandler.createTaskPushNotificationConfig (§3.1.7, §5.1
     expect(list.configs).toHaveLength(3);
     const idsSeen = list.configs.map((c) => c.id).sort();
     expect(idsSeen).toEqual([idless1.id, explicit.id, idless2.id].sort());
+  });
+
+  it('defaults and normalizes protocolVersion from creating request across create, get, and list', async () => {
+    const v11Handler = createV11Handler();
+    const taskId = 'task-default-version';
+    const v11PatchContext = new ServerCallContext({ requestedVersion: '1.1.2' });
+    await taskStore.save(makeTask(taskId), v11PatchContext);
+
+    const requestConfig = makeIdLessConfig(taskId, 'https://example.test/wh-default', '');
+    const created = await v11Handler.createTaskPushNotificationConfig(
+      requestConfig,
+      v11PatchContext
+    );
+
+    expect(created.protocolVersion).toBe('1.1');
+    expect(requestConfig.protocolVersion).toBe('');
+
+    const fetched = await v11Handler.getTaskPushNotificationConfig(
+      { tenant: '', taskId, id: created.id },
+      v11PatchContext
+    );
+    expect(fetched.protocolVersion).toBe('1.1');
+
+    const listed = await v11Handler.listTaskPushNotificationConfigs(
+      { tenant: '', taskId, pageSize: 0, pageToken: '' },
+      v11PatchContext
+    );
+    expect(listed.configs[0].protocolVersion).toBe('1.1');
+  });
+
+  it('preserves explicit protocolVersion across create, sendMessage, and sendMessageStream', async () => {
+    const executor = new MockAgentExecutor();
+    executor.execute.mockImplementation(fakeTaskExecute);
+    const v11Handler = createV11Handler(executor);
+    const v10Context = new ServerCallContext({ requestedVersion: '1.0' });
+    const v11Context = new ServerCallContext({ requestedVersion: '1.1' });
+
+    const createdTaskId = 'task-explicit-create';
+    await taskStore.save(makeTask(createdTaskId), v11Context);
+    const explicitCreateParams = makeIdLessConfig(
+      createdTaskId,
+      'https://example.test/wh-create',
+      '1.0.4'
+    );
+    const created = await v11Handler.createTaskPushNotificationConfig(
+      explicitCreateParams,
+      v11Context
+    );
+    expect(created.protocolVersion).toBe('1.0');
+    expect(explicitCreateParams.protocolVersion).toBe('1.0.4');
+
+    const sendConfig = makeIdLessConfig('', 'https://example.test/wh-send', '1.1.0');
+    const sendResult = (await v11Handler.sendMessage(
+      makeInlineSendRequest('msg-explicit-send', sendConfig),
+      v10Context
+    )) as Task;
+    expect(sendConfig.protocolVersion).toBe('1.1.0');
+    const sendStored = await pushNotificationStore.load(sendResult.id, v10Context);
+    expect(sendStored[0].protocolVersion).toBe('1.1');
+
+    const streamConfig = makeIdLessConfig('', 'https://example.test/wh-stream', '0.3.0');
+    let streamTaskId = '';
+    for await (const event of v11Handler.sendMessageStream(
+      makeInlineSendRequest('msg-explicit-stream', streamConfig),
+      v11Context
+    )) {
+      if (event.payload?.$case === 'task') {
+        streamTaskId = event.payload.value.id;
+      }
+    }
+    expect(streamConfig.protocolVersion).toBe('0.3.0');
+    const streamStored = await pushNotificationStore.load(streamTaskId, v11Context);
+    expect(streamStored[0].protocolVersion).toBe('0.3');
+  });
+
+  it('rejects malformed protocolVersion with RequestMalformedError and unsupported protocolVersion with VersionNotSupportedError before mutating task state', async () => {
+    const executor = new MockAgentExecutor();
+    executor.execute.mockImplementation(fakeTaskExecute);
+    const v11Handler = createV11Handler(executor);
+    const v11Context = new ServerCallContext({ requestedVersion: '1.1' });
+    const existingTaskId = 'task-validation-guard';
+    await taskStore.save(makeTask(existingTaskId), v11Context);
+
+    for (const malformedVersion of [
+      '   ',
+      'invalid',
+      '1.0-rc1',
+      '\0invalid',
+      1.1 as unknown as string,
+    ]) {
+      await expect(
+        v11Handler.createTaskPushNotificationConfig(
+          makeIdLessConfig(existingTaskId, 'https://example.test/bad', malformedVersion),
+          v11Context
+        )
+      ).rejects.toBeInstanceOf(RequestMalformedError);
+
+      await expect(
+        v11Handler.sendMessage(
+          makeInlineSendRequest(
+            'msg-malformed',
+            makeIdLessConfig('', 'https://example.test/bad', malformedVersion)
+          ),
+          v11Context
+        )
+      ).rejects.toBeInstanceOf(RequestMalformedError);
+    }
+
+    for (const unsupportedVersion of ['2.0', '1.2']) {
+      await expect(
+        v11Handler.createTaskPushNotificationConfig(
+          makeIdLessConfig(existingTaskId, 'https://example.test/unsupported', unsupportedVersion),
+          v11Context
+        )
+      ).rejects.toThrow(
+        new RegExp(`taskPushNotificationConfig\\.protocolVersion '${unsupportedVersion}'`)
+      );
+
+      await expect(
+        v11Handler
+          .sendMessageStream(
+            makeInlineSendRequest(
+              'msg-unsupported-stream',
+              makeIdLessConfig('', 'https://example.test/unsupported', unsupportedVersion)
+            ),
+            v11Context
+          )
+          .next()
+      ).rejects.toBeInstanceOf(VersionNotSupportedError);
+    }
+
+    // Also reject 1.1 on a 1.0-only card before any store writes.
+    await expect(
+      handler.createTaskPushNotificationConfig(
+        makeIdLessConfig(existingTaskId, 'https://example.test/v11-on-v10', '1.1'),
+        v11Context
+      )
+    ).rejects.toBeInstanceOf(VersionNotSupportedError);
+    await expect(
+      handler.createTaskPushNotificationConfig(
+        makeIdLessConfig(existingTaskId, 'https://example.test/v03-on-v10', '0.3'),
+        v11Context
+      )
+    ).rejects.toBeInstanceOf(VersionNotSupportedError);
+
+    expect(await pushNotificationStore.load(existingTaskId, v11Context)).toEqual([]);
+    expect(executor.execute).not.toHaveBeenCalled();
+
+    // When capabilities.pushNotifications is false, inline taskPushNotificationConfig is ignored.
+    const noPushHandler = createV11Handler(executor, pushNotificationStore, false);
+    const noPushResult = (await noPushHandler.sendMessage(
+      makeInlineSendRequest(
+        'msg-push-disabled',
+        makeIdLessConfig('', 'https://example.test/ignored', 'invalid-ignored')
+      ),
+      v11Context
+    )) as Task;
+    expect(noPushResult.id).toBeTruthy();
+    expect(await pushNotificationStore.load(noPushResult.id, v11Context)).toEqual([]);
+  });
+
+  it('surfaces 1.0 when a custom PushNotificationStore returns a config without protocolVersion', async () => {
+    const taskId = 'task-custom-store-fallback';
+    const storedConfig = makeIdLessConfig(taskId, 'https://example.test/custom');
+    storedConfig.id = 'custom-cfg';
+    const customStore: PushNotificationStore = {
+      save: async () => {},
+      load: async () => [storedConfig],
+      delete: async () => {},
+    };
+    const customHandler = createV11Handler(new MockAgentExecutor(), customStore);
+    await taskStore.save(makeTask(taskId), serverContext);
+
+    const fetched = await customHandler.getTaskPushNotificationConfig(
+      { tenant: '', taskId, id: 'custom-cfg' },
+      serverContext
+    );
+    expect(fetched.protocolVersion).toBe('1.0');
+    expect(storedConfig.protocolVersion).toBeUndefined();
+
+    const listed = await customHandler.listTaskPushNotificationConfigs(
+      { tenant: '', taskId, pageSize: 0, pageToken: '' },
+      serverContext
+    );
+    expect(listed.configs[0].protocolVersion).toBe('1.0');
+    expect(storedConfig.protocolVersion).toBeUndefined();
+  });
+
+  it('uses loadWithMetadata on get and list so migrated v0.3 configs agree with the push sender', async () => {
+    const taskId = 'task-custom-metadata';
+    const overrideConfig = makeIdLessConfig(taskId, 'https://example.test/v11', '1.1');
+    overrideConfig.id = 'cfg-override';
+    const legacyConfig = makeIdLessConfig(taskId, 'https://example.test/v03');
+    legacyConfig.id = 'cfg-legacy';
+    const metadataStore: PushNotificationStore = {
+      save: async () => {},
+      load: async () => [overrideConfig, legacyConfig],
+      loadWithMetadata: async () => [
+        { config: overrideConfig, wireVersion: '1.0' },
+        { config: legacyConfig, wireVersion: '0.3' },
+      ],
+      delete: async () => {},
+    };
+    const customHandler = createV11Handler(new MockAgentExecutor(), metadataStore);
+    await taskStore.save(makeTask(taskId), serverContext);
+
+    const fetchedOverride = await customHandler.getTaskPushNotificationConfig(
+      { tenant: '', taskId, id: 'cfg-override' },
+      serverContext
+    );
+    const fetchedLegacy = await customHandler.getTaskPushNotificationConfig(
+      { tenant: '', taskId, id: 'cfg-legacy' },
+      serverContext
+    );
+    expect(fetchedOverride.protocolVersion).toBe('1.1');
+    expect(fetchedLegacy.protocolVersion).toBe('0.3');
+    expect(legacyConfig.protocolVersion).toBeUndefined();
+
+    const listed = await customHandler.listTaskPushNotificationConfigs(
+      { tenant: '', taskId, pageSize: 0, pageToken: '' },
+      serverContext
+    );
+    expect(listed.configs.map((entry) => [entry.id, entry.protocolVersion])).toEqual([
+      ['cfg-override', '1.1'],
+      ['cfg-legacy', '0.3'],
+    ]);
   });
 });

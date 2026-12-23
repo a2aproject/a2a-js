@@ -3,6 +3,7 @@ import {
   A2AServiceService,
   GetTaskRequest,
   SendMessageResponse,
+  TaskPushNotificationConfig,
 } from '../../../src/grpc/pb/a2a.js';
 import { Role, TaskView } from '../../../src/index.js';
 
@@ -159,5 +160,35 @@ describe('gRPC protobuf serialization', () => {
       TaskView.TASK_VIEW_SUMMARY
     );
     expect(roundTrip({ tenant: '', id: 't' })).not.toHaveProperty('view');
+  });
+
+  it('round-trips TaskPushNotificationConfig.protocolVersion and omits it when unset', () => {
+    const withVersion: TaskPushNotificationConfig = {
+      tenant: '',
+      id: 'cfg-1',
+      taskId: 'task-1',
+      url: 'https://example.test/hook',
+      token: '',
+      authentication: undefined,
+      protocolVersion: '1.1',
+    };
+    const roundTrippedWithVersion = TaskPushNotificationConfig.decode(
+      TaskPushNotificationConfig.encode(withVersion).finish()
+    );
+    expect(roundTrippedWithVersion).toEqual(withVersion);
+
+    const withoutVersion: TaskPushNotificationConfig = {
+      tenant: '',
+      id: 'cfg-1',
+      taskId: 'task-1',
+      url: 'https://example.test/hook',
+      token: '',
+      authentication: undefined,
+    };
+    const roundTrippedWithoutVersion = TaskPushNotificationConfig.decode(
+      TaskPushNotificationConfig.encode(withoutVersion).finish()
+    );
+    expect(roundTrippedWithoutVersion).toEqual(withoutVersion);
+    expect(roundTrippedWithoutVersion.protocolVersion).toBeUndefined();
   });
 });

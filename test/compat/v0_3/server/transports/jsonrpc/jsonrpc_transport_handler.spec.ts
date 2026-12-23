@@ -2,6 +2,10 @@ import { describe, it, beforeEach, afterEach, expect, vi, type Mock } from 'vite
 
 import { LegacyJsonRpcTransportHandler } from '../../../../../../src/compat/v0_3/server/transports/jsonrpc/jsonrpc_transport_handler.js';
 import { A2AError as LegacyA2AError } from '../../../../../../src/compat/v0_3/server/error.js';
+import { JsonRpcTransportHandler } from '../../../../../../src/server/transports/jsonrpc/jsonrpc_transport_handler.js';
+import { DefaultRequestHandler } from '../../../../../../src/server/request_handler/default_request_handler.js';
+import { InMemoryTaskStore } from '../../../../../../src/server/store.js';
+import { DefaultExecutionEventBusManager } from '../../../../../../src/server/events/execution_event_bus_manager.js';
 import { A2ARequestHandler } from '../../../../../../src/server/request_handler/a2a_request_handler.js';
 import { ServerCallContext } from '../../../../../../src/server/context.js';
 import {
@@ -362,6 +366,68 @@ describe('LegacyJsonRpcTransportHandler', () => {
 
       expect(response.result.taskId).toBe('t-1');
       expect(response.result.pushNotificationConfig.url).toBe('https://callback.example.com');
+    });
+
+    it('defaults v0.3-created configs to 0.3 on v1.x Get and List while omitting protocolVersion on v0.3 response', async () => {
+      const taskStore = new InMemoryTaskStore();
+      const pushCapableCard: V1AgentCard = {
+        ...streamingAgentCard,
+        capabilities: { streaming: true, pushNotifications: true, extensions: [] },
+        supportedInterfaces: [
+          { url: 'http://x', protocolBinding: 'JSONRPC', tenant: '', protocolVersion: '1.1' },
+          { url: 'http://x', protocolBinding: 'JSONRPC', tenant: '', protocolVersion: '0.3' },
+        ],
+      };
+      const requestHandler = new DefaultRequestHandler(
+        pushCapableCard,
+        taskStore,
+        { execute: vi.fn(), cancelTask: vi.fn() },
+        new DefaultExecutionEventBusManager()
+      );
+      const legacyHandler = new LegacyJsonRpcTransportHandler(requestHandler);
+      const v1Handler = new JsonRpcTransportHandler(requestHandler);
+
+      const v03Context = new ServerCallContext({ requestedVersion: '0.3' });
+      const v11Context = new ServerCallContext({ requestedVersion: '1.1' });
+      await taskStore.save(sampleV1Task('t-cross'), v03Context);
+
+      const setResponse = (await legacyHandler.handle(
+        {
+          jsonrpc: '2.0',
+          method: 'tasks/pushNotificationConfig/set',
+          id: 1,
+          params: {
+            taskId: 't-cross',
+            pushNotificationConfig: { id: 'cfg-v03', url: 'https://callback.example.com/v03' },
+          },
+        },
+        v03Context
+      )) as legacy.SetTaskPushNotificationConfigSuccessResponse;
+
+      expect(setResponse.result.pushNotificationConfig).not.toHaveProperty('protocolVersion');
+
+      const getResponse = (await v1Handler.handle(
+        {
+          jsonrpc: '2.0',
+          method: 'GetTaskPushNotificationConfig',
+          id: 2,
+          params: { taskId: 't-cross', id: 'cfg-v03' },
+        },
+        v11Context
+      )) as { result: Record<string, unknown> };
+      expect(getResponse.result.protocolVersion).toBe('0.3');
+
+      const listResponse = (await v1Handler.handle(
+        {
+          jsonrpc: '2.0',
+          method: 'ListTaskPushNotificationConfigs',
+          id: 3,
+          params: { taskId: 't-cross' },
+        },
+        v11Context
+      )) as { result: { configs: Array<Record<string, unknown>> } };
+      expect(listResponse.result.configs).toHaveLength(1);
+      expect(listResponse.result.configs[0].protocolVersion).toBe('0.3');
     });
   });
 

@@ -1,8 +1,15 @@
 import { describe, it, expect, beforeEach } from 'vitest';
-import { InMemoryPushNotificationStore } from '../../src/server/push_notification/push_notification_store.js';
+import {
+  InMemoryPushNotificationStore,
+  resolvePushProtocolVersion,
+} from '../../src/server/push_notification/push_notification_store.js';
 import { ServerCallContext } from '../../src/server/context.js';
 import { TaskPushNotificationConfig } from '../../src/types/pb/a2a.js';
-import { A2A_LEGACY_PROTOCOL_VERSION, A2A_PROTOCOL_VERSION } from '../../src/constants.js';
+import {
+  A2A_LEGACY_PROTOCOL_VERSION,
+  A2A_PROTOCOL_VERSION,
+  ProtocolVersion,
+} from '../../src/constants.js';
 
 function makeConfig(
   overrides: Partial<TaskPushNotificationConfig> = {}
@@ -18,22 +25,23 @@ function makeConfig(
   };
 }
 
-describe('InMemoryPushNotificationStore.load() (canonical, version-agnostic read)', () => {
+describe('InMemoryPushNotificationStore.load() (persisted protocolVersion read)', () => {
   let store: InMemoryPushNotificationStore;
 
   beforeEach(() => {
     store = new InMemoryPushNotificationStore();
   });
 
-  it('returns the stored configs without wire-version wrappers', async () => {
+  it('returns the stored configs with resolved protocolVersion and without metadata wrappers', async () => {
     const context = new ServerCallContext({ requestedVersion: A2A_PROTOCOL_VERSION });
     const config = makeConfig({ id: 'cfg-1', url: 'http://example.test/wh1' });
 
     await store.save('task-1', context, config);
     const loaded = await store.load('task-1', context);
 
+    expect(config.protocolVersion).toBeUndefined();
     expect(loaded).toHaveLength(1);
-    expect(loaded[0]).toEqual(config);
+    expect(loaded[0]).toEqual({ ...config, protocolVersion: A2A_PROTOCOL_VERSION });
   });
 
   it('returns an empty array when no configs are stored for the task', async () => {
@@ -128,6 +136,59 @@ describe('InMemoryPushNotificationStore.load() (canonical, version-agnostic read
     const third = await store.load('task-iso', context);
     expect(third[0].url).toBe('http://orig/');
   });
+
+  it('defaults and normalizes protocolVersion on save() with 1.0 fallback when context version is empty', async () => {
+    const patchContext = new ServerCallContext({ requestedVersion: '1.1.0' });
+    const patchConfig = makeConfig({ id: 'cfg-patch' });
+    await store.save('task-version', patchContext, patchConfig);
+
+    expect(patchConfig.protocolVersion).toBeUndefined();
+    const loaded = await store.load('task-version', patchContext);
+    expect(loaded[0].protocolVersion).toBe(ProtocolVersion.V1_1);
+
+    // new ServerCallContext() defaults empty requestedVersion to '0.3'; stub an empty context to verify the '1.0' fallback.
+    const emptyVersionContext = { requestedVersion: '' } as unknown as ServerCallContext;
+    const emptyConfig = makeConfig({ id: 'cfg-empty-version' });
+    await store.save('task-empty-version', emptyVersionContext, emptyConfig);
+
+    expect(emptyConfig.protocolVersion).toBeUndefined();
+    expect((await store.load('task-empty-version', emptyVersionContext))[0].protocolVersion).toBe(
+      ProtocolVersion.V1_0
+    );
+    expect(
+      (await store.loadWithMetadata('task-empty-version', emptyVersionContext))[0].wireVersion
+    ).toBe(ProtocolVersion.V1_0);
+  });
+
+  it('honors explicit config.protocolVersion over context.requestedVersion in load() and loadWithMetadata()', async () => {
+    const context = new ServerCallContext({ requestedVersion: ProtocolVersion.V1_1 });
+    const config = makeConfig({ id: 'cfg-explicit', protocolVersion: '1.0.2' });
+
+    await store.save('task-explicit', context, config);
+
+    expect(config.protocolVersion).toBe('1.0.2');
+    expect((await store.load('task-explicit', context))[0].protocolVersion).toBe(
+      ProtocolVersion.V1_0
+    );
+    const [metadataEntry] = await store.loadWithMetadata('task-explicit', context);
+    expect(metadataEntry.config.protocolVersion).toBe(ProtocolVersion.V1_0);
+    expect(metadataEntry.wireVersion).toBe(ProtocolVersion.V1_0);
+  });
+
+  it('does not mutate caller protocolVersion when reusing one config object across contexts', async () => {
+    const template = makeConfig({ id: 'cfg-reused', url: 'http://example.test/reused' });
+    const ctxV03 = new ServerCallContext({ requestedVersion: ProtocolVersion.V0_3 });
+    const ctxV11 = new ServerCallContext({ requestedVersion: ProtocolVersion.V1_1 });
+
+    await store.save('task-a', ctxV03, template);
+    await store.save('task-b', ctxV11, template);
+
+    expect(template.protocolVersion).toBeUndefined();
+    expect((await store.load('task-a', ctxV03))[0].protocolVersion).toBe(ProtocolVersion.V0_3);
+    expect((await store.load('task-b', ctxV11))[0].protocolVersion).toBe(ProtocolVersion.V1_1);
+    expect(resolvePushProtocolVersion('\0invalid', '1.1.0')).toBe(ProtocolVersion.V1_1);
+    expect(resolvePushProtocolVersion('\0invalid', 'not-a-version')).toBe(ProtocolVersion.V1_0);
+  });
 });
 
 describe('InMemoryPushNotificationStore.loadWithMetadata() wire-version capture', () => {
@@ -145,7 +206,7 @@ describe('InMemoryPushNotificationStore.loadWithMetadata() wire-version capture'
     const loaded = await store.loadWithMetadata('task-1', context);
 
     expect(loaded).toHaveLength(1);
-    expect(loaded[0].config).toEqual(config);
+    expect(loaded[0].config).toEqual({ ...config, protocolVersion: A2A_PROTOCOL_VERSION });
     expect(loaded[0].wireVersion).toBe(A2A_PROTOCOL_VERSION);
   });
 

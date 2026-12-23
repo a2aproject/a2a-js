@@ -1,6 +1,11 @@
 import { TaskPushNotificationConfig, StreamResponse, Task } from '../../index.js';
-import { A2A_LEGACY_PROTOCOL_VERSION, ProtocolVersion } from '../../constants.js';
-import { majorMinor } from '../../version_utils.js';
+import { ProtocolVersion } from '../../constants.js';
+import {
+  isAtLeastVersion,
+  isLegacyVersion,
+  isValidVersion,
+  majorMinor,
+} from '../../version_utils.js';
 import { ServerCallContext } from '../context.js';
 import { PushNotificationSender } from './push_notification_sender.js';
 import { PushNotificationStore, StoredPushNotificationConfig } from './push_notification_store.js';
@@ -23,10 +28,11 @@ export interface DefaultPushNotificationSenderOptions {
   tokenHeaderName?: string;
   /**
    * Per-wire-version push-notification serializers. The sender always
-   * registers a built-in `'1.0'` serializer
-   * ({@link V1PushNotificationSerializer}) at construction time; entries
-   * supplied here override that default and add support for additional
-   * versions (e.g. legacy v0.3 via the compat layer's
+   * registers built-in `'1.0'` and `'1.1'` serializers
+   * ({@link V1PushNotificationSerializer}) at construction time (with `'1.1'`
+   * inheriting any custom `'1.0'` override unless `'1.1'` is explicitly
+   * supplied); entries supplied here override those defaults and add support
+   * for additional versions (e.g. legacy v0.3 via the compat layer's
    * `V03PushNotificationSerializer`).
    *
    * When a stored config carries a wire version with no registered
@@ -69,8 +75,10 @@ export class DefaultPushNotificationSender implements PushNotificationSender {
     this.plugins = new SequentialPluginManager(...(options.plugins ?? []));
 
     // Seed with the built-in v1.0 serializer, then overlay user-supplied
-    // entries. User entries with key '1.0' override the default
-    // (intentional — callers may want a custom v1.0 encoding).
+    // entries and default '1.1' to the resolved fallback serializer. User
+    // entries with key '1.0' override the default (intentional — callers
+    // may want a custom v1.0 encoding) and are inherited by '1.1' unless
+    // '1.1' is overridden directly.
     const builtinV1 = new V1PushNotificationSerializer();
     this.serializers = new Map<string, PushNotificationSerializer>([
       [ProtocolVersion.V1_0, builtinV1],
@@ -85,6 +93,9 @@ export class DefaultPushNotificationSender implements PushNotificationSender {
     // Resolve from the registry (not `builtinV1`) so a user who overrode
     // '1.0' has their custom serializer used for fallback too.
     this.fallbackSerializer = this.serializers.get(ProtocolVersion.V1_0) ?? builtinV1;
+    if (!this.serializers.has(ProtocolVersion.V1_1)) {
+      this.serializers.set(ProtocolVersion.V1_1, this.fallbackSerializer);
+    }
   }
 
   async send(
@@ -163,25 +174,43 @@ export class DefaultPushNotificationSender implements PushNotificationSender {
 
   /**
    * Resolves stored configs from the {@link PushNotificationStore},
-   * preferring the wire-version-aware
-   * {@link PushNotificationStore.loadWithMetadata} when available.
+   * preferring {@link PushNotificationStore.loadWithMetadata} when available.
    *
-   * Stores that only implement the canonical {@link PushNotificationStore.load}
-   * are silently lifted into the wrapped shape by tagging every entry
-   * with the wire version of the *triggering* request. See
-   * `src/compat/v0_3/README.md` for the implication on v1.0 deployments
-   * with v0.3 compat opted in.
+   * Effective wire version precedence per entry is `config.protocolVersion`,
+   * then `wireVersion` metadata (when provided by `loadWithMetadata`), then
+   * `'0.3'` for legacy/unversioned triggering contexts or `'1.0'` for v1.x
+   * triggers, normalized to `Major.Minor`.
    */
   private async _loadStoredConfigs(
     taskId: string,
     context: ServerCallContext
   ): Promise<StoredPushNotificationConfig[]> {
+    // Preserve v0.3 fallback on legacy/unversioned triggers while capping v1.x
+    // triggers at '1.0' so messageUpdate never leaks to unversioned webhooks.
+    const fallbackVersion = isLegacyVersion(context.requestedVersion)
+      ? ProtocolVersion.V0_3
+      : ProtocolVersion.V1_0;
+    const resolveEffectiveVersion = (configVersion?: string, metadataVersion?: string): string => {
+      if (configVersion && isValidVersion(configVersion)) {
+        return majorMinor(configVersion);
+      }
+      if (metadataVersion && isValidVersion(metadataVersion)) {
+        return majorMinor(metadataVersion);
+      }
+      return fallbackVersion;
+    };
     if (this.pushNotificationStore.loadWithMetadata) {
-      return await this.pushNotificationStore.loadWithMetadata(taskId, context);
+      const entries = await this.pushNotificationStore.loadWithMetadata(taskId, context);
+      return entries.map((entry) => ({
+        config: entry.config,
+        wireVersion: resolveEffectiveVersion(entry.config.protocolVersion, entry.wireVersion),
+      }));
     }
     const plain = await this.pushNotificationStore.load(taskId, context);
-    const fallbackVersion = context.requestedVersion || A2A_LEGACY_PROTOCOL_VERSION;
-    return plain.map((config) => ({ config, wireVersion: fallbackVersion }));
+    return plain.map((config) => ({
+      config,
+      wireVersion: resolveEffectiveVersion(config.protocolVersion),
+    }));
   }
 
   /**
@@ -231,6 +260,13 @@ export class DefaultPushNotificationSender implements PushNotificationSender {
     task?: Task
   ): Promise<void> {
     const { config: pushConfig, wireVersion } = storedConfig;
+    // TaskMessageUpdateEvent is only emitted to webhooks on A2A >= 1.1.
+    if (
+      streamResponse.payload?.$case === 'messageUpdate' &&
+      !isAtLeastVersion(wireVersion, ProtocolVersion.V1_1)
+    ) {
+      return;
+    }
     const url = pushConfig.url;
     const request: PushRequest = {
       taskId,
@@ -273,9 +309,9 @@ export class DefaultPushNotificationSender implements PushNotificationSender {
       } finally {
         clearTimeout(timeoutId);
       }
-    } catch (e) {
-      error = e;
-      throw e;
+    } catch (dispatchError) {
+      error = dispatchError;
+      throw dispatchError;
     } finally {
       if (hooks) {
         await this.plugins.onPushSent({

@@ -3,9 +3,10 @@ import type { Kysely } from 'kysely';
 import type { TaskPushNotificationConfig } from '../../../types/pb/a2a.js';
 import type { ServerCallContext } from '../../context.js';
 import { type OwnerResolver, resolveUserScope } from '../../owner_resolver.js';
-import type {
-  PushNotificationStore,
-  StoredPushNotificationConfig,
+import {
+  resolvePushProtocolVersion,
+  type PushNotificationStore,
+  type StoredPushNotificationConfig,
 } from '../../push_notification/push_notification_store.js';
 import { callerScope } from '../../utils.js';
 import { dialectOf, type DialectName } from '../dialect.js';
@@ -78,10 +79,14 @@ export class DatabasePushNotificationStore<DB = unknown> implements PushNotifica
     if (!pushNotificationConfig.id) {
       pushNotificationConfig.id = crypto.randomUUID();
     }
+    const protocolVersion = resolvePushProtocolVersion(
+      pushNotificationConfig.protocolVersion,
+      context.requestedVersion
+    );
 
     const row = toPushNotificationConfigRow(this.scopeOf(taskId, context), {
-      config: pushNotificationConfig,
-      wireVersion: context.requestedVersion,
+      config: { ...pushNotificationConfig, protocolVersion },
+      wireVersion: protocolVersion,
     });
 
     const replaceable = {

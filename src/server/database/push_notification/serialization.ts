@@ -1,5 +1,6 @@
 import { A2A_LEGACY_PROTOCOL_VERSION } from '../../../constants.js';
 import { TaskPushNotificationConfig } from '../../../types/index.js';
+import { isValidVersion, majorMinor } from '../../../version_utils.js';
 import type { StoredPushNotificationConfig } from '../../push_notification/push_notification_store.js';
 import { requireKey } from '../../utils.js';
 import type { PushNotificationConfigRow } from './schema.js';
@@ -54,14 +55,19 @@ export function fromPushNotificationConfigRow(
     throw new Error(`push notification config "${row.config_id}" is not readable`, { cause });
   }
 
-  return {
-    // fromJSON reads its own fields and ignores wireVersion.
-    config: TaskPushNotificationConfig.fromJSON({
-      ...payload,
-      tenant: row.tenant,
-      id: row.config_id,
-      taskId: row.task_id,
-    }),
-    wireVersion: String(payload.wireVersion || A2A_LEGACY_PROTOCOL_VERSION),
-  };
+  const config = TaskPushNotificationConfig.fromJSON({
+    ...payload,
+    tenant: row.tenant,
+    id: row.config_id,
+    taskId: row.task_id,
+  });
+
+  // Prefer valid protocolVersion, then wireVersion, else legacy '0.3' so Get/List and the sender agree.
+  const validVersion = [config.protocolVersion, payload.wireVersion].find(
+    (candidate): candidate is string => typeof candidate === 'string' && isValidVersion(candidate)
+  );
+  const resolvedVersion = majorMinor(validVersion ?? A2A_LEGACY_PROTOCOL_VERSION);
+  config.protocolVersion = resolvedVersion;
+
+  return { config, wireVersion: resolvedVersion };
 }

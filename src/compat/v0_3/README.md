@@ -88,9 +88,9 @@ Webhooks registered over v0.3 transports must receive the v0.3-shaped HTTP body,
 
 This is implemented by two pieces working together:
 
-1. **`PushNotificationStore` captures the wire version.** The `InMemoryPushNotificationStore` (and any conforming implementation) reads `context.requestedVersion` on `save()` and persists it alongside the config as a `StoredPushNotificationConfig { config, wireVersion }`. The wire version is surfaced via the optional `loadWithMetadata` read method.
+1. **`TaskPushNotificationConfig.protocolVersion` carries the per-webhook delivery version.** When unset on creation, `DefaultRequestHandler` and the built-in stores (`InMemoryPushNotificationStore`, `DatabasePushNotificationStore`) default it to the creating request's `Major.Minor` version (`'0.3'` when `A2A-Version` is absent, or `'1.0'` if a custom `ServerCallContext` has an empty `requestedVersion`) and persist it on the config alongside matching `wireVersion` metadata for `loadWithMetadata`.
 
-2. **`DefaultPushNotificationSender` routes per wire version.** The sender prefers `loadWithMetadata` when the store implements it, otherwise falls back to `load` and defaults every entry to wire version `'0.3'` per spec §3.6.2's absent-header rule. It always registers `V1PushNotificationSerializer` under `'1.0'` and falls back to it (with a one-time warning per unknown version) when no serializer is registered for the entry's version.
+2. **`DefaultPushNotificationSender` routes and gates per config version.** For each webhook it picks the first valid version among: `config.protocolVersion`, `loadWithMetadata`'s `wireVersion` (when implemented), or a fallback of `'0.3'` on legacy/unversioned triggers and `'1.0'` on v1.x triggers. It registers `V1PushNotificationSerializer` for both `'1.0'` and `'1.1'` (with `'1.1'` inheriting any custom `'1.0'` override unless `'1.1'` is explicitly overridden), falls back to `'1.0'` with a one-time warning per unknown version, and withholds `TaskMessageUpdateEvent` (`messageUpdate`) from webhooks below `'1.1'`.
 
 ### Enabling v0.3 push delivery
 
@@ -106,16 +106,12 @@ const sender = createLegacyAwarePushNotificationSender(store);
 // Hand both to your DefaultRequestHandler as usual.
 ```
 
-v1.0-registered webhooks continue to receive the canonical `StreamResponse` body with `application/a2a+json`; v0.3-registered webhooks receive the bare-event JSON with `application/json`. Custom serializers (or overrides for the built-in `'0.3'` / `'1.0'` entries) can be supplied via the `serializers` option; user-supplied entries take precedence.
+v1.x-registered webhooks continue to receive the canonical `StreamResponse` body with `application/a2a+json` (with `messageUpdate` gated to `'1.1'+`); v0.3-registered webhooks receive the bare-event JSON with `application/json`. Custom serializers (or overrides for `'0.3'`, `'1.0'`, `'1.1'`) can be supplied via the `serializers` option; user-supplied entries take precedence.
 
 ### Caveat for custom `PushNotificationStore` implementations
 
-The `PushNotificationStore.loadWithMetadata` method is optional. The SDK's `InMemoryPushNotificationStore` implements it. **Custom store implementations that omit it cause the sender to default each dispatch to the wire version of the request that _triggered_ the dispatch (`context.requestedVersion`),** falling back to `'0.3'` per spec §3.6.2 only when the triggering context carries no version.
+`DefaultRequestHandler` stamps `config.protocolVersion` before calling `save()`. As long as a custom `PushNotificationStore` persists the full `TaskPushNotificationConfig` (including `protocolVersion`), `DefaultPushNotificationSender` preserves per-webhook routing even if `loadWithMetadata` is omitted.
 
-What this means for the two deployment shapes a v1.0 server can take:
-
-- **Pure v1.0 deployment** (no compat layer opted in): no concern. Every triggering context carries `'1.0'`, the built-in V1 serializer handles every dispatch, and no warnings are emitted — even with a custom store implementation.
-
-- **v1.0 deployment with v0.3 compat opted in** (`createLegacyAwarePushNotificationSender`): each webhook receives the body shape of whichever client _triggered_ the dispatch, not necessarily of the client that originally registered the webhook. If a v1.0 client triggers an event for a task with a webhook registered by a legacy v0.3 client, that v0.3 webhook will receive a v1.0 body (and vice versa). Implement `loadWithMetadata` on your custom store (mirror `InMemoryPushNotificationStore`'s 3-line implementation) to preserve the originating wire version per config.
+When a custom store omits `loadWithMetadata` and serves v0.3 webhooks saved before this release without `protocolVersion`, those webhooks get v1.0 bodies when a v1.x request triggers the event (and `'0.3'` only on legacy/unversioned triggers; v1.x triggers are capped at `'1.0'` so `TaskMessageUpdateEvent` never leaks). Under `createLegacyAwarePushNotificationSender`, backfill `protocolVersion: '0.3'` into old records or implement `loadWithMetadata` returning `wireVersion: '0.3'`.
 
 The compat layer (and therefore the caveat above) is opt-in and will be retired once the legacy v0.3 client base has migrated to v1.0.
