@@ -140,6 +140,58 @@ describe('samples smoke: multi-transport-agent + cli', () => {
   });
 });
 
+describe('samples smoke: cli task artifacts', () => {
+  it.each([false, true])('prints the answer once with streaming=%s', async (streaming) => {
+    const server = http.createServer(async (req, res) => {
+      res.setHeader('content-type', 'application/json');
+      if (req.method === 'GET') {
+        res.end(
+          JSON.stringify({
+            name: 'Artifact Probe',
+            capabilities: { streaming },
+            supportedInterfaces: [
+              { url: `http://${req.headers.host}`, protocolBinding: 'JSONRPC' },
+            ],
+          })
+        );
+        return;
+      }
+
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      const { id } = JSON.parse(body);
+      const artifact = { artifactId: 'answer', parts: [{ text: '90.00 EUR' }] };
+      const task = {
+        id: 'convert',
+        contextId: 'quote',
+        status: { state: COMPLETED_MARKER },
+        artifacts: [artifact, { artifactId: 'source', parts: [{ text: 'Demo rates' }] }],
+      };
+      const reply = (result: unknown) => JSON.stringify({ jsonrpc: '2.0', id, result });
+      if (streaming) {
+        const artifactUpdate = { taskId: task.id, contextId: task.contextId, artifact };
+        res.setHeader('content-type', 'text/event-stream');
+        res.write(`data: ${reply({ artifactUpdate })}\n\n`);
+        res.end(`data: ${reply({ task })}\n\n`);
+      } else {
+        res.end(reply({ task }));
+      }
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const { port } = server.address() as net.AddressInfo;
+    try {
+      const output = await driveCli([`http://127.0.0.1:${port}`], 'task artifacts', (out) =>
+        out.includes('End of response stream')
+      );
+      expect(output.match(/90\.00 EUR/g)).toHaveLength(1);
+      expect(output).toContain('Demo rates');
+    } finally {
+      server.close();
+    }
+  });
+});
+
 describe('samples smoke: cli service parameters', () => {
   it('resumes an interrupted task but keeps only the context after a terminal snapshot', async () => {
     const messages: { taskId?: string; contextId?: string }[] = [];
