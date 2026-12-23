@@ -211,6 +211,49 @@ describe('RestTransport', () => {
     });
   });
 
+  describe('task generation parameters', () => {
+    it.each([
+      ['1.1', 0, '&currentGeneration=0', '?lastSeenGeneration=0', 'GET'],
+      ['1.1', 7, '&currentGeneration=7', '?lastSeenGeneration=7', 'GET'],
+      ['1.1', undefined, '', '', 'GET'],
+      ['1.0', 7, '', '', 'POST'],
+    ] as const)(
+      'uses the %s binding for generation %s',
+      async (protocolVersion, generation, getQuery, subscribeQuery, method) => {
+        const client = new RestTransport({ endpoint, fetchImpl: mockFetch, protocolVersion });
+        const task = { id: 'task/1', tenant: 'tenant 1' };
+        mockFetch.mockResolvedValueOnce(createRestResponse(createMockProtoTask(task.id)));
+        mockFetch.mockResolvedValueOnce(
+          new Response('', { headers: { 'Content-Type': 'text/event-stream' } })
+        );
+
+        await client.getTask({ ...task, timelineLength: 2, currentGeneration: generation });
+        await client.resubscribeTask({ ...task, lastSeenGeneration: generation }).next();
+
+        const path = `${endpoint}/tenant%201/tasks/task%2F1`;
+        const [[getUrl], [subscribeUrl, options]] = mockFetch.mock.calls;
+        expect(getUrl).to.equal(`${path}?timelineLength=2${getQuery}`);
+        expect(subscribeUrl).to.equal(`${path}:subscribe${subscribeQuery}`);
+        expect(options?.method).to.equal(method);
+        expect(options?.body).to.be.undefined;
+      }
+    );
+
+    it('keeps sending streaming messages with POST on 1.1', async () => {
+      const client = new RestTransport({ endpoint, fetchImpl: mockFetch, protocolVersion: '1.1' });
+      mockFetch.mockResolvedValue(
+        new Response('', { headers: { 'Content-Type': 'text/event-stream' } })
+      );
+
+      await client.sendMessageStream(createMessageParams()).next();
+
+      const [url, options] = mockFetch.mock.calls[0];
+      expect(url).to.equal(`${endpoint}/message:stream`);
+      expect(options?.method).to.equal('POST');
+      expect(options?.body).to.be.a('string');
+    });
+  });
+
   describe('cancelTask', () => {
     it('should preserve cancellation metadata in the request body', async () => {
       const metadata = { reason: 'user_requested', audit: { id: 'cancel-001' } };
