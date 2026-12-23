@@ -202,6 +202,25 @@ describe('RestTransportHandler', () => {
       );
     });
 
+    it('passes an artifact-only update to the request handler', async () => {
+      // §3.2.1 allows an update to an existing task without a message; the request
+      // handler answers it (UnsupportedOperationError without userArtifacts).
+      const params = {
+        artifactUpdates: [
+          {
+            taskId: 'task-1',
+            artifact: { artifactId: 'a1', parts: [{ content: { $case: 'text', value: 'x' } }] },
+          },
+        ],
+        metadata: {},
+      };
+      await transportHandler.sendMessage(params as any, mockContext);
+      expect(mockRequestHandler.sendMessage as Mock).toHaveBeenCalledWith(
+        expect.objectContaining({ artifactUpdates: params.artifactUpdates }),
+        mockContext
+      );
+    });
+
     it('should throw InvalidParams if request.messageId is missing', async () => {
       const invalidMessage = {
         message: {
