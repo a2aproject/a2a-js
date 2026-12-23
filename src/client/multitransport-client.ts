@@ -254,7 +254,7 @@ export class Client {
   }
 
   /** Creates a push notification configuration for a task. */
-  createTaskPushNotificationConfig(
+  async createTaskPushNotificationConfig(
     params: TaskPushNotificationConfig,
     options?: RequestOptions
   ): Promise<TaskPushNotificationConfig> {
@@ -270,7 +270,7 @@ export class Client {
   }
 
   /** Retrieves a push notification configuration for a task. */
-  getTaskPushNotificationConfig(
+  async getTaskPushNotificationConfig(
     params: GetTaskPushNotificationConfigRequest,
     options?: RequestOptions
   ): Promise<TaskPushNotificationConfig> {
@@ -286,7 +286,7 @@ export class Client {
   }
 
   /** Lists push notification configurations for a task. */
-  listTaskPushNotificationConfig(
+  async listTaskPushNotificationConfig(
     params: ListTaskPushNotificationConfigsRequest,
     options?: RequestOptions
   ): Promise<ListTaskPushNotificationConfigsResponse> {
