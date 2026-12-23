@@ -42,8 +42,8 @@ const pushNotificationAgentCard: AgentCard = {
   },
   securitySchemes: {},
   securityRequirements: [],
-  defaultInputModes: ['text'],
-  defaultOutputModes: ['text', 'task-status'],
+  defaultInputModes: ['text/plain'],
+  defaultOutputModes: ['text/plain'],
   skills: [
     {
       id: 'push_notification_demo',
@@ -53,8 +53,8 @@ const pushNotificationAgentCard: AgentCard = {
         'the configured push notification webhook.',
       tags: ['push-notification', 'webhook', 'long-running'],
       examples: ['start a long task', 'notify me when done'],
-      inputModes: ['text'],
-      outputModes: ['text', 'task-status'],
+      inputModes: ['text/plain'],
+      outputModes: ['text/plain'],
       securityRequirements: [],
     },
   ],

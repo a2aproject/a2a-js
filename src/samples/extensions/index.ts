@@ -43,8 +43,8 @@ const extensionAgentCard: AgentCard = {
     pushNotifications: false,
     extendedAgentCard: false,
   },
-  defaultInputModes: ['text'],
-  defaultOutputModes: ['text', 'task-status'], // task-status is a common output mode
+  defaultInputModes: ['text/plain'],
+  defaultOutputModes: ['text/plain'],
   skills: [
     {
       id: 'sample_agent',
@@ -52,8 +52,8 @@ const extensionAgentCard: AgentCard = {
       description: 'Simulate the general flow of a streaming agent with extensions integration.',
       tags: ['sample'],
       examples: ['hi', 'hello world', 'how are you', 'goodbye'],
-      inputModes: ['text'], // Explicitly defining for skill
-      outputModes: ['text', 'task-status'], // Explicitly defining for skill
+      inputModes: ['text/plain'], // Explicitly defining for skill
+      outputModes: ['text/plain'], // Explicitly defining for skill
       securityRequirements: [],
     },
   ],

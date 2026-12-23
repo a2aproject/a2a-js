@@ -137,8 +137,8 @@ const agentCard: AgentCard = {
   capabilities: { streaming: false, pushNotifications: false, extensions: [] },
   securitySchemes: {},
   securityRequirements: [],
-  defaultInputModes: ['text'],
-  defaultOutputModes: ['text'],
+  defaultInputModes: ['text/plain'],
+  defaultOutputModes: ['text/plain'],
   signatures: [],
   skills: [
     {
@@ -147,8 +147,8 @@ const agentCard: AgentCard = {
       description: 'Echoes x-tenant-id, x-request-id and User-Agent from request headers.',
       tags: ['sample'],
       examples: ['hello'],
-      inputModes: ['text'],
-      outputModes: ['text'],
+      inputModes: ['text/plain'],
+      outputModes: ['text/plain'],
       securityRequirements: [],
     },
   ],

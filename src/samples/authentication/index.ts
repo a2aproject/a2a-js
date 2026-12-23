@@ -35,8 +35,8 @@ const authenticationAgentCard: AgentCard = {
     extensions: [],
     extendedAgentCard: false,
   },
-  defaultInputModes: ['text'],
-  defaultOutputModes: ['text', 'task-status'],
+  defaultInputModes: ['text/plain'],
+  defaultOutputModes: ['text/plain'],
   skills: [
     {
       id: 'sample_agent',
@@ -44,8 +44,8 @@ const authenticationAgentCard: AgentCard = {
       description: 'Simulate the general flow of an agent with authentication feature.',
       tags: ['sample'],
       examples: ['hello, who am i?'],
-      inputModes: ['text'],
-      outputModes: ['text', 'task-status'],
+      inputModes: ['text/plain'],
+      outputModes: ['text/plain'],
       securityRequirements: [],
     },
   ],
