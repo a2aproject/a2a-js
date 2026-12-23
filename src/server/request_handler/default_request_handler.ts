@@ -16,6 +16,7 @@ import {
   Task,
   TaskState,
   TaskStatusUpdateEvent,
+  TaskMessageUpdateEvent,
   Role,
   TaskPushNotificationConfig,
   SendMessageRequest,
@@ -54,6 +55,7 @@ import { PushNotificationSender } from '../push_notification/push_notification_s
 import { DefaultPushNotificationSender } from '../push_notification/default_push_notification_sender.js';
 import { ServerCallContext } from '../context.js';
 import { DEFAULT_PAGE_SIZE } from '../../constants.js';
+import { acceptsMessageUpdates } from '../../version_utils.js';
 import {
   isStreamStopEvent,
   applyHistoryLengthSemantics,
@@ -178,6 +180,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
         : undefined,
       onSaved: (eventBus, published, item) =>
         this._reportSaved(eventBus, published, item.stampedEvent, item.currentTask),
+      onMessageUpdate: (eventBus, update) => this._reportMessageUpdate(eventBus, update),
       onDrainEnded: (eventBus) => {
         for (const watcher of [...(this.busWatchers.get(eventBus) ?? [])]) {
           watcher.onDrainEnded();
@@ -305,6 +308,18 @@ export class DefaultRequestHandler implements A2ARequestHandler {
           { entry: { $case: 'message', value: structuredClone(incomingMessage) }, generation },
         ];
         await this.taskStore.save(loaded, context);
+        // Still under the lock, so it goes out before any event saved after it.
+        this._deliverMessageUpdate(
+          {
+            taskId: loaded.id,
+            contextId: loaded.contextId,
+            message: structuredClone(incomingMessage),
+            metadata: undefined,
+            generation,
+          },
+          loaded,
+          context
+        );
         return loaded;
       });
       if (this.plugins.hasTaskHooks) {
@@ -809,6 +824,13 @@ export class DefaultRequestHandler implements A2ARequestHandler {
           closeStream();
         }
       },
+      onMessageUpdate: acceptsMessageUpdates(context.requestedVersion)
+        ? (update: TaskMessageUpdateEvent) => {
+            if (streamPattern === StreamPattern.TASK_LIFECYCLE) {
+              deliveryBuffer.pushValue({ payload: { $case: 'messageUpdate', value: update } });
+            }
+          }
+        : undefined,
       onError: (processingError: unknown) => {
         if (!deliveryBuffer.isConsumerClosed()) {
           deliveryBuffer.pushError(processingError);
@@ -1138,7 +1160,9 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     const eventBus = this.eventBusManager.getByTaskId(taskId, context);
     const deliveryBuffer = eventBus ? new StreamDeliveryBuffer<ResubscribeFrame>() : undefined;
     const detach =
-      eventBus && deliveryBuffer ? this._watchBus(eventBus, taskId, deliveryBuffer) : undefined;
+      eventBus && deliveryBuffer
+        ? this._watchBus(eventBus, taskId, deliveryBuffer, context)
+        : undefined;
 
     try {
       const task = await this.taskStore.load(taskId, context);
@@ -1192,12 +1216,15 @@ export class DefaultRequestHandler implements A2ARequestHandler {
    * Task). Otherwise, and for events the drain didn't save (a failed save),
    * they are delivered as published, in publish order. Ends like an
    * `ExecutionEventQueue`: after a Message, a terminal or INPUT_REQUIRED
-   * status, or when the bus finishes.
+   * status, or when the bus finishes. A client message appended to the task
+   * meanwhile is delivered as a `TaskMessageUpdateEvent` when the request is
+   * at A2A 1.1 or later.
    */
   private _watchBus(
     eventBus: ExecutionEventBus,
     taskId: string,
-    deliveryBuffer: StreamDeliveryBuffer<ResubscribeFrame>
+    deliveryBuffer: StreamDeliveryBuffer<ResubscribeFrame>,
+    context: ServerCallContext
   ): () => void {
     // Events the drain has yet to save, in publish order.
     const unsaved: AgentExecutionEvent[] = [];
@@ -1248,6 +1275,14 @@ export class DefaultRequestHandler implements A2ARequestHandler {
         unsaved.shift();
         deliver(published, toResubscribeFrame(taskId, published, { stamped, currentTask }));
       },
+      onMessageUpdate: acceptsMessageUpdates(context.requestedVersion)
+        ? (update) => {
+            deliveryBuffer.pushValue({
+              response: { payload: { $case: 'messageUpdate', value: structuredClone(update) } },
+              generation: update.generation,
+            });
+          }
+        : undefined,
       onDrainEnded: endIfDrained,
     };
 
@@ -1264,6 +1299,46 @@ export class DefaultRequestHandler implements A2ARequestHandler {
       eventBus.off('event', onPublished);
       eventBus.off('finished', onFinished);
     };
+  }
+
+  /**
+   * Sends a client message just appended to an existing task as a
+   * `TaskMessageUpdateEvent`: to the task's open streams negotiated at A2A 1.1
+   * or later, and to its push configs. Call under the task write lock, right
+   * after the save. Not sent when the agent card lists no 1.1 interface.
+   */
+  private _deliverMessageUpdate(
+    update: TaskMessageUpdateEvent,
+    task: Task,
+    context: ServerCallContext
+  ): void {
+    if (!this._agentServesMessageUpdates()) {
+      return;
+    }
+    const eventBus = this.eventBusManager.getByTaskId(update.taskId, context);
+    this.drains.deliverMessageUpdate(eventBus, {
+      update,
+      task: this.pushNotificationSender ? structuredClone(task) : task,
+      context,
+    });
+  }
+
+  /** Whether the agent card lists an interface at A2A 1.1 or later. */
+  private _agentServesMessageUpdates(): boolean {
+    return (this.agentCard.supportedInterfaces ?? []).some((agentInterface) =>
+      acceptsMessageUpdates(agentInterface.protocolVersion)
+    );
+  }
+
+  /** Tells the bus's resubscribers that a client message was appended to the task. */
+  private _reportMessageUpdate(eventBus: ExecutionEventBus, update: TaskMessageUpdateEvent): void {
+    const watchers = this.busWatchers.get(eventBus);
+    if (!watchers?.size) {
+      return;
+    }
+    for (const watcher of [...watchers]) {
+      watcher.onMessageUpdate?.(update);
+    }
   }
 
   /** Tells the bus's resubscribers that the drain saved `published`. */
@@ -1371,6 +1446,8 @@ interface BusWatcher {
     stamped: AgentExecutionEvent,
     currentTask: Task | undefined
   ): void;
+  /** A client message was appended to the task (A2A 1.1+). */
+  onMessageUpdate?(update: TaskMessageUpdateEvent): void;
   /** A request stopped draining the bus. */
   onDrainEnded(): void;
 }
