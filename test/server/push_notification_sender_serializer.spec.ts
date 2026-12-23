@@ -277,6 +277,141 @@ describe('DefaultPushNotificationSender serializer registry', () => {
     expect(received[0].body).toEqual(StreamResponse.toJSON(makeMessage('task-msg')));
   });
 
+  describe('messageUpdate payloads', () => {
+    const messageUpdate = (taskId: string): StreamResponse => ({
+      payload: {
+        $case: 'messageUpdate',
+        value: {
+          taskId,
+          contextId: 'ctx-test',
+          message: makeMessage(taskId).payload!.value as Message,
+          metadata: undefined,
+          generation: 2,
+        },
+      },
+    });
+
+    it('delivers them to a config whose protocolVersion is 1.1 or later', async () => {
+      const sender = new DefaultPushNotificationSender(store);
+      const ctx = new ServerCallContext({ requestedVersion: ProtocolVersion.V1_0 });
+      await store.save(
+        'task-mu',
+        ctx,
+        makeConfig(`${baseUrl}/notify`, { protocolVersion: ProtocolVersion.V1_1 })
+      );
+
+      await sender.send(messageUpdate('task-mu'), ctx);
+
+      expect(received.map((r) => r.body)).toEqual([
+        StreamResponse.toJSON(messageUpdate('task-mu')),
+      ]);
+    });
+
+    it('delivers them to a config created at 1.1 without a protocolVersion', async () => {
+      const sender = new DefaultPushNotificationSender(store);
+      const ctx = new ServerCallContext({ requestedVersion: ProtocolVersion.V1_1 });
+      await store.save('task-mu', ctx, makeConfig(`${baseUrl}/notify`));
+
+      await sender.send(messageUpdate('task-mu'), ctx);
+
+      expect(received).toHaveLength(1);
+    });
+
+    it.each([
+      { name: 'protocolVersion 1.0', created: ProtocolVersion.V1_1, protocolVersion: '1.0' },
+      { name: 'created at 1.0', created: ProtocolVersion.V1_0, protocolVersion: undefined },
+      { name: 'created at 0.3', created: ProtocolVersion.V0_3, protocolVersion: undefined },
+    ])('withholds them from a config with $name', async ({ created, protocolVersion }) => {
+      const v03Serializer: PushNotificationSerializer = {
+        serialize(response): SerializedPushNotification {
+          return {
+            body: JSON.stringify(StreamResponse.toJSON(response)),
+            contentType: 'application/json',
+          };
+        },
+      };
+      const sender = new DefaultPushNotificationSender(store, {
+        serializers: { [ProtocolVersion.V0_3]: v03Serializer },
+      });
+      const ctx = new ServerCallContext({ requestedVersion: created });
+      await store.save('task-mu', ctx, makeConfig(`${baseUrl}/notify`, { protocolVersion }));
+
+      await sender.send(messageUpdate('task-mu'), ctx);
+      await sender.send(makeStatusUpdate('task-mu'), ctx);
+
+      // The status update still goes out, so the config itself is live.
+      expect(received.map((r) => Object.keys(r.body ?? {}))).toEqual([['statusUpdate']]);
+    });
+
+    it.each([
+      { protocolVersion: undefined, delivered: 0 },
+      { protocolVersion: '1.0', delivered: 0 },
+      { protocolVersion: '1.1', delivered: 1 },
+    ])(
+      'with a store that has no loadWithMetadata, goes only to an explicit protocolVersion 1.1 ($protocolVersion)',
+      async ({ protocolVersion, delivered }) => {
+        // The store can't say which version created the config, and the 1.1
+        // request sending this one says nothing about it.
+        const customStore: PushNotificationStore = {
+          save: vi.fn(async () => {}),
+          load: vi.fn(async () => [makeConfig(`${baseUrl}/notify`, { protocolVersion })]),
+          delete: vi.fn(async () => {}),
+        };
+        const sender = new DefaultPushNotificationSender(customStore);
+
+        await sender.send(
+          messageUpdate('task-mu'),
+          new ServerCallContext({ requestedVersion: ProtocolVersion.V1_1 })
+        );
+
+        expect(received).toHaveLength(delivered);
+      }
+    );
+
+    it('keeps the order of send calls when loading the configs is slow', async () => {
+      let slowFirst = true;
+      const config = makeConfig(`${baseUrl}/notify`, { protocolVersion: '1.1' });
+      const slowStore: PushNotificationStore = {
+        save: vi.fn(async () => {}),
+        load: vi.fn(async () => {
+          // Only the first load is slow, so without ordering the second send would land first.
+          const delay = slowFirst ? 30 : 0;
+          slowFirst = false;
+          await new Promise((resolve) => setTimeout(resolve, delay));
+          return [config];
+        }),
+        delete: vi.fn(async () => {}),
+      };
+      const sender = new DefaultPushNotificationSender(slowStore);
+      const ctx = new ServerCallContext({ requestedVersion: ProtocolVersion.V1_1 });
+
+      await Promise.all([
+        sender.send(makeStatusUpdate('task-mu'), ctx),
+        sender.send(messageUpdate('task-mu'), ctx),
+      ]);
+
+      expect(received.map((r) => Object.keys(r.body))).toEqual([
+        ['statusUpdate'],
+        ['messageUpdate'],
+      ]);
+    });
+
+    it('sends each config only what its version allows', async () => {
+      const sender = new DefaultPushNotificationSender(store);
+      const ctx = new ServerCallContext({ requestedVersion: ProtocolVersion.V1_1 });
+      await store.save(
+        'task-mu',
+        ctx,
+        makeConfig(`${baseUrl}/notify`, { id: 'v10', protocolVersion: '1.0' })
+      );
+      await store.save('task-mu', ctx, makeConfig(`${baseUrl}/notify?v11`, { id: 'v11' }));
+
+      await sender.send(messageUpdate('task-mu'), ctx);
+
+      expect(received.map((r) => r.url)).toEqual(['/notify?v11']);
+    });
+  });
+
   it('silently skips dispatch for stand-alone messages (no task association)', async () => {
     // Message-only stream pattern: no taskId means no config can ever
     // match. Sender returns silently without hitting the store.
