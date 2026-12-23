@@ -60,6 +60,16 @@ export function isLegacyVersion(version: string | null | undefined): boolean {
 }
 
 /**
+ * Returns `true` when `version` is `minimum` or later. Empty and
+ * unparseable versions return `false`. Patch is ignored.
+ */
+export function isAtLeastVersion(version: string | null | undefined, minimum: string): boolean {
+  const parsed = parseVersion(version);
+  const floor = parseVersion(minimum);
+  return parsed !== undefined && floor !== undefined && compareVersions(parsed, floor) >= 0;
+}
+
+/**
  * Returns `true` when an interface declaring `declared` can serve a request
  * for `requested`. An interface declares the latest minor it supports per major
  * (spec §3.6), so any lower minor of the same major is accepted. Pre-1.0

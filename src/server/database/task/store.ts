@@ -113,6 +113,33 @@ export class DatabaseTaskStore<DB = unknown> implements TaskStore {
     ).execute();
   }
 
+  /**
+   * One conditional `UPDATE`, so the compare and the write are atomic on every
+   * engine. Only an existing row can match: a task that isn't stored is
+   * created by {@link save}, never through this method.
+   */
+  async saveIfGenerationMatches(
+    task: Task,
+    expectedGeneration: number,
+    context: ServerCallContext
+  ): Promise<boolean> {
+    const { tenant, owner, id, ...replaceable } = toTaskRow(this.scopeOf(context), task);
+    const result = await this.db
+      .updateTable(this.tableName)
+      .set(replaceable)
+      .where('tenant', '=', tenant)
+      .where('owner', '=', owner)
+      .where('id', '=', id)
+      .where((eb) =>
+        // A task stored before v1.1 has no generation, which counts as 0.
+        expectedGeneration === 0
+          ? eb.or([eb('generation', 'is', null), eb('generation', '=', 0)])
+          : eb('generation', '=', expectedGeneration)
+      )
+      .executeTakeFirst();
+    return BigInt(result.numUpdatedRows) > 0n;
+  }
+
   async load(taskId: string, context: ServerCallContext): Promise<Task | undefined> {
     const scope = this.scopeOf(context);
 

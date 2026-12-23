@@ -21,6 +21,7 @@ export {
   GrpcPushNotificationNotSupportedError,
   GrpcRequestMalformedError,
   grpcStatusFor,
+  GrpcTaskGenerationMismatchError,
   GrpcTaskNotCancelableError,
   GrpcTaskNotFoundError,
   GrpcUnsupportedOperationError,

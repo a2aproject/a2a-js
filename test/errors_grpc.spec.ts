@@ -7,11 +7,13 @@
 
 import { Metadata, status as grpcStatus, type ServiceError } from '@grpc/grpc-js';
 import { describe, it, expect } from 'vitest';
-import { A2AError, TaskNotFoundError } from '../src/errors/index.js';
+import { A2AError, TaskGenerationMismatchError, TaskNotFoundError } from '../src/errors/index.js';
 import {
   buildGrpcErrorMetadata,
   fromGrpcError,
+  GrpcTaskGenerationMismatchError,
   GrpcTaskNotFoundError,
+  grpcStatusFor,
   isGrpcError,
 } from '../src/errors/grpc/index.js';
 
@@ -39,6 +41,25 @@ describe('gRPC roundtrip', () => {
     expect(rebuilt.metadata).toEqual({ taskId: 'xyz' });
     expect(rebuilt.message).toBe('task xyz missing');
     expect(rebuilt.statusDetailsBin).toBeInstanceOf(Buffer);
+  });
+
+  it('TaskGenerationMismatchError travels as ABORTED and comes back as itself', () => {
+    const original = new TaskGenerationMismatchError({
+      metadata: { taskId: 'task-abc', expectedGeneration: '3', currentGeneration: '5' },
+    });
+    expect(grpcStatusFor(original)).toBe(grpcStatus.ABORTED);
+
+    const rebuilt = fromGrpcError({
+      code: grpcStatus.ABORTED,
+      details: original.message,
+      metadata: buildGrpcErrorMetadata(Metadata, original),
+      message: 'ignored',
+      name: 'ServiceError',
+    } as ServiceError);
+
+    expect(rebuilt).toBeInstanceOf(GrpcTaskGenerationMismatchError);
+    expect(rebuilt.reason).toBe('TASK_GENERATION_MISMATCH');
+    expect(rebuilt.metadata).toEqual(original.metadata);
   });
 
   it('returns undefined metadata when the input error has no A2A spec entry', () => {

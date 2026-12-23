@@ -1,9 +1,9 @@
 import { withA2AVersion } from './service-parameters.js';
 import { AgentCardSignatureVerifier } from '../signature.js';
 import { LEGACY_HTTP_EXTENSION_HEADER } from '../compat/v0_3/index.js';
-import { HTTP_EXTENSION_HEADER } from '../constants.js';
-import { PushNotificationNotSupportedError } from '../errors/index.js';
-import { isLegacyVersion } from '../version_utils.js';
+import { HTTP_EXTENSION_HEADER, ProtocolVersion } from '../constants.js';
+import { PushNotificationNotSupportedError, UnsupportedOperationError } from '../errors/index.js';
+import { isAtLeastVersion, isLegacyVersion } from '../version_utils.js';
 import { TaskPushNotificationConfig, Task, AgentCard, SendMessageResult } from '../index.js';
 import {
   CancelTaskRequest,
@@ -412,6 +412,15 @@ export class Client {
     params: SendMessageRequest;
     returnImmediately: boolean;
   }): SendMessageRequest {
+    if (
+      params.configuration?.ifGenerationMatch !== undefined &&
+      !isAtLeastVersion(this.protocolVersion, ProtocolVersion.V1_1)
+    ) {
+      throw new UnsupportedOperationError(
+        `configuration.ifGenerationMatch requires A2A ${ProtocolVersion.V1_1}, ` +
+          `but this client speaks A2A ${this.protocolVersion} to the agent.`
+      );
+    }
     const result = {
       ...params,
       configuration: { ...params.configuration } as SendMessageConfiguration,

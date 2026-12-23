@@ -83,6 +83,7 @@ export const REST_ERROR_HTTP_STATUS: Readonly<Record<string, number>> = Object.f
   ExtendedAgentCardNotConfiguredError: HTTP_STATUS.BAD_REQUEST,
   ExtensionSupportRequiredError: HTTP_STATUS.BAD_REQUEST,
   VersionNotSupportedError: HTTP_STATUS.BAD_REQUEST,
+  TaskGenerationMismatchError: HTTP_STATUS.CONFLICT,
   RequestMalformedError: HTTP_STATUS.BAD_REQUEST,
 });
 
@@ -100,6 +101,7 @@ export const REST_ERROR_STATUS_NAME: Readonly<Record<string, string>> = Object.f
   ExtendedAgentCardNotConfiguredError: REST_STATUS_NAME.FAILED_PRECONDITION,
   ExtensionSupportRequiredError: REST_STATUS_NAME.FAILED_PRECONDITION,
   VersionNotSupportedError: REST_STATUS_NAME.FAILED_PRECONDITION,
+  TaskGenerationMismatchError: REST_STATUS_NAME.ABORTED,
   RequestMalformedError: REST_STATUS_NAME.INVALID_ARGUMENT,
 });
 
@@ -187,6 +189,9 @@ export type RestExtensionSupportRequiredError = InstanceType<
 export const RestVersionNotSupportedError = makeRest('VersionNotSupportedError');
 export type RestVersionNotSupportedError = InstanceType<typeof RestVersionNotSupportedError>;
 
+export const RestTaskGenerationMismatchError = makeRest('TaskGenerationMismatchError');
+export type RestTaskGenerationMismatchError = InstanceType<typeof RestTaskGenerationMismatchError>;
+
 export const RestRequestMalformedError = makeRest('RequestMalformedError');
 export type RestRequestMalformedError = InstanceType<typeof RestRequestMalformedError>;
 
@@ -203,6 +208,7 @@ export const REST_ERROR_CLASSES: Readonly<
   ExtendedAgentCardNotConfiguredError: RestExtendedAgentCardNotConfiguredError,
   ExtensionSupportRequiredError: RestExtensionSupportRequiredError,
   VersionNotSupportedError: RestVersionNotSupportedError,
+  TaskGenerationMismatchError: RestTaskGenerationMismatchError,
   RequestMalformedError: RestRequestMalformedError,
 });
 

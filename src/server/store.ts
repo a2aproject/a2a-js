@@ -40,6 +40,22 @@ export interface TaskStore {
    *   for tenant-scoped listing and `context.user` for owner scoping.
    */
   list(params: ListTasksRequest, context: ServerCallContext): Promise<ListTasksResponse>;
+
+  /**
+   * Optional. Saves `task` only if the stored task's `generation` still
+   * equals `expectedGeneration`, and returns whether it did. A stored task
+   * with no `generation` counts as 0. A task that isn't stored never
+   * matches, so this method never creates one.
+   *
+   * The handler uses it for `SendMessageConfiguration.ifGenerationMatch`.
+   * Without it, the check holds only within one server process, so a store
+   * shared by several processes should implement it.
+   */
+  saveIfGenerationMatches?(
+    task: Task,
+    expectedGeneration: number,
+    context: ServerCallContext
+  ): Promise<boolean>;
 }
 
 // Use UTC with a fixed-width fraction so offsets and precision do not affect ordering.
@@ -73,6 +89,20 @@ export class InMemoryTaskStore implements TaskStore {
   async save(task: Task, context: ServerCallContext): Promise<void> {
     // Store deep copies so caller-side mutation can't drift our state.
     this._scopedStore.getOrCreateBucket(context).set(task.id, structuredClone(task));
+  }
+
+  async saveIfGenerationMatches(
+    task: Task,
+    expectedGeneration: number,
+    context: ServerCallContext
+  ): Promise<boolean> {
+    // No await between the read and the write, so nothing can interleave.
+    const stored = this._scopedStore.getBucket(context)?.get(task.id);
+    if (!stored || (stored.generation ?? 0) !== expectedGeneration) {
+      return false;
+    }
+    this._scopedStore.getOrCreateBucket(context).set(task.id, structuredClone(task));
+    return true;
   }
 
   async list(params: ListTasksRequest, context: ServerCallContext): Promise<ListTasksResponse> {

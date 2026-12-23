@@ -307,6 +307,50 @@ describe('resolveUserScope', () => {
   });
 });
 
+describe('InMemoryTaskStore saveIfGenerationMatches', () => {
+  const withGeneration = (generation: number | undefined): Task => ({
+    ...createTask('task-1'),
+    generation,
+  });
+
+  it('saves only while the stored generation is the expected one', async () => {
+    const store = new InMemoryTaskStore();
+    const ctx = createContext();
+    await store.save(withGeneration(3), ctx);
+
+    expect(await store.saveIfGenerationMatches(withGeneration(4), 2, ctx)).toBe(false);
+    expect((await store.load('task-1', ctx))?.generation).toBe(3);
+    expect(await store.saveIfGenerationMatches(withGeneration(4), 3, ctx)).toBe(true);
+    expect((await store.load('task-1', ctx))?.generation).toBe(4);
+  });
+
+  it('does not create a task that is not stored', async () => {
+    const store = new InMemoryTaskStore();
+    const ctx = createContext();
+
+    expect(await store.saveIfGenerationMatches(withGeneration(1), 0, ctx)).toBe(false);
+    expect(await store.load('task-1', ctx)).toBeUndefined();
+  });
+
+  it('treats a task with no generation as generation 0', async () => {
+    const store = new InMemoryTaskStore();
+    const ctx = createContext();
+    await store.save(withGeneration(undefined), ctx);
+
+    expect(await store.saveIfGenerationMatches(withGeneration(1), 0, ctx)).toBe(true);
+  });
+
+  it('only matches the caller own task', async () => {
+    const store = new InMemoryTaskStore();
+    const ctxAlice = createContext(undefined, new TestUser('alice'));
+    await store.save(withGeneration(2), ctxAlice);
+
+    const ctxBob = createContext(undefined, new TestUser('bob'));
+    expect(await store.saveIfGenerationMatches(withGeneration(3), 2, ctxBob)).toBe(false);
+    expect((await store.load('task-1', ctxAlice))?.generation).toBe(2);
+  });
+});
+
 describe('InMemoryTaskStore owner isolation', () => {
   let store: InMemoryTaskStore;
 

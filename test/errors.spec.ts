@@ -22,8 +22,10 @@ import {
   JsonRpcTransportError as JSONRPCTransportError,
   PushNotificationNotSupportedError,
   RequestMalformedError,
+  RestTaskGenerationMismatchError,
   RestTaskNotFoundError,
   restStatusFor,
+  TaskGenerationMismatchError,
   TaskNotCancelableError,
   TaskNotFoundError,
   toJsonRpcError,
@@ -73,6 +75,7 @@ describe('mapJsonRpcErrorToSdkError', () => {
     [A2A_ERROR_CODE.EXTENDED_CARD_NOT_CONFIGURED, ExtendedAgentCardNotConfiguredError],
     [A2A_ERROR_CODE.EXTENSION_SUPPORT_REQUIRED, ExtensionSupportRequiredError],
     [A2A_ERROR_CODE.VERSION_NOT_SUPPORTED, VersionNotSupportedError],
+    [A2A_ERROR_CODE.TASK_GENERATION_MISMATCH, TaskGenerationMismatchError],
   ])('maps JSON-RPC error code %i to the matching typed SDK error', (code, ExpectedErrorClass) => {
     const envelope = makeEnvelope(code, 'specific message');
     const result = mapJsonRpcErrorToSdkError(envelope);
@@ -451,6 +454,35 @@ describe('REST roundtrip', () => {
     expect(rebuilt.message).toBe('task xyz missing');
   });
 
+  it('TaskGenerationMismatchError is a 409 ABORTED with its generations in ErrorInfo', () => {
+    const original = new TaskGenerationMismatchError({
+      message: 'Task generation mismatch: expected 3 but current generation is 5',
+      metadata: { taskId: 'task-abc', expectedGeneration: '3', currentGeneration: '5' },
+    });
+    expect(restStatusFor(original)).toBe(HTTP_STATUS.CONFLICT);
+    const body = toRestErrorBody(original, restStatusFor(original));
+
+    expect(body.error).toEqual({
+      code: 409,
+      status: 'ABORTED',
+      message: 'Task generation mismatch: expected 3 but current generation is 5',
+      details: [
+        {
+          '@type': ERROR_INFO_TYPE,
+          reason: 'TASK_GENERATION_MISMATCH',
+          domain: A2A_ERROR_DOMAIN,
+          metadata: { taskId: 'task-abc', expectedGeneration: '3', currentGeneration: '5' },
+        },
+      ],
+    });
+
+    const rebuilt = fromRestErrorBody(body.error, { statusCode: HTTP_STATUS.CONFLICT });
+    expect(rebuilt).toBeInstanceOf(TaskGenerationMismatchError);
+    expect(rebuilt).toBeInstanceOf(RestTaskGenerationMismatchError);
+    expect(rebuilt.metadata).toEqual(original.metadata);
+    expect(toJsonRpcError(original).code).toBe(-32010);
+  });
+
   it('body without ErrorInfo detail becomes a REST-scoped A2AError fallback', () => {
     const rebuilt = fromRestErrorBody({ message: 'plain 500', details: [] }, { statusCode: 500 });
     expect(rebuilt).toBeInstanceOf(A2AError);
@@ -518,6 +550,22 @@ describe('JSON-RPC roundtrip', () => {
     expect(rebuilt).toBeInstanceOf(JsonRpcTaskNotFoundError);
     expect(rebuilt.envelopeCode).toBe(A2A_ERROR_CODE.TASK_NOT_FOUND);
     expect(rebuilt.message).toBe('task xyz missing');
+    expect(rebuilt.metadata).toEqual({ taskId: 'xyz' });
+  });
+
+  it('ignores ErrorInfo metadata from another domain', () => {
+    const rebuilt = mapJsonRpcErrorToSdkError({
+      jsonrpc: '2.0',
+      id: 1,
+      error: {
+        code: A2A_ERROR_CODE.TASK_NOT_FOUND,
+        message: 'missing',
+        data: [
+          { '@type': ERROR_INFO_TYPE, reason: 'X', domain: 'example.com', metadata: { a: 'b' } },
+        ],
+      },
+    });
+    expect(rebuilt.metadata).toBeUndefined();
   });
 
   it('JsonRpc*Error.envelopeCode overrides the semantic default', () => {
