@@ -31,6 +31,13 @@ export function withA2AExtensions(...extensions: Extensions): ServiceParametersU
 /** Creates a {@link ServiceParametersUpdate} that sets the `A2A-Version` header. */
 export function withA2AVersion(version: string): ServiceParametersUpdate {
   return (parameters: ServiceParameters) => {
+    // Fetch would combine differently cased keys into a comma-separated version.
+    const versionKey = A2A_VERSION_HEADER.toLowerCase();
+    for (const key of Object.keys(parameters)) {
+      if (key !== A2A_VERSION_HEADER && key.toLowerCase() === versionKey) {
+        delete parameters[key];
+      }
+    }
     parameters[A2A_VERSION_HEADER] = version;
   };
 }
