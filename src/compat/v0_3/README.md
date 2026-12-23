@@ -88,9 +88,9 @@ Webhooks registered over v0.3 transports must receive the v0.3-shaped HTTP body,
 
 This is implemented by two pieces working together:
 
-1. **`TaskPushNotificationConfig.protocolVersion` carries the per-webhook wire version.** `DefaultRequestHandler` and the built-in stores (`InMemoryPushNotificationStore`, `DatabasePushNotificationStore`) resolve unset `protocolVersion` from `context.requestedVersion` on creation (with a `'1.0'` fallback when empty) and persist it on the config as well as `StoredPushNotificationConfig.wireVersion` via `loadWithMetadata`.
+1. **`TaskPushNotificationConfig.protocolVersion` carries the per-webhook delivery version.** When unset on creation, `DefaultRequestHandler` and the built-in stores (`InMemoryPushNotificationStore`, `DatabasePushNotificationStore`) default it to the creating request's `Major.Minor` version (`'0.3'` when `A2A-Version` is absent, or `'1.0'` if a custom `ServerCallContext` has an empty `requestedVersion`) and persist it on the config alongside matching `wireVersion` metadata for `loadWithMetadata`.
 
-2. **`DefaultPushNotificationSender` routes and gates per config version.** The sender resolves each entry's effective wire version as `majorMinor(config.protocolVersion || wireVersion || '1.0')` (preferring `loadWithMetadata` when implemented, otherwise `load`). It registers `V1PushNotificationSerializer` for both `'1.0'` and `'1.1'` (with `'1.1'` inheriting any custom `'1.0'` override unless `'1.1'` is explicitly overridden), falls back to `'1.0'` with a one-time warning per unknown version, and withholds `TaskMessageUpdateEvent` (`messageUpdate`) from webhooks whose version is below `'1.1'`.
+2. **`DefaultPushNotificationSender` routes and gates per config version.** For each webhook it picks the first valid version among: `config.protocolVersion`, `loadWithMetadata`'s `wireVersion` (when implemented), or a fallback of `'0.3'` on legacy/unversioned triggers and `'1.0'` on v1.x triggers. It registers `V1PushNotificationSerializer` for both `'1.0'` and `'1.1'` (with `'1.1'` inheriting any custom `'1.0'` override unless `'1.1'` is explicitly overridden), falls back to `'1.0'` with a one-time warning per unknown version, and withholds `TaskMessageUpdateEvent` (`messageUpdate`) from webhooks below `'1.1'`.
 
 ### Enabling v0.3 push delivery
 
@@ -112,6 +112,6 @@ v1.x-registered webhooks continue to receive the canonical `StreamResponse` body
 
 `DefaultRequestHandler` stamps `config.protocolVersion` before calling `save()`. As long as a custom `PushNotificationStore` persists the full `TaskPushNotificationConfig` (including `protocolVersion`), `DefaultPushNotificationSender` preserves per-webhook routing even if `loadWithMetadata` is omitted.
 
-When a custom store omits `loadWithMetadata` and returns a legacy record with `config.protocolVersion` unset, the sender falls back to `'0.3'` on legacy/unversioned triggers and caps v1.x triggers at `'1.0'` (so `TaskMessageUpdateEvent` never leaks to unversioned webhooks). Under `createLegacyAwarePushNotificationSender`, custom stores serving pre-1.1 unversioned v0.3 records across v1.x triggers should still persist `config.protocolVersion` or implement `loadWithMetadata` returning `wireVersion: '0.3'`.
+When a custom store omits `loadWithMetadata` and serves v0.3 webhooks saved before this release without `protocolVersion`, those webhooks get v1.0 bodies when a v1.x request triggers the event (and `'0.3'` only on legacy/unversioned triggers; v1.x triggers are capped at `'1.0'` so `TaskMessageUpdateEvent` never leaks). Under `createLegacyAwarePushNotificationSender`, backfill `protocolVersion: '0.3'` into old records or implement `loadWithMetadata` returning `wireVersion: '0.3'`.
 
 The compat layer (and therefore the caveat above) is opt-in and will be retired once the legacy v0.3 client base has migrated to v1.0.

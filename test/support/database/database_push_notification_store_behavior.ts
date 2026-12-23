@@ -43,7 +43,10 @@ export function describeDatabasePushNotificationStoreBehavior(harness: StoreHarn
 
       await store.save('task-1', context, config);
 
-      expect(await store.load('task-1', context)).toEqual([config]);
+      expect(config.protocolVersion).toBeUndefined();
+      expect(await store.load('task-1', context)).toEqual([
+        { ...config, protocolVersion: A2A_PROTOCOL_VERSION },
+      ]);
     });
 
     it('returns an empty array when the task has no configs', async () => {
@@ -123,6 +126,7 @@ export function describeDatabasePushNotificationStoreBehavior(harness: StoreHarn
         url: '',
         token: '',
         authentication: undefined,
+        protocolVersion: A2A_LEGACY_PROTOCOL_VERSION,
       });
       expect(entry.wireVersion).toBe(A2A_LEGACY_PROTOCOL_VERSION);
     });
@@ -199,7 +203,8 @@ export function describeDatabasePushNotificationStoreBehavior(harness: StoreHarn
       const config = makeConfig({ protocolVersion: '1.0.2' });
       await store.save('task-1', makeContext({ version: ProtocolVersion.V1_1 }), config);
 
-      expect(config.protocolVersion).toBe(ProtocolVersion.V1_0);
+      // Caller's object keeps its original protocolVersion; normalized value is stored.
+      expect(config.protocolVersion).toBe('1.0.2');
       const rows = await rowsInTable();
       expect(rows[0].protocol_version).toBe('1.0');
       expect(JSON.parse(String(rows[0].config_data))).toEqual({

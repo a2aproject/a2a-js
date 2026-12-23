@@ -1117,7 +1117,7 @@ export const TaskPushNotificationConfig: MessageFns<TaskPushNotificationConfig> 
     if (message.authentication !== undefined) {
       obj.authentication = AuthenticationInfo.toJSON(message.authentication);
     }
-    if (message.protocolVersion) {
+    if (message.protocolVersion && message.protocolVersion !== INVALID_STRING_SENTINEL) {
       obj.protocolVersion = message.protocolVersion;
     }
     return obj;
@@ -2393,11 +2393,18 @@ function strictNumberFromJSON(value: unknown): number {
 }
 
 /**
+ * Sentinel returned by {@link strictStringFromJSON} for non-string JSON values
+ * so handler validation rejects them without throwing in `fromJSON`, while
+ * `toJSON` omits it so it never leaks onto the wire.
+ */
+const INVALID_STRING_SENTINEL = '\0invalid';
+
+/**
  * Reads a string JSON field without coercing numbers, booleans, or objects.
- * Non-string values return a sentinel so handler validation rejects them without throwing here.
+ * Non-string values return {@link INVALID_STRING_SENTINEL}.
  */
 function strictStringFromJSON(value: unknown): string {
-  return typeof value === 'string' ? value : '\0invalid';
+  return typeof value === 'string' ? value : INVALID_STRING_SENTINEL;
 }
 
 /** ProtoJSON reads `int64` from either a decimal string or a number. */

@@ -510,7 +510,9 @@ describe('DefaultRequestHandler.createTaskPushNotificationConfig (§3.1.7, §5.1
           makeIdLessConfig(existingTaskId, 'https://example.test/unsupported', unsupportedVersion),
           v11Context
         )
-      ).rejects.toBeInstanceOf(VersionNotSupportedError);
+      ).rejects.toThrow(
+        new RegExp(`taskPushNotificationConfig\\.protocolVersion '${unsupportedVersion}'`)
+      );
 
       await expect(
         v11Handler
@@ -580,5 +582,45 @@ describe('DefaultRequestHandler.createTaskPushNotificationConfig (§3.1.7, §5.1
     );
     expect(listed.configs[0].protocolVersion).toBe('1.0');
     expect(storedConfig.protocolVersion).toBeUndefined();
+  });
+
+  it('uses loadWithMetadata on get and list so migrated v0.3 configs agree with the push sender', async () => {
+    const taskId = 'task-custom-metadata';
+    const overrideConfig = makeIdLessConfig(taskId, 'https://example.test/v11', '1.1');
+    overrideConfig.id = 'cfg-override';
+    const legacyConfig = makeIdLessConfig(taskId, 'https://example.test/v03');
+    legacyConfig.id = 'cfg-legacy';
+    const metadataStore: PushNotificationStore = {
+      save: async () => {},
+      load: async () => [overrideConfig, legacyConfig],
+      loadWithMetadata: async () => [
+        { config: overrideConfig, wireVersion: '1.0' },
+        { config: legacyConfig, wireVersion: '0.3' },
+      ],
+      delete: async () => {},
+    };
+    const customHandler = createV11Handler(new MockAgentExecutor(), metadataStore);
+    await taskStore.save(makeTask(taskId), serverContext);
+
+    const fetchedOverride = await customHandler.getTaskPushNotificationConfig(
+      { tenant: '', taskId, id: 'cfg-override' },
+      serverContext
+    );
+    const fetchedLegacy = await customHandler.getTaskPushNotificationConfig(
+      { tenant: '', taskId, id: 'cfg-legacy' },
+      serverContext
+    );
+    expect(fetchedOverride.protocolVersion).toBe('1.1');
+    expect(fetchedLegacy.protocolVersion).toBe('0.3');
+    expect(legacyConfig.protocolVersion).toBeUndefined();
+
+    const listed = await customHandler.listTaskPushNotificationConfigs(
+      { tenant: '', taskId, pageSize: 0, pageToken: '' },
+      serverContext
+    );
+    expect(listed.configs.map((entry) => [entry.id, entry.protocolVersion])).toEqual([
+      ['cfg-override', '1.1'],
+      ['cfg-legacy', '0.3'],
+    ]);
   });
 });

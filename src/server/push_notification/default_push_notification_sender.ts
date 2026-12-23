@@ -1,6 +1,11 @@
 import { TaskPushNotificationConfig, StreamResponse, Task } from '../../index.js';
 import { ProtocolVersion } from '../../constants.js';
-import { isLegacyVersion, majorMinor, supportsVersion } from '../../version_utils.js';
+import {
+  isAtLeastVersion,
+  isLegacyVersion,
+  isValidVersion,
+  majorMinor,
+} from '../../version_utils.js';
 import { ServerCallContext } from '../context.js';
 import { PushNotificationSender } from './push_notification_sender.js';
 import { PushNotificationStore, StoredPushNotificationConfig } from './push_notification_store.js';
@@ -180,24 +185,31 @@ export class DefaultPushNotificationSender implements PushNotificationSender {
     taskId: string,
     context: ServerCallContext
   ): Promise<StoredPushNotificationConfig[]> {
+    // Preserve v0.3 fallback on legacy/unversioned triggers while capping v1.x
+    // triggers at '1.0' so messageUpdate never leaks to unversioned webhooks.
+    const fallbackVersion = isLegacyVersion(context.requestedVersion)
+      ? ProtocolVersion.V0_3
+      : ProtocolVersion.V1_0;
+    const resolveEffectiveVersion = (configVersion?: string, metadataVersion?: string): string => {
+      if (configVersion && isValidVersion(configVersion)) {
+        return majorMinor(configVersion);
+      }
+      if (metadataVersion && isValidVersion(metadataVersion)) {
+        return majorMinor(metadataVersion);
+      }
+      return fallbackVersion;
+    };
     if (this.pushNotificationStore.loadWithMetadata) {
       const entries = await this.pushNotificationStore.loadWithMetadata(taskId, context);
       return entries.map((entry) => ({
         config: entry.config,
-        wireVersion: majorMinor(
-          entry.config.protocolVersion || entry.wireVersion || ProtocolVersion.V1_0
-        ),
+        wireVersion: resolveEffectiveVersion(entry.config.protocolVersion, entry.wireVersion),
       }));
     }
     const plain = await this.pushNotificationStore.load(taskId, context);
-    // Preserve v0.3 fallback for custom stores omitting loadWithMetadata on legacy/empty
-    // triggers, while capping v1.x triggers at '1.0' so messageUpdate never leaks.
-    const fallbackVersion = isLegacyVersion(context.requestedVersion)
-      ? ProtocolVersion.V0_3
-      : ProtocolVersion.V1_0;
     return plain.map((config) => ({
       config,
-      wireVersion: majorMinor(config.protocolVersion || fallbackVersion),
+      wireVersion: resolveEffectiveVersion(config.protocolVersion),
     }));
   }
 
@@ -248,10 +260,10 @@ export class DefaultPushNotificationSender implements PushNotificationSender {
     task?: Task
   ): Promise<void> {
     const { config: pushConfig, wireVersion } = storedConfig;
-    // TaskMessageUpdateEvent is only emitted to clients on >= 1.1 (a2a.proto:379).
+    // TaskMessageUpdateEvent is only emitted to webhooks on A2A >= 1.1.
     if (
       streamResponse.payload?.$case === 'messageUpdate' &&
-      !supportsVersion(wireVersion, ProtocolVersion.V1_1)
+      !isAtLeastVersion(wireVersion, ProtocolVersion.V1_1)
     ) {
       return;
     }

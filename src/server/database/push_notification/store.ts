@@ -79,14 +79,14 @@ export class DatabasePushNotificationStore<DB = unknown> implements PushNotifica
     if (!pushNotificationConfig.id) {
       pushNotificationConfig.id = crypto.randomUUID();
     }
-    pushNotificationConfig.protocolVersion = resolvePushProtocolVersion(
+    const protocolVersion = resolvePushProtocolVersion(
       pushNotificationConfig.protocolVersion,
       context.requestedVersion
     );
 
     const row = toPushNotificationConfigRow(this.scopeOf(taskId, context), {
-      config: pushNotificationConfig,
-      wireVersion: pushNotificationConfig.protocolVersion,
+      config: { ...pushNotificationConfig, protocolVersion },
+      wireVersion: protocolVersion,
     });
 
     const replaceable = {

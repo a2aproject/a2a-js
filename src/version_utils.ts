@@ -47,6 +47,16 @@ function compareVersions(left: NumericVersion, right: NumericVersion): number {
 }
 
 /**
+ * Returns `true` when `version` is parseable and `>= minimum` by `(major, minor)`.
+ * Patch numbers are ignored; empty or unparseable inputs return `false`.
+ */
+export function isAtLeastVersion(version: string | null | undefined, minimum: string): boolean {
+  const parsed = parseVersion(version);
+  const threshold = parseVersion(minimum);
+  return parsed !== undefined && threshold !== undefined && compareVersions(parsed, threshold) >= 0;
+}
+
+/**
  * Returns `true` when `version` is in the legacy range `[0.3, 1.0)`.
  * Empty, whitespace-only, or nullish inputs are treated as legacy ('0.3'),
  * matching the spec rule that clients without an explicit version are v0.3.

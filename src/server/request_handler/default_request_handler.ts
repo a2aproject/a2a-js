@@ -8,6 +8,7 @@ import {
   TaskNotCancelableError,
   TaskNotFoundError,
   UnsupportedOperationError,
+  VersionNotSupportedError,
 } from '../../errors/index.js';
 
 import {
@@ -56,7 +57,7 @@ import { PushNotificationSender } from '../push_notification/push_notification_s
 import { DefaultPushNotificationSender } from '../push_notification/default_push_notification_sender.js';
 import { ServerCallContext } from '../context.js';
 import { DEFAULT_PAGE_SIZE, ProtocolVersion } from '../../constants.js';
-import { isValidVersion } from '../../version_utils.js';
+import { isValidVersion, majorMinor } from '../../version_utils.js';
 import { validateVersion } from '../version.js';
 import {
   isStreamStopEvent,
@@ -1629,17 +1630,43 @@ export class DefaultRequestHandler implements A2ARequestHandler {
         'taskPushNotificationConfig.protocolVersion must be a valid version string.'
       );
     }
-    validateVersion(protocolVersion, this.agentCard);
+    try {
+      validateVersion(protocolVersion, this.agentCard);
+    } catch (validationError) {
+      if (validationError instanceof VersionNotSupportedError) {
+        throw new VersionNotSupportedError(
+          `Unsupported taskPushNotificationConfig.protocolVersion '${protocolVersion}': ${validationError.message}`
+        );
+      }
+      throw validationError;
+    }
   }
 
   private async _loadPushNotificationConfigs(
     taskId: string,
     context: ServerCallContext
   ): Promise<TaskPushNotificationConfig[]> {
+    // Prefer loadWithMetadata so Get/List agree with DefaultPushNotificationSender
+    // on pre-1.1 custom stores that only record wireVersion alongside unversioned configs.
+    if (this.pushNotificationStore?.loadWithMetadata) {
+      const entries = await this.pushNotificationStore.loadWithMetadata(taskId, context);
+      return entries.map(({ config, wireVersion }) => {
+        if (config.protocolVersion && isValidVersion(config.protocolVersion)) {
+          return config;
+        }
+        const resolvedVersion =
+          wireVersion && isValidVersion(wireVersion)
+            ? majorMinor(wireVersion)
+            : ProtocolVersion.V1_0;
+        return { ...config, protocolVersion: resolvedVersion };
+      });
+    }
     const configs = (await this.pushNotificationStore?.load(taskId, context)) || [];
     // Surface `'1.0'` for unversioned custom-store records without mutating store-owned objects.
     return configs.map((config) =>
-      config.protocolVersion ? config : { ...config, protocolVersion: ProtocolVersion.V1_0 }
+      config.protocolVersion && isValidVersion(config.protocolVersion)
+        ? config
+        : { ...config, protocolVersion: ProtocolVersion.V1_0 }
     );
   }
 

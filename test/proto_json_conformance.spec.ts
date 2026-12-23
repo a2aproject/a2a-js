@@ -252,14 +252,17 @@ describe('proto3 JSON conformance', () => {
         url: 'https://example.test/hook',
       });
 
-      // Non-string JSON values must not coerce to strings and bypass handler validation.
+      // Non-string JSON values must not coerce to strings and bypass handler validation,
+      // and re-serializing with toJSON must omit the sentinel rather than leaking NUL bytes.
       for (const badValue of [1.1, true, [], {}] as unknown[]) {
-        expect(
-          TaskPushNotificationConfig.fromJSON({
-            url: 'https://example.test/hook',
-            protocolVersion: badValue,
-          }).protocolVersion
-        ).toBe('\0invalid');
+        const decoded = TaskPushNotificationConfig.fromJSON({
+          url: 'https://example.test/hook',
+          protocolVersion: badValue,
+        });
+        expect(decoded.protocolVersion).toBe('\0invalid');
+        expect(TaskPushNotificationConfig.toJSON(decoded)).toEqual({
+          url: 'https://example.test/hook',
+        });
       }
     });
   });

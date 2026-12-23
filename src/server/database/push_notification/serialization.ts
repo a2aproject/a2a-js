@@ -34,16 +34,12 @@ export function toPushNotificationConfigRow(
     delete payload[field];
   }
 
-  const wireVersion = stored.config.protocolVersion
-    ? majorMinor(stored.config.protocolVersion)
-    : stored.wireVersion;
-
   return {
     tenant: scope.tenant,
     owner: scope.owner,
     task_id: scope.taskId,
     config_id: stored.config.id,
-    config_data: JSON.stringify({ ...payload, wireVersion }),
+    config_data: JSON.stringify({ ...payload, wireVersion: stored.wireVersion }),
     protocol_version: PAYLOAD_FORMAT,
   };
 }
@@ -66,27 +62,12 @@ export function fromPushNotificationConfigRow(
     taskId: row.task_id,
   });
 
-  // Drop corrupted/unparseable protocolVersion values so DB reads never crash and can fall back to wireVersion.
-  if (config.protocolVersion !== undefined) {
-    if (isValidVersion(config.protocolVersion)) {
-      config.protocolVersion = majorMinor(config.protocolVersion);
-    } else {
-      delete config.protocolVersion;
-    }
-  }
+  // Prefer valid protocolVersion, then wireVersion, else legacy '0.3' so Get/List and the sender agree.
+  const validVersion = [config.protocolVersion, payload.wireVersion].find(
+    (candidate): candidate is string => typeof candidate === 'string' && isValidVersion(candidate)
+  );
+  const resolvedVersion = majorMinor(validVersion ?? A2A_LEGACY_PROTOCOL_VERSION);
+  config.protocolVersion = resolvedVersion;
 
-  if (
-    config.protocolVersion === undefined &&
-    typeof payload.wireVersion === 'string' &&
-    isValidVersion(payload.wireVersion)
-  ) {
-    config.protocolVersion = majorMinor(payload.wireVersion);
-  }
-
-  return {
-    config,
-    wireVersion: String(
-      config.protocolVersion || payload.wireVersion || A2A_LEGACY_PROTOCOL_VERSION
-    ),
-  };
+  return { config, wireVersion: resolvedVersion };
 }

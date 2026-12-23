@@ -1,5 +1,8 @@
 import { describe, it, expect, beforeEach } from 'vitest';
-import { InMemoryPushNotificationStore } from '../../src/server/push_notification/push_notification_store.js';
+import {
+  InMemoryPushNotificationStore,
+  resolvePushProtocolVersion,
+} from '../../src/server/push_notification/push_notification_store.js';
 import { ServerCallContext } from '../../src/server/context.js';
 import { TaskPushNotificationConfig } from '../../src/types/pb/a2a.js';
 import {
@@ -36,8 +39,9 @@ describe('InMemoryPushNotificationStore.load() (persisted protocolVersion read)'
     await store.save('task-1', context, config);
     const loaded = await store.load('task-1', context);
 
+    expect(config.protocolVersion).toBeUndefined();
     expect(loaded).toHaveLength(1);
-    expect(loaded[0]).toEqual(config);
+    expect(loaded[0]).toEqual({ ...config, protocolVersion: A2A_PROTOCOL_VERSION });
   });
 
   it('returns an empty array when no configs are stored for the task', async () => {
@@ -138,7 +142,7 @@ describe('InMemoryPushNotificationStore.load() (persisted protocolVersion read)'
     const patchConfig = makeConfig({ id: 'cfg-patch' });
     await store.save('task-version', patchContext, patchConfig);
 
-    expect(patchConfig.protocolVersion).toBe(ProtocolVersion.V1_1);
+    expect(patchConfig.protocolVersion).toBeUndefined();
     const loaded = await store.load('task-version', patchContext);
     expect(loaded[0].protocolVersion).toBe(ProtocolVersion.V1_1);
 
@@ -147,7 +151,7 @@ describe('InMemoryPushNotificationStore.load() (persisted protocolVersion read)'
     const emptyConfig = makeConfig({ id: 'cfg-empty-version' });
     await store.save('task-empty-version', emptyVersionContext, emptyConfig);
 
-    expect(emptyConfig.protocolVersion).toBe(ProtocolVersion.V1_0);
+    expect(emptyConfig.protocolVersion).toBeUndefined();
     expect((await store.load('task-empty-version', emptyVersionContext))[0].protocolVersion).toBe(
       ProtocolVersion.V1_0
     );
@@ -162,13 +166,28 @@ describe('InMemoryPushNotificationStore.load() (persisted protocolVersion read)'
 
     await store.save('task-explicit', context, config);
 
-    expect(config.protocolVersion).toBe(ProtocolVersion.V1_0);
+    expect(config.protocolVersion).toBe('1.0.2');
     expect((await store.load('task-explicit', context))[0].protocolVersion).toBe(
       ProtocolVersion.V1_0
     );
     const [metadataEntry] = await store.loadWithMetadata('task-explicit', context);
     expect(metadataEntry.config.protocolVersion).toBe(ProtocolVersion.V1_0);
     expect(metadataEntry.wireVersion).toBe(ProtocolVersion.V1_0);
+  });
+
+  it('does not mutate caller protocolVersion when reusing one config object across contexts', async () => {
+    const template = makeConfig({ id: 'cfg-reused', url: 'http://example.test/reused' });
+    const ctxV03 = new ServerCallContext({ requestedVersion: ProtocolVersion.V0_3 });
+    const ctxV11 = new ServerCallContext({ requestedVersion: ProtocolVersion.V1_1 });
+
+    await store.save('task-a', ctxV03, template);
+    await store.save('task-b', ctxV11, template);
+
+    expect(template.protocolVersion).toBeUndefined();
+    expect((await store.load('task-a', ctxV03))[0].protocolVersion).toBe(ProtocolVersion.V0_3);
+    expect((await store.load('task-b', ctxV11))[0].protocolVersion).toBe(ProtocolVersion.V1_1);
+    expect(resolvePushProtocolVersion('\0invalid', '1.1.0')).toBe(ProtocolVersion.V1_1);
+    expect(resolvePushProtocolVersion('\0invalid', 'not-a-version')).toBe(ProtocolVersion.V1_0);
   });
 });
 
@@ -187,7 +206,7 @@ describe('InMemoryPushNotificationStore.loadWithMetadata() wire-version capture'
     const loaded = await store.loadWithMetadata('task-1', context);
 
     expect(loaded).toHaveLength(1);
-    expect(loaded[0].config).toEqual(config);
+    expect(loaded[0].config).toEqual({ ...config, protocolVersion: A2A_PROTOCOL_VERSION });
     expect(loaded[0].wireVersion).toBe(A2A_PROTOCOL_VERSION);
   });
 

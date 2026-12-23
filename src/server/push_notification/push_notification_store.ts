@@ -1,6 +1,6 @@
 import { TaskPushNotificationConfig } from '../../index.js';
 import { ProtocolVersion } from '../../constants.js';
-import { majorMinor } from '../../version_utils.js';
+import { isValidVersion, majorMinor } from '../../version_utils.js';
 import { ServerCallContext } from '../context.js';
 import { OwnerResolver, resolveUserScope } from '../owner_resolver.js';
 import { ScopedStore } from '../utils.js';
@@ -8,12 +8,19 @@ import { ScopedStore } from '../utils.js';
 /**
  * Resolves and normalizes a push-notification config's delivery version to
  * `Major.Minor`, falling back to the creating request's version and then `'1.0'`.
+ * Unparseable values are ignored so invalid strings never persist into stores.
  */
 export function resolvePushProtocolVersion(
   configVersion?: string,
   requestedVersion?: string
 ): string {
-  return majorMinor(configVersion || requestedVersion || ProtocolVersion.V1_0);
+  if (configVersion && isValidVersion(configVersion)) {
+    return majorMinor(configVersion);
+  }
+  if (requestedVersion && isValidVersion(requestedVersion)) {
+    return majorMinor(requestedVersion);
+  }
+  return ProtocolVersion.V1_0;
 }
 
 /**
@@ -96,12 +103,10 @@ export class InMemoryPushNotificationStore implements PushNotificationStore {
       pushNotificationConfig.id = crypto.randomUUID();
     }
 
-    // Default and normalize in place so callers observe the persisted version.
     const protocolVersion = resolvePushProtocolVersion(
       pushNotificationConfig.protocolVersion,
       context.requestedVersion
     );
-    pushNotificationConfig.protocolVersion = protocolVersion;
 
     const existingIndex = entries.findIndex(
       (entry) => entry.config.id === pushNotificationConfig.id
@@ -110,10 +115,13 @@ export class InMemoryPushNotificationStore implements PushNotificationStore {
       entries.splice(existingIndex, 1);
     }
 
-    // Store a deep copy so caller-side mutation can't drift our state.
+    // Store a deep copy with the resolved protocolVersion so caller-side reuse
+    // or mutation can't drift our state or poison subsequent saves.
     // The in-place id write above is kept so callers still observe a
     // generated UUID on the object they passed.
-    entries.push({ config: structuredClone(pushNotificationConfig), wireVersion: protocolVersion });
+    const storedConfig = structuredClone(pushNotificationConfig);
+    storedConfig.protocolVersion = protocolVersion;
+    entries.push({ config: storedConfig, wireVersion: protocolVersion });
     bucket.set(taskId, entries);
   }
 
