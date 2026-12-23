@@ -128,9 +128,10 @@ export async function* parseSseStream(
       if (line === '') {
         if (eventData) {
           yield { type: eventType, data: eventData };
-          eventData = '';
-          eventType = 'message';
         }
+        // A blank line resets both buffers even when no event was dispatched.
+        eventData = '';
+        eventType = 'message';
       } else if (line.startsWith(':')) {
         // Comment line per the SSE spec — ignored.
       } else if (line.startsWith('event:')) {

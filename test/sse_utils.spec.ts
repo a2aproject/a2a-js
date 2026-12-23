@@ -139,6 +139,16 @@ describe('SSE Utils', () => {
       expect(events[0].data).toBe('{"code":-32001}');
     });
 
+    it('resets the event type at a blank line even when there is no data', async () => {
+      const response = createResponse('event: error\n\ndata: {"id":1}\n\n');
+      const events: SseEvent[] = [];
+      for await (const event of parseSseStream(response)) {
+        events.push(event);
+      }
+
+      expect(events).toEqual([{ type: 'message', data: '{"id":1}' }]);
+    });
+
     it('should parse multiple events', async () => {
       const sseData = 'data: {"id":1}\n\ndata: {"id":2}\n\n';
       const response = createResponse(sseData);

@@ -149,6 +149,21 @@ describe('RestTransport', () => {
     });
   });
 
+  it('delivers the next task after an SSE error block with no data', async () => {
+    const data = JSON.stringify({ task: createMockProtoTask() });
+    mockFetch.mockResolvedValue(
+      new Response(`event: error\r\n\r\ndata: ${data}\r\n\r\n`, {
+        headers: { 'Content-Type': 'text/event-stream' },
+      })
+    );
+
+    const events = [];
+    for await (const event of transport.sendMessageStream(createMessageParams())) {
+      events.push(event);
+    }
+    expect(events).toMatchObject([{ payload: { $case: 'task', value: { id: 'task-123' } } }]);
+  });
+
   describe('getTask', () => {
     it('should get task successfully', async () => {
       const taskId = 'task-123';
