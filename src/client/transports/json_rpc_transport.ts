@@ -8,7 +8,7 @@ import {
   A2A_PROTOCOL_VERSION,
 } from '../../index.js';
 import { RequestOptions } from '../multitransport-client.js';
-import { parseSseStream } from '../../sse_utils.js';
+import { isEventStreamContentType, parseSseStream } from '../../sse_utils.js';
 import { isLegacyVersion, negotiateVersion } from '../../version_utils.js';
 import { Transport, TransportFactory } from './transport.js';
 import {
@@ -339,7 +339,7 @@ export class JsonRpcTransport implements Transport {
         `HTTP error establishing stream for ${method}: ${response.status} ${response.statusText}. Response: ${errorBody || '(empty)'}`
       );
     }
-    if (!response.headers.get('Content-Type')?.startsWith('text/event-stream')) {
+    if (!isEventStreamContentType(response.headers.get('Content-Type'))) {
       try {
         const body = await response.text();
         const errorJson: JSONRPCErrorResponse = JSON.parse(body);

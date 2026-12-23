@@ -22,7 +22,7 @@ import type { TransportProtocolName } from '../../../../core.js';
 import type { SendMessageResult } from '../../../../index.js';
 import type { RequestOptions } from '../../../../client/multitransport-client.js';
 import { Transport } from '../../../../client/transports/transport.js';
-import { parseSseStream } from '../../../../sse_utils.js';
+import { isEventStreamContentType, parseSseStream } from '../../../../sse_utils.js';
 import type {
   AgentCard as V1AgentCard,
   CancelTaskRequest as V1CancelTaskRequest,
@@ -347,7 +347,8 @@ export class LegacyRestTransport implements Transport {
     }
 
     const contentType = response.headers.get('Content-Type');
-    if (!contentType?.startsWith('text/event-stream')) {
+    if (!isEventStreamContentType(contentType)) {
+      void response.body?.cancel?.().catch(() => {});
       throw new Error(
         `Invalid response Content-Type for SSE stream. Expected 'text/event-stream', got '${contentType}'.`
       );

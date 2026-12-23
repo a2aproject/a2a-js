@@ -1,5 +1,11 @@
 import { describe, it, expect } from 'vitest';
-import { formatSSEEvent, formatSSEErrorEvent, parseSseStream, SseEvent } from '../src/sse_utils.js';
+import {
+  formatSSEEvent,
+  formatSSEErrorEvent,
+  isEventStreamContentType,
+  parseSseStream,
+  SseEvent,
+} from '../src/sse_utils.js';
 
 const MOCK_CHUNK_SIZE = 2;
 
@@ -384,6 +390,33 @@ describe('SSE Utils', () => {
 
       expect(events).toHaveLength(1);
       expect(JSON.parse(events[0].data)).toEqual(event);
+    });
+  });
+
+  describe('isEventStreamContentType', () => {
+    it.each([
+      'text/event-stream',
+      'Text/Event-Stream',
+      'TEXT/EVENT-STREAM',
+      'text/event-stream; charset=utf-8',
+      'TEXT/EVENT-STREAM ; charset=utf-8',
+      '  text/event-stream  ',
+    ])('accepts valid SSE Content-Type %j', (header) => {
+      expect(isEventStreamContentType(header)).toBe(true);
+    });
+
+    it.each([
+      'text/event-stream-custom',
+      'text/event-streaming',
+      'text/event-stream, text/event-stream',
+      'application/json',
+      'text/plain',
+      '',
+      '   ',
+      null,
+      undefined,
+    ])('rejects non-SSE Content-Type %j', (header) => {
+      expect(isEventStreamContentType(header)).toBe(false);
     });
   });
 });
