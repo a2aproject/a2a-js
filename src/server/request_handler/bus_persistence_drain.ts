@@ -1,4 +1,11 @@
-import { Message, Task, TaskState, TaskStatusUpdateEvent, Role } from '../../index.js';
+import {
+  Message,
+  Task,
+  TaskMessageUpdateEvent,
+  TaskState,
+  TaskStatusUpdateEvent,
+  Role,
+} from '../../index.js';
 import type { SendMessageConfiguration, StreamResponse } from '../../index.js';
 import {
   AgentExecutionEvent,
@@ -27,10 +34,19 @@ export interface DrainItem {
 
 export interface DrainSubscriber {
   onEvent(item: DrainItem): void;
+  /** A client message appended to the task by another request (A2A 1.1+). */
+  onMessageUpdate?(update: TaskMessageUpdateEvent): void;
   /** Processing an event in this subscriber's slice failed. */
   onError(error: unknown): void;
   /** The drain stopped; nothing more will be delivered. */
   onFinish(): void;
+}
+
+/** A client message appended to an existing task, ready to deliver and push. */
+export interface MessageUpdateEntry {
+  update: TaskMessageUpdateEvent;
+  task: Task;
+  context: ServerCallContext;
 }
 
 /**
@@ -84,6 +100,8 @@ export interface DrainDependencies {
   ): Promise<void>;
   /** Called after the store saved or ignored an event, with the event as published. */
   onSaved(eventBus: ExecutionEventBus, published: AgentExecutionEvent, item: DrainItem): void;
+  /** Called in generation order when a client message is appended to the task. */
+  onMessageUpdate(eventBus: ExecutionEventBus, update: TaskMessageUpdateEvent): void;
   /** Called when a drain on `eventBus` stops. */
   onDrainEnded(eventBus: ExecutionEventBus): void;
 }
@@ -130,6 +148,23 @@ export class DrainRegistry {
   /** Whether a drain on `eventBus` is still saving events. */
   isDraining(eventBus: ExecutionEventBus): boolean {
     return this.drains.has(eventBus);
+  }
+
+  /**
+   * Delivers a client message appended to a task to open streams, watchers and
+   * push configs. When a drain is running on `eventBus`, it orders the update
+   * by generation against any event currently being saved.
+   */
+  deliverMessageUpdate(eventBus: ExecutionEventBus | undefined, entry: MessageUpdateEntry): void {
+    const drain = eventBus ? this.drains.get(eventBus) : undefined;
+    if (drain) {
+      drain.offerMessageUpdate(entry);
+      return;
+    }
+    if (eventBus) {
+      this.dependencies.onMessageUpdate(eventBus, entry.update);
+    }
+    pushMessageUpdate(this.dependencies, entry);
   }
 
   /** Joins the bus's drain, starting one when none can be joined. */
@@ -193,6 +228,37 @@ function isIgnoredUpdate(published: AgentExecutionEvent, stamped: AgentExecution
   );
 }
 
+/** The server-assigned generation of a saved event, if any. */
+function stampedEventGeneration(
+  stamped: AgentExecutionEvent,
+  currentTask: Task | undefined
+): number | undefined {
+  switch (stamped.kind) {
+    case 'task':
+      return stamped.data.generation ?? currentTask?.generation;
+    case 'statusUpdate':
+    case 'artifactUpdate':
+      return stamped.data.generation;
+    default:
+      return undefined;
+  }
+}
+
+function pushMessageUpdate(dependencies: DrainDependencies, entry: MessageUpdateEntry): void {
+  if (!dependencies.sendPushNotification) {
+    return;
+  }
+  void dependencies
+    .sendPushNotification(
+      entry.context,
+      { payload: { $case: 'messageUpdate', value: structuredClone(entry.update) } },
+      entry.task
+    )
+    .catch((pushError) => {
+      console.error(`Error sending push notification: ${pushError}`);
+    });
+}
+
 /**
  * Saves a bus's events in publish order, once each, and delivers every
  * processed event to the subscribers whose slice includes it. Each request
@@ -213,9 +279,12 @@ class BusPersistenceDrain {
   private readonly failures: { index: number; cause: unknown }[] = [];
   /** Indexes of published events with a terminal state that the drain hasn't moved past. */
   private readonly pendingTerminals: number[] = [];
+  /** Client message updates held while an event is between save and delivery. */
+  private readonly pendingMessageUpdates: MessageUpdateEntry[] = [];
   /** Each subscriber with the index of the first event it receives. */
   private readonly subscribers = new Map<DrainSubscriber, number>();
   private readonly settled: Promise<void>;
+  private eventInFlight = false;
   private publishedCount = 0;
   private dispatchedCount = 0;
   private lastJoinIndex = 0;
@@ -288,6 +357,18 @@ class BusPersistenceDrain {
     return () => {
       this.subscribers.delete(subscriber);
     };
+  }
+
+  /**
+   * Delivers a client message update now, or holds it while an event is
+   * between save and delivery so streams and pushes see generations in order.
+   */
+  offerMessageUpdate(entry: MessageUpdateEntry): void {
+    if (this.eventInFlight) {
+      this.pendingMessageUpdates.push(entry);
+    } else {
+      this.emitMessageUpdate(entry);
+    }
   }
 
   abandonScope(scope: ExecutionScope): void {
@@ -376,11 +457,14 @@ class BusPersistenceDrain {
         }
         const scope = this.scopeFor(index);
 
+        this.eventInFlight = true;
         let stampedEvent: AgentExecutionEvent;
         try {
           stampedEvent = await scope.resultManager.processEvent(event);
         } catch (processingError) {
           await this.fail(index, scope, processingError);
+          // Updates held behind the failed event were still saved.
+          this.flushMessageUpdates();
           // Requests that joined after the failed event, even while it was
           // being handled, still get their events processed. A flag-only cancel
           // doesn't keep the drain going past it, as on main.
@@ -401,6 +485,8 @@ class BusPersistenceDrain {
           stampedEvent,
           currentTask: scope.resultManager.getCurrentTask(),
         };
+        // Release any client message saved before this event before delivering it.
+        this.flushMessageUpdatesBefore(stampedEventGeneration(stampedEvent, item.currentTask));
         // Copy the push payload and deliver in the same tick, before the task can change.
         const pushPayload = this.pushPayload(item, scope);
         this.fanOut(item);
@@ -408,6 +494,7 @@ class BusPersistenceDrain {
         if (pushPayload) {
           await this.push(scope, pushPayload);
         }
+        this.flushMessageUpdates();
         // Decided after saving, so a request that joined meanwhile lands on this
         // drain. A terminal task takes no more turns, so it always ends the drain.
         if (isStreamStopEvent(event)) {
@@ -421,6 +508,7 @@ class BusPersistenceDrain {
         }
       }
     } finally {
+      this.flushMessageUpdates();
       this.finish();
     }
   }
@@ -473,6 +561,39 @@ class BusPersistenceDrain {
         subscriber.onEvent(item);
       }
     }
+  }
+
+  private emitMessageUpdate(entry: MessageUpdateEntry): void {
+    for (const subscriber of [...this.subscribers.keys()]) {
+      if (subscriber.onMessageUpdate && this.subscribers.has(subscriber)) {
+        subscriber.onMessageUpdate(structuredClone(entry.update));
+      }
+    }
+    this.dependencies.onMessageUpdate(this.eventBus, entry.update);
+    pushMessageUpdate(this.dependencies, entry);
+  }
+
+  /** Emits held message updates strictly older than `generation`, dropping any it already covers. */
+  private flushMessageUpdatesBefore(generation: number | undefined): void {
+    if (generation === undefined) {
+      return;
+    }
+    while (
+      this.pendingMessageUpdates.length > 0 &&
+      this.pendingMessageUpdates[0].update.generation <= generation
+    ) {
+      const entry = this.pendingMessageUpdates.shift()!;
+      if (entry.update.generation < generation) {
+        this.emitMessageUpdate(entry);
+      }
+    }
+  }
+
+  private flushMessageUpdates(): void {
+    while (this.pendingMessageUpdates.length > 0) {
+      this.emitMessageUpdate(this.pendingMessageUpdates.shift()!);
+    }
+    this.eventInFlight = false;
   }
 
   /** Unset when push notifications are off, or when the payload can't be copied (logged). */
