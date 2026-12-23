@@ -502,6 +502,7 @@ export class FromProto {
       artifact: FromProto.artifact(event.artifact),
       contextId: event.contextId,
       metadata: event.metadata,
+      append: event.append,
       lastChunk: event.lastChunk,
     };
   }

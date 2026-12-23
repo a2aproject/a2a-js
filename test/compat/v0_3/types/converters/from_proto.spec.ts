@@ -569,6 +569,30 @@ describe('FromProto', () => {
   });
 
   describe('messageStreamResult', () => {
+    it('keeps append and lastChunk on an artifact-update event', () => {
+      const res = FromProto.messageStreamResult({
+        payload: {
+          $case: 'artifactUpdate',
+          value: {
+            taskId: 'task-1',
+            contextId: 'ctx-1',
+            artifact: {
+              artifactId: 'art-1',
+              name: '',
+              description: '',
+              parts: [{ part: { $case: 'text', value: 'more' } }],
+              metadata: undefined,
+              extensions: [],
+            },
+            append: true,
+            lastChunk: true,
+            metadata: undefined,
+          },
+        },
+      });
+      expect(res).toMatchObject({ kind: 'artifact-update', append: true, lastChunk: true });
+    });
+
     it('should convert messageStreamResult for all cases', () => {
       const e1: proto.StreamResponse = {
         payload: {
