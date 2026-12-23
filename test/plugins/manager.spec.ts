@@ -26,7 +26,13 @@ function serverResponse(): ServerResponse {
 }
 
 function clientRequest(): ClientRequest {
-  return { method: 'GetTask', payload: { id: 't1' }, agentCard, options: {} };
+  return {
+    method: 'GetTask',
+    payload: { id: 't1' },
+    agentCard,
+    protocolVersion: '1.0',
+    options: {},
+  };
 }
 
 function requestContext(): RequestContext {

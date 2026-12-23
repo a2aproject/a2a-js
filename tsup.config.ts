@@ -20,6 +20,7 @@ export default defineConfig([
       'src/compat/v0_3/client/index.ts',
       'src/compat/v0_3/client/transports/grpc/index.ts',
       'src/plugins/index.ts',
+      'src/plugins/otel/index.ts',
     ],
     format: ['esm', 'cjs'],
     dts: true,
