@@ -2606,7 +2606,15 @@ describe('DefaultRequestHandler as A2ARequestHandler', () => {
       createParams,
       serverCallContext
     );
-    assert.deepEqual(createResponse, createParams, 'Create response should return the config');
+    const expectedSavedConfig = {
+      ...createParams,
+      protocolVersion: serverCallContext.requestedVersion,
+    };
+    assert.deepEqual(
+      createResponse,
+      expectedSavedConfig,
+      'Create response should return the config'
+    );
 
     const getParams: GetTaskPushNotificationConfigRequest = {
       tenant: '',
@@ -2614,7 +2622,11 @@ describe('DefaultRequestHandler as A2ARequestHandler', () => {
       id: 'config-1',
     };
     const getResponse = await handler.getTaskPushNotificationConfig(getParams, serverCallContext);
-    assert.deepEqual(getResponse, createParams, 'Get response should return the saved config');
+    assert.deepEqual(
+      getResponse,
+      expectedSavedConfig,
+      'Get response should return the saved config'
+    );
   });
 
   it('create/getTaskPushNotificationConfig: should save and retrieve config by task ID for backward compatibility', async () => {
@@ -2856,6 +2868,7 @@ describe('DefaultRequestHandler as A2ARequestHandler', () => {
       url: config1.url,
       token: config1.token,
       authentication: config1.authentication,
+      protocolVersion: serverCallContext.requestedVersion,
     });
     assert.deepInclude(listResponse, {
       tenant: '',
@@ -2864,6 +2877,7 @@ describe('DefaultRequestHandler as A2ARequestHandler', () => {
       url: config2.url,
       token: config2.token,
       authentication: config2.authentication,
+      protocolVersion: serverCallContext.requestedVersion,
     });
   });
 

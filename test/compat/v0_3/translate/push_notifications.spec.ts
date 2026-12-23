@@ -170,5 +170,25 @@ describe('push_notifications', () => {
         compat
       );
     });
+
+    it('drops protocolVersion going core → compat', () => {
+      const core: V1TaskPushNotificationConfig = {
+        tenant: '',
+        taskId: 'task-1',
+        id: 'pnc-1',
+        url: 'https://notify.example',
+        token: '',
+        authentication: undefined,
+        protocolVersion: '1.1',
+      };
+      expect(toCompatPushNotificationConfig(core)).not.toHaveProperty('protocolVersion');
+      expect(toCompatTaskPushNotificationConfig(core)).toEqual({
+        taskId: 'task-1',
+        pushNotificationConfig: {
+          url: 'https://notify.example',
+          id: 'pnc-1',
+        },
+      });
+    });
   });
 });

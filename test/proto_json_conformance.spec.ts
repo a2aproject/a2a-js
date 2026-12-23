@@ -7,6 +7,7 @@ import {
   StreamRequest,
   StreamResponse,
   Task,
+  TaskPushNotificationConfig,
   TaskStatus,
   TaskMessageUpdateEvent,
   TaskStatusUpdateEvent,
@@ -226,6 +227,40 @@ describe('proto3 JSON conformance', () => {
       expect(
         StreamRequest.fromJSON({ sendMessage: { message: { messageId: 'm' } } }).payload
       ).toBeUndefined();
+    });
+
+    it('round-trips TaskPushNotificationConfig.protocolVersion and rejects non-string JSON values', () => {
+      const withVersion = {
+        id: 'cfg-1',
+        taskId: 'task-1',
+        url: 'https://example.test/hook',
+        protocolVersion: '1.1',
+      };
+      expect(
+        TaskPushNotificationConfig.toJSON(TaskPushNotificationConfig.fromJSON(withVersion))
+      ).toEqual(withVersion);
+
+      const snakeCase = TaskPushNotificationConfig.fromJSON({
+        url: 'https://example.test/hook',
+        protocol_version: '1.1',
+      });
+      expect(snakeCase.protocolVersion).toBe('1.1');
+
+      const unset = TaskPushNotificationConfig.fromJSON({ url: 'https://example.test/hook' });
+      expect(unset).not.toHaveProperty('protocolVersion');
+      expect(TaskPushNotificationConfig.toJSON(unset)).toEqual({
+        url: 'https://example.test/hook',
+      });
+
+      // Non-string JSON values must not coerce to strings and bypass handler validation.
+      for (const badValue of [1.1, true, [], {}] as unknown[]) {
+        expect(
+          TaskPushNotificationConfig.fromJSON({
+            url: 'https://example.test/hook',
+            protocolVersion: badValue,
+          }).protocolVersion
+        ).toBe('\0invalid');
+      }
     });
   });
 });

@@ -4,7 +4,11 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 
 import { DatabasePushNotificationStore } from '../../../src/server/database/push_notification/store.js';
-import { A2A_LEGACY_PROTOCOL_VERSION, A2A_PROTOCOL_VERSION } from '../../../src/constants.js';
+import {
+  A2A_LEGACY_PROTOCOL_VERSION,
+  A2A_PROTOCOL_VERSION,
+  ProtocolVersion,
+} from '../../../src/constants.js';
 
 import { makeConfig, makeContext } from './builders.js';
 import type { StoreHarness } from './store_harness.js';
@@ -52,7 +56,9 @@ export function describeDatabasePushNotificationStoreBehavior(harness: StoreHarn
       // A whole new connection and store, as a restarted process or a fresh isolate would have.
       const restarted = new DatabasePushNotificationStore(await harness.reconnect());
 
-      expect(await restarted.load('task-1', makeContext())).toEqual([makeConfig()]);
+      expect(await restarted.load('task-1', makeContext())).toEqual([
+        makeConfig({ protocolVersion: A2A_LEGACY_PROTOCOL_VERSION }),
+      ]);
     });
 
     it('assigns a UUID when saved with an empty config id', async () => {
@@ -172,6 +178,7 @@ export function describeDatabasePushNotificationStoreBehavior(harness: StoreHarn
       expect(JSON.parse(String(rows[0].config_data))).toEqual({
         url: 'http://example.test/webhook',
         token: 'token',
+        protocolVersion: A2A_PROTOCOL_VERSION,
         wireVersion: A2A_PROTOCOL_VERSION,
       });
     });
@@ -186,6 +193,61 @@ export function describeDatabasePushNotificationStoreBehavior(harness: StoreHarn
       const rows = await rowsInTable();
       expect(rows[0].protocol_version).toBe('1.0');
       expect(JSON.parse(String(rows[0].config_data)).wireVersion).toBe(A2A_LEGACY_PROTOCOL_VERSION);
+    });
+
+    it('persists explicit config.protocolVersion over context.requestedVersion while keeping protocol_version column at 1.0', async () => {
+      const config = makeConfig({ protocolVersion: '1.0.2' });
+      await store.save('task-1', makeContext({ version: ProtocolVersion.V1_1 }), config);
+
+      expect(config.protocolVersion).toBe(ProtocolVersion.V1_0);
+      const rows = await rowsInTable();
+      expect(rows[0].protocol_version).toBe('1.0');
+      expect(JSON.parse(String(rows[0].config_data))).toEqual({
+        url: 'http://example.test/webhook',
+        token: 'token',
+        protocolVersion: ProtocolVersion.V1_0,
+        wireVersion: ProtocolVersion.V1_0,
+      });
+
+      const [loaded] = await store.load('task-1', makeContext());
+      expect(loaded.protocolVersion).toBe(ProtocolVersion.V1_0);
+      const [metadataEntry] = await store.loadWithMetadata('task-1', makeContext());
+      expect(metadataEntry.config.protocolVersion).toBe(ProtocolVersion.V1_0);
+      expect(metadataEntry.wireVersion).toBe(ProtocolVersion.V1_0);
+    });
+
+    it('backfills config.protocolVersion from wireVersion on pre-1.1 rows', async () => {
+      await store.save('task-1', makeContext(), makeConfig());
+      await execute(
+        `update ${TABLE} set config_data = '{"url":"https://legacy.test/","wireVersion":"1.0"}'`
+      );
+
+      const [loaded] = await store.load('task-1', makeContext());
+      expect(loaded.protocolVersion).toBe(ProtocolVersion.V1_0);
+      const [metadataEntry] = await store.loadWithMetadata('task-1', makeContext());
+      expect(metadataEntry.config.protocolVersion).toBe(ProtocolVersion.V1_0);
+      expect(metadataEntry.wireVersion).toBe(ProtocolVersion.V1_0);
+
+      // Corrupted non-string protocolVersion values in DB JSON must not crash and still backfill from wireVersion.
+      await execute(
+        `update ${TABLE} set config_data = '{"url":"https://legacy.test/","protocolVersion":1.1,"wireVersion":"1.0"}'`
+      );
+      const [recovered] = await store.loadWithMetadata('task-1', makeContext());
+      expect(recovered.config.protocolVersion).toBe(ProtocolVersion.V1_0);
+      expect(recovered.wireVersion).toBe(ProtocolVersion.V1_0);
+    });
+
+    it('reads protocolVersion when config_data omits wireVersion', async () => {
+      await store.save('task-1', makeContext(), makeConfig());
+      await execute(
+        `update ${TABLE} set config_data = '{"url":"https://cross-sdk.test/","protocolVersion":"1.1.0"}'`
+      );
+
+      const [loaded] = await store.load('task-1', makeContext());
+      expect(loaded.protocolVersion).toBe(ProtocolVersion.V1_1);
+      const [metadataEntry] = await store.loadWithMetadata('task-1', makeContext());
+      expect(metadataEntry.config.protocolVersion).toBe(ProtocolVersion.V1_1);
+      expect(metadataEntry.wireVersion).toBe(ProtocolVersion.V1_1);
     });
   });
 

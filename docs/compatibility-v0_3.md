@@ -309,9 +309,10 @@ A v1.0-only deployment delivers every push as a `StreamResponse` envelope
 with `Content-Type: application/a2a+json`. With the compat layer enabled, the
 sender (`createLegacyAwarePushNotificationSender`) routes per webhook:
 
-| Wire version the webhook was registered under   | Body shape                                                                                                                                                  | Content-Type           |
+| Wire version on the webhook config              | Body shape                                                                                                                                                  | Content-Type           |
 | :---------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------- | :--------------------- |
-| `1.0`                                           | `StreamResponse` envelope                                                                                                                                   | `application/a2a+json` |
+| `1.1`+                                          | `StreamResponse` envelope (including `TaskMessageUpdateEvent`)                                                                                              | `application/a2a+json` |
+| `1.0`                                           | `StreamResponse` envelope (`TaskMessageUpdateEvent` withheld)                                                                                               | `application/a2a+json` |
 | `0.3` (or absent `A2A-Version` at registration) | The full v0.3 `Task` snapshot on every task, status and artifact trigger, or a bare v0.3 `Message` for a message trigger, discriminated by its `kind` field | `application/json`     |
 
 Status and artifact triggers are **consolidated into the current `Task`
@@ -321,26 +322,25 @@ shows and what `v0.3.14` emitted. A v0.3 receiver written against a `v0.3.14`
 server therefore keeps working unchanged. See `src/compat/v0_3/README.md` for
 the rationale.
 
-Routing is anchored on the `requestedVersion` recorded **when the webhook was
-registered** (captured by `InMemoryPushNotificationStore` on `save()` and
-exposed via `loadWithMetadata`), not the version of the request that
-triggered the delivery. A v0.3-registered webhook keeps receiving v0.3 bodies
-even when the task is later driven by a v1.0 client.
+Routing is anchored on `TaskPushNotificationConfig.protocolVersion` (defaulted
+from the creating request's `requestedVersion` on registration and also exposed
+by `InMemoryPushNotificationStore` / `DatabasePushNotificationStore` via
+`loadWithMetadata`), not the version of the request that triggered the delivery.
+A v0.3-registered webhook keeps receiving v0.3 bodies even when the task is
+later driven by a v1.x client, and `TaskMessageUpdateEvent` is delivered only
+to webhooks whose `protocolVersion` is `1.1` or higher.
 
-> **Caveat for custom `PushNotificationStore` implementations.**
-> `loadWithMetadata` is optional. If your custom store does not implement
-> it, the sender defaults each dispatch to the wire version of the request
-> that _triggered_ the dispatch, falling back to `'0.3'` per spec §3.6.2
-> when the triggering context carries no version. In a deployment that
-> opts into the compat layer, this can mean a v0.3 webhook receives a v1.0
-> body (or vice versa) when the registering and triggering clients disagree.
-> Implement `loadWithMetadata` on custom stores (mirror the 3-line version
-> in `InMemoryPushNotificationStore`) to preserve the originating wire
-> version per config.
->
-> Pure v1.0 deployments (no compat opt-in) are unaffected: every triggering
-> context carries `'1.0'` and the built-in V1 serializer handles every
-> dispatch.
+> **Custom `PushNotificationStore` implementations.**
+> `DefaultRequestHandler` resolves and sets `config.protocolVersion` before
+> calling `save()`, and `DefaultPushNotificationSender` reads
+> `config.protocolVersion` directly (falling back to `loadWithMetadata`'s
+> `wireVersion`, then `'0.3'` on legacy/unversioned triggers or `'1.0'` on
+> v1.x triggers). As long as a custom store persists the full
+> `TaskPushNotificationConfig` including `protocolVersion`, per-webhook routing
+> works even without implementing `loadWithMetadata`. If a custom store serves
+> pre-1.1 unversioned v0.3 records under `createLegacyAwarePushNotificationSender`
+> that may be triggered by v1.x requests, populate `config.protocolVersion` or
+> implement `loadWithMetadata`.
 
 ### Transport headers
 

@@ -4,6 +4,7 @@ import { AddressInfo } from 'net';
 import express, { Request, Response } from 'express';
 
 import { DefaultPushNotificationSender } from '../../src/server/push_notification/default_push_notification_sender.js';
+import { createLegacyAwarePushNotificationSender } from '../../src/compat/v0_3/server/push_notification/index.js';
 import {
   InMemoryPushNotificationStore,
   PushNotificationStore,
@@ -71,6 +72,30 @@ function makeMessage(taskId: string): StreamResponse {
         extensions: [],
         metadata: {},
         referenceTaskIds: [],
+      },
+    },
+  };
+}
+
+function makeMessageUpdate(taskId: string, contextId = 'ctx-test'): StreamResponse {
+  return {
+    payload: {
+      $case: 'messageUpdate',
+      value: {
+        taskId,
+        contextId,
+        message: {
+          messageId: 'm-update-1',
+          role: Role.ROLE_USER,
+          parts: [],
+          contextId,
+          taskId,
+          extensions: [],
+          metadata: {},
+          referenceTaskIds: [],
+        },
+        metadata: {},
+        generation: 2,
       },
     },
   };
@@ -342,6 +367,25 @@ describe('DefaultPushNotificationSender serializer registry', () => {
     expect(received[0].rawBody).toBe('{"v":"defensive-0.3"}');
   });
 
+  it("fallback path: caps unversioned custom-store configs at '1.0' on v1.1 triggers so messageUpdate does not leak", async () => {
+    const customConfig = makeConfig(`${baseUrl}/notify`, { id: 'cfg-unversioned' });
+    const customStore: PushNotificationStore = {
+      save: vi.fn(async () => {}),
+      load: vi.fn(async () => [customConfig]),
+      delete: vi.fn(async () => {}),
+    };
+    const sender = new DefaultPushNotificationSender(customStore);
+    const ctxV11 = new ServerCallContext({ requestedVersion: ProtocolVersion.V1_1 });
+
+    await sender.send(makeMessageUpdate('task-unversioned'), ctxV11);
+    expect(received).toHaveLength(0);
+
+    await sender.send(makeStatusUpdate('task-unversioned'), ctxV11);
+    expect(received).toHaveLength(1);
+    expect(received[0].headers['content-type']).toBe(A2A_CONTENT_TYPE);
+    expect(received[0].headers['a2a-version']).toBeUndefined();
+  });
+
   it('bare-minimum v1.0 setup: custom store without loadWithMetadata sends v1.0 bodies and emits no warning', async () => {
     // Mirrors the README claim: a pure-v1.0 user with NO compat opt-in must
     // not see any compat-layer noise (no warnings, no body shape mismatch)
@@ -368,6 +412,132 @@ describe('DefaultPushNotificationSender serializer registry', () => {
     // No warnings of any kind — pure v1.0 users have no reason to see
     // compat-layer logs.
     expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('delivers v1.1 configs without warning and inherits a custom 1.0 serializer unless 1.1 is overridden', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const ctxV11 = new ServerCallContext({ requestedVersion: ProtocolVersion.V1_1 });
+    await store.save(
+      'task-v11',
+      ctxV11,
+      makeConfig(`${baseUrl}/notify`, { protocolVersion: ProtocolVersion.V1_1 })
+    );
+
+    const defaultSender = new DefaultPushNotificationSender(store);
+    await defaultSender.send(makeStatusUpdate('task-v11'), ctxV11);
+
+    expect(received).toHaveLength(1);
+    expect(received[0].headers['content-type']).toBe(A2A_CONTENT_TYPE);
+    expect(received[0].headers['a2a-version']).toBeUndefined();
+    expect(received[0].body).toEqual(StreamResponse.toJSON(makeStatusUpdate('task-v11')));
+    expect(warnSpy).not.toHaveBeenCalled();
+
+    const customV1: PushNotificationSerializer = {
+      serialize(): SerializedPushNotification {
+        return { body: '"custom-v1-body"', contentType: 'application/custom-v1' };
+      },
+    };
+    const customV11: PushNotificationSerializer = {
+      serialize(): SerializedPushNotification {
+        return { body: '"custom-v11-body"', contentType: 'application/custom-v11' };
+      },
+    };
+
+    const inheritedSender = new DefaultPushNotificationSender(store, {
+      serializers: { [ProtocolVersion.V1_0]: customV1 },
+    });
+    await inheritedSender.send(makeStatusUpdate('task-v11'), ctxV11);
+    expect(received[1].headers['content-type']).toBe('application/custom-v1');
+    expect(received[1].rawBody).toBe('"custom-v1-body"');
+
+    const overriddenSender = new DefaultPushNotificationSender(store, {
+      serializers: { [ProtocolVersion.V1_0]: customV1, [ProtocolVersion.V1_1]: customV11 },
+    });
+    await overriddenSender.send(makeStatusUpdate('task-v11'), ctxV11);
+    expect(received[2].headers['content-type']).toBe('application/custom-v11');
+    expect(received[2].rawBody).toBe('"custom-v11-body"');
+  });
+
+  it('routes by config.protocolVersion rather than triggering context on custom stores without loadWithMetadata', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const customStore: PushNotificationStore = {
+      save: vi.fn(async () => {}),
+      load: vi.fn(async () => [
+        makeConfig(`${baseUrl}/notify?v=0.3`, {
+          id: 'cfg-03',
+          protocolVersion: ProtocolVersion.V0_3,
+        }),
+        makeConfig(`${baseUrl}/notify?v=1.1`, { id: 'cfg-11', protocolVersion: '1.1.0' }),
+      ]),
+      delete: vi.fn(async () => {}),
+    };
+    const sender = createLegacyAwarePushNotificationSender(customStore);
+    const ctxV10 = new ServerCallContext({ requestedVersion: ProtocolVersion.V1_0 });
+    const statusEvent = makeStatusUpdate('task-custom-versioned');
+
+    await sender.send(statusEvent, ctxV10);
+
+    expect(received).toHaveLength(2);
+    const legacyDelivery = received.find((entry) => entry.url === '/notify?v=0.3');
+    const v11Delivery = received.find((entry) => entry.url === '/notify?v=1.1');
+    expect(legacyDelivery?.headers['content-type']).toBe('application/json');
+    expect(legacyDelivery?.body).toMatchObject({
+      kind: 'status-update',
+      taskId: 'task-custom-versioned',
+    });
+    expect(v11Delivery?.headers['content-type']).toBe(A2A_CONTENT_TYPE);
+    expect(v11Delivery?.body).toEqual(StreamResponse.toJSON(statusEvent));
+    expect(warnSpy).not.toHaveBeenCalled();
+  });
+
+  it('delivers messageUpdate only to 1.1+ configs and silently skips 1.0 and 0.3 configs', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const beforePushSend = vi.fn();
+    const onPushSent = vi.fn();
+
+    await store.save(
+      'task-msg-update',
+      new ServerCallContext({ requestedVersion: ProtocolVersion.V0_3 }),
+      makeConfig(`${baseUrl}/notify?v=0.3`, {
+        id: 'cfg-03',
+        protocolVersion: ProtocolVersion.V0_3,
+      })
+    );
+    await store.save(
+      'task-msg-update',
+      new ServerCallContext({ requestedVersion: ProtocolVersion.V1_0 }),
+      makeConfig(`${baseUrl}/notify?v=1.0`, {
+        id: 'cfg-10',
+        protocolVersion: ProtocolVersion.V1_0,
+      })
+    );
+    await store.save(
+      'task-msg-update',
+      new ServerCallContext({ requestedVersion: ProtocolVersion.V1_1 }),
+      makeConfig(`${baseUrl}/notify?v=1.1`, {
+        id: 'cfg-11',
+        protocolVersion: ProtocolVersion.V1_1,
+      })
+    );
+
+    const sender = createLegacyAwarePushNotificationSender(store, {
+      plugins: [{ name: 'push-gate', beforePushSend, onPushSent }],
+    });
+    const messageUpdateEvent = makeMessageUpdate('task-msg-update');
+
+    await sender.send(
+      messageUpdateEvent,
+      new ServerCallContext({ requestedVersion: ProtocolVersion.V1_1 })
+    );
+
+    expect(received).toHaveLength(1);
+    expect(received[0].url).toBe('/notify?v=1.1');
+    expect(received[0].headers['content-type']).toBe(A2A_CONTENT_TYPE);
+    expect(received[0].body).toEqual(StreamResponse.toJSON(messageUpdateEvent));
+    expect(beforePushSend).toHaveBeenCalledTimes(1);
+    expect(onPushSent).toHaveBeenCalledTimes(1);
+    expect(beforePushSend.mock.calls[0][0].url).toBe(`${baseUrl}/notify?v=1.1`);
+    expect(errorSpy).not.toHaveBeenCalled();
   });
 });
 

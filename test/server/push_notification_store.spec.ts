@@ -2,7 +2,11 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import { InMemoryPushNotificationStore } from '../../src/server/push_notification/push_notification_store.js';
 import { ServerCallContext } from '../../src/server/context.js';
 import { TaskPushNotificationConfig } from '../../src/types/pb/a2a.js';
-import { A2A_LEGACY_PROTOCOL_VERSION, A2A_PROTOCOL_VERSION } from '../../src/constants.js';
+import {
+  A2A_LEGACY_PROTOCOL_VERSION,
+  A2A_PROTOCOL_VERSION,
+  ProtocolVersion,
+} from '../../src/constants.js';
 
 function makeConfig(
   overrides: Partial<TaskPushNotificationConfig> = {}
@@ -18,14 +22,14 @@ function makeConfig(
   };
 }
 
-describe('InMemoryPushNotificationStore.load() (canonical, version-agnostic read)', () => {
+describe('InMemoryPushNotificationStore.load() (persisted protocolVersion read)', () => {
   let store: InMemoryPushNotificationStore;
 
   beforeEach(() => {
     store = new InMemoryPushNotificationStore();
   });
 
-  it('returns the stored configs without wire-version wrappers', async () => {
+  it('returns the stored configs with resolved protocolVersion and without metadata wrappers', async () => {
     const context = new ServerCallContext({ requestedVersion: A2A_PROTOCOL_VERSION });
     const config = makeConfig({ id: 'cfg-1', url: 'http://example.test/wh1' });
 
@@ -127,6 +131,44 @@ describe('InMemoryPushNotificationStore.load() (canonical, version-agnostic read
     second[0].url = 'http://evil/';
     const third = await store.load('task-iso', context);
     expect(third[0].url).toBe('http://orig/');
+  });
+
+  it('defaults and normalizes protocolVersion on save() with 1.0 fallback when context version is empty', async () => {
+    const patchContext = new ServerCallContext({ requestedVersion: '1.1.0' });
+    const patchConfig = makeConfig({ id: 'cfg-patch' });
+    await store.save('task-version', patchContext, patchConfig);
+
+    expect(patchConfig.protocolVersion).toBe(ProtocolVersion.V1_1);
+    const loaded = await store.load('task-version', patchContext);
+    expect(loaded[0].protocolVersion).toBe(ProtocolVersion.V1_1);
+
+    // new ServerCallContext() defaults empty requestedVersion to '0.3'; stub an empty context to verify the '1.0' fallback.
+    const emptyVersionContext = { requestedVersion: '' } as unknown as ServerCallContext;
+    const emptyConfig = makeConfig({ id: 'cfg-empty-version' });
+    await store.save('task-empty-version', emptyVersionContext, emptyConfig);
+
+    expect(emptyConfig.protocolVersion).toBe(ProtocolVersion.V1_0);
+    expect((await store.load('task-empty-version', emptyVersionContext))[0].protocolVersion).toBe(
+      ProtocolVersion.V1_0
+    );
+    expect(
+      (await store.loadWithMetadata('task-empty-version', emptyVersionContext))[0].wireVersion
+    ).toBe(ProtocolVersion.V1_0);
+  });
+
+  it('honors explicit config.protocolVersion over context.requestedVersion in load() and loadWithMetadata()', async () => {
+    const context = new ServerCallContext({ requestedVersion: ProtocolVersion.V1_1 });
+    const config = makeConfig({ id: 'cfg-explicit', protocolVersion: '1.0.2' });
+
+    await store.save('task-explicit', context, config);
+
+    expect(config.protocolVersion).toBe(ProtocolVersion.V1_0);
+    expect((await store.load('task-explicit', context))[0].protocolVersion).toBe(
+      ProtocolVersion.V1_0
+    );
+    const [metadataEntry] = await store.loadWithMetadata('task-explicit', context);
+    expect(metadataEntry.config.protocolVersion).toBe(ProtocolVersion.V1_0);
+    expect(metadataEntry.wireVersion).toBe(ProtocolVersion.V1_0);
   });
 });
 

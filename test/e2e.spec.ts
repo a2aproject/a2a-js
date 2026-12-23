@@ -533,6 +533,88 @@ describe('Client E2E tests', () => {
 
           expect((await listConfigs()).configs.map((c) => c.id)).to.deep.equal([survivor.id]);
         });
+
+        it('round-trips explicit and defaulted protocolVersion across JSON-RPC, REST, and gRPC', async () => {
+          agentCard.supportedInterfaces![0].protocolVersion = '1.1';
+          const v11Client = await clientFactory.createFromAgentCard(agentCard);
+
+          const explicitCreated = await v11Client.createTaskPushNotificationConfig({
+            ...config('cfg-explicit-11'),
+            protocolVersion: '1.1',
+          });
+          expect(explicitCreated.protocolVersion).to.equal('1.1');
+          expect(
+            (
+              await v11Client.getTaskPushNotificationConfig({
+                tenant: '',
+                taskId,
+                id: 'cfg-explicit-11',
+              })
+            ).protocolVersion
+          ).to.equal('1.1');
+
+          // Client negotiates A2A-Version: 1.0 while A2A_PROTOCOL_VERSION === '1.0', so omitted defaults to '1.0'.
+          const defaultedCreated = await v11Client.createTaskPushNotificationConfig(
+            config('cfg-defaulted-10')
+          );
+          expect(defaultedCreated.protocolVersion).to.equal('1.0');
+          expect(
+            (
+              await v11Client.getTaskPushNotificationConfig({
+                tenant: '',
+                taskId,
+                id: 'cfg-defaulted-10',
+              })
+            ).protocolVersion
+          ).to.equal('1.0');
+
+          const sendWithInlineConfig = async (inlineConfig: TaskPushNotificationConfig) => {
+            agentExecutor.execute = async (requestContext, eventBus) => {
+              eventBus.publish(
+                AgentEvent.task({
+                  id: requestContext.taskId,
+                  contextId: requestContext.contextId,
+                  status: {
+                    state: TaskState.TASK_STATE_COMPLETED,
+                    message: undefined,
+                    timestamp: undefined,
+                  },
+                  artifacts: [],
+                  history: [],
+                  metadata: {},
+                })
+              );
+            };
+            const sentTask = (await v11Client.sendMessage({
+              tenant: '',
+              message: createTestMessage(`msg-${inlineConfig.id}`, 'inline push'),
+              configuration: {
+                returnImmediately: true,
+                acceptedOutputModes: [],
+                taskPushNotificationConfig: inlineConfig,
+              },
+              metadata: {},
+            })) as Task;
+            return v11Client.getTaskPushNotificationConfig({
+              tenant: '',
+              taskId: sentTask.id,
+              id: inlineConfig.id,
+            });
+          };
+
+          const inlineExplicit = await sendWithInlineConfig({
+            ...config('cfg-inline-explicit'),
+            taskId: '',
+            protocolVersion: '1.1',
+          });
+          expect(inlineExplicit.protocolVersion).to.equal('1.1');
+
+          const inlineDefaulted = await sendWithInlineConfig({
+            ...config('cfg-inline-defaulted'),
+            taskId: '',
+          });
+          expect(inlineDefaulted.protocolVersion).to.equal('1.0');
+        });
       });
 
       describe('error round-trip', () => {

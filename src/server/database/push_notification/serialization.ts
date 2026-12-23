@@ -1,5 +1,6 @@
 import { A2A_LEGACY_PROTOCOL_VERSION } from '../../../constants.js';
 import { TaskPushNotificationConfig } from '../../../types/index.js';
+import { isValidVersion, majorMinor } from '../../../version_utils.js';
 import type { StoredPushNotificationConfig } from '../../push_notification/push_notification_store.js';
 import { requireKey } from '../../utils.js';
 import type { PushNotificationConfigRow } from './schema.js';
@@ -33,12 +34,16 @@ export function toPushNotificationConfigRow(
     delete payload[field];
   }
 
+  const wireVersion = stored.config.protocolVersion
+    ? majorMinor(stored.config.protocolVersion)
+    : stored.wireVersion;
+
   return {
     tenant: scope.tenant,
     owner: scope.owner,
     task_id: scope.taskId,
     config_id: stored.config.id,
-    config_data: JSON.stringify({ ...payload, wireVersion: stored.wireVersion }),
+    config_data: JSON.stringify({ ...payload, wireVersion }),
     protocol_version: PAYLOAD_FORMAT,
   };
 }
@@ -54,14 +59,34 @@ export function fromPushNotificationConfigRow(
     throw new Error(`push notification config "${row.config_id}" is not readable`, { cause });
   }
 
+  const config = TaskPushNotificationConfig.fromJSON({
+    ...payload,
+    tenant: row.tenant,
+    id: row.config_id,
+    taskId: row.task_id,
+  });
+
+  // Drop corrupted/unparseable protocolVersion values so DB reads never crash and can fall back to wireVersion.
+  if (config.protocolVersion !== undefined) {
+    if (isValidVersion(config.protocolVersion)) {
+      config.protocolVersion = majorMinor(config.protocolVersion);
+    } else {
+      delete config.protocolVersion;
+    }
+  }
+
+  if (
+    config.protocolVersion === undefined &&
+    typeof payload.wireVersion === 'string' &&
+    isValidVersion(payload.wireVersion)
+  ) {
+    config.protocolVersion = majorMinor(payload.wireVersion);
+  }
+
   return {
-    // fromJSON reads its own fields and ignores wireVersion.
-    config: TaskPushNotificationConfig.fromJSON({
-      ...payload,
-      tenant: row.tenant,
-      id: row.config_id,
-      taskId: row.task_id,
-    }),
-    wireVersion: String(payload.wireVersion || A2A_LEGACY_PROTOCOL_VERSION),
+    config,
+    wireVersion: String(
+      config.protocolVersion || payload.wireVersion || A2A_LEGACY_PROTOCOL_VERSION
+    ),
   };
 }

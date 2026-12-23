@@ -1,20 +1,32 @@
 import { TaskPushNotificationConfig } from '../../index.js';
-import { A2A_LEGACY_PROTOCOL_VERSION } from '../../constants.js';
+import { ProtocolVersion } from '../../constants.js';
+import { majorMinor } from '../../version_utils.js';
 import { ServerCallContext } from '../context.js';
 import { OwnerResolver, resolveUserScope } from '../owner_resolver.js';
 import { ScopedStore } from '../utils.js';
 
 /**
- * A push-notification config bundled with the A2A wire version it was
- * originally registered over, returned by the optional
- * {@link PushNotificationStore.loadWithMetadata}. The
- * {@link DefaultPushNotificationSender} uses this to route to the
- * correct serializer per dispatch.
+ * Resolves and normalizes a push-notification config's delivery version to
+ * `Major.Minor`, falling back to the creating request's version and then `'1.0'`.
+ */
+export function resolvePushProtocolVersion(
+  configVersion?: string,
+  requestedVersion?: string
+): string {
+  return majorMinor(configVersion || requestedVersion || ProtocolVersion.V1_0);
+}
+
+/**
+ * A push-notification config bundled with its A2A wire version, returned by
+ * the optional {@link PushNotificationStore.loadWithMetadata}. Retained for
+ * legacy stores that do not populate `config.protocolVersion`;
+ * {@link DefaultPushNotificationSender} prefers `config.protocolVersion` and
+ * falls back to `wireVersion`.
  */
 export interface StoredPushNotificationConfig {
-  /** The push-notification config as supplied by the client. */
+  /** The push-notification config with `protocolVersion` resolved on save. */
   config: TaskPushNotificationConfig;
-  /** The A2A wire version the config was registered over. */
+  /** The A2A wire version for notification delivery. */
   wireVersion: string;
 }
 
@@ -40,13 +52,13 @@ export interface PushNotificationStore {
   load(taskId: string, context: ServerCallContext): Promise<TaskPushNotificationConfig[]>;
 
   /**
-   * Optional: loads stored configs alongside the wire version each was
-   * registered over. Implementations that don't capture this can omit
-   * the method; the sender falls back to {@link load} and treats every
-   * entry as the wire version of the *triggering* request (defaulting to
-   * `'0.3'` when absent). Custom stores in v1.0 deployments with v0.3
-   * compat enabled SHOULD implement this so each webhook keeps receiving
-   * the body shape that matches its registration.
+   * Optional: loads stored configs alongside wire-version metadata.
+   * Implementations that persist `TaskPushNotificationConfig.protocolVersion`
+   * directly in `config` can omit this method; when absent, the sender reads
+   * `config.protocolVersion` from {@link load} and defaults unset entries to
+   * `'0.3'` on legacy/empty triggers or `'1.0'` on v1.x triggers. Legacy custom
+   * stores that do not persist `config.protocolVersion` SHOULD implement this
+   * so `'0.3'` webhooks keep receiving the v0.3 body shape across v1.x triggers.
    */
   loadWithMetadata?(
     taskId: string,
@@ -58,9 +70,10 @@ export interface PushNotificationStore {
 
 /**
  * In-memory push notification config store backed by a triple-nested Map
- * (tenant -> owner -> taskId -> configs[]). Each entry persists the wire
- * version it was registered over so the sender can serialize back to the
- * same wire format via {@link loadWithMetadata}.
+ * (tenant -> owner -> taskId -> configs[]). Each entry resolves and persists
+ * `TaskPushNotificationConfig.protocolVersion` (alongside matching
+ * `wireVersion` metadata) so read APIs and the push sender honor the
+ * webhook's configured A2A protocol version.
  */
 export class InMemoryPushNotificationStore implements PushNotificationStore {
   private readonly _scopedStore: ScopedStore<StoredPushNotificationConfig[]>;
@@ -83,9 +96,12 @@ export class InMemoryPushNotificationStore implements PushNotificationStore {
       pushNotificationConfig.id = crypto.randomUUID();
     }
 
-    // Fallback is defensive — ServerCallContext.requestedVersion always
-    // populates a value when constructed via the normal transport path.
-    const wireVersion = context.requestedVersion || A2A_LEGACY_PROTOCOL_VERSION;
+    // Default and normalize in place so callers observe the persisted version.
+    const protocolVersion = resolvePushProtocolVersion(
+      pushNotificationConfig.protocolVersion,
+      context.requestedVersion
+    );
+    pushNotificationConfig.protocolVersion = protocolVersion;
 
     const existingIndex = entries.findIndex(
       (entry) => entry.config.id === pushNotificationConfig.id
@@ -97,14 +113,14 @@ export class InMemoryPushNotificationStore implements PushNotificationStore {
     // Store a deep copy so caller-side mutation can't drift our state.
     // The in-place id write above is kept so callers still observe a
     // generated UUID on the object they passed.
-    entries.push({ config: structuredClone(pushNotificationConfig), wireVersion });
+    entries.push({ config: structuredClone(pushNotificationConfig), wireVersion: protocolVersion });
     bucket.set(taskId, entries);
   }
 
   async load(taskId: string, context: ServerCallContext): Promise<TaskPushNotificationConfig[]> {
     const entries = this._scopedStore.getBucket(context)?.get(taskId);
     // Deep-clone so caller-side mutation can't reach into the store.
-    return entries ? entries.map((e) => structuredClone(e.config)) : [];
+    return entries ? entries.map((entry) => structuredClone(entry.config)) : [];
   }
 
   async loadWithMetadata(
@@ -112,7 +128,7 @@ export class InMemoryPushNotificationStore implements PushNotificationStore {
     context: ServerCallContext
   ): Promise<StoredPushNotificationConfig[]> {
     const entries = this._scopedStore.getBucket(context)?.get(taskId);
-    return entries ? entries.map((e) => structuredClone(e)) : [];
+    return entries ? entries.map((entry) => structuredClone(entry)) : [];
   }
 
   async delete(taskId: string, context: ServerCallContext, configId?: string): Promise<void> {

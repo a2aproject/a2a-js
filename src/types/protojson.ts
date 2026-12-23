@@ -1089,7 +1089,11 @@ export const TaskPushNotificationConfig: MessageFns<TaskPushNotificationConfig> 
       authentication: isSet(object.authentication)
         ? AuthenticationInfo.fromJSON(object.authentication)
         : undefined,
-      ...optional('protocolVersion', object.protocolVersion ?? object.protocol_version, String),
+      ...optional(
+        'protocolVersion',
+        object.protocolVersion ?? object.protocol_version,
+        strictStringFromJSON
+      ),
     };
   },
 
@@ -2386,6 +2390,14 @@ function strictNumberFromJSON(value: unknown): number {
     return globalThis.Number(value);
   }
   return Number.NaN;
+}
+
+/**
+ * Reads a string JSON field without coercing numbers, booleans, or objects.
+ * Non-string values return a sentinel so handler validation rejects them without throwing here.
+ */
+function strictStringFromJSON(value: unknown): string {
+  return typeof value === 'string' ? value : '\0invalid';
 }
 
 /** ProtoJSON reads `int64` from either a decimal string or a number. */

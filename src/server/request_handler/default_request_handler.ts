@@ -50,11 +50,14 @@ import { A2ARequestHandler } from './a2a_request_handler.js';
 import {
   InMemoryPushNotificationStore,
   PushNotificationStore,
+  resolvePushProtocolVersion,
 } from '../push_notification/push_notification_store.js';
 import { PushNotificationSender } from '../push_notification/push_notification_sender.js';
 import { DefaultPushNotificationSender } from '../push_notification/default_push_notification_sender.js';
 import { ServerCallContext } from '../context.js';
-import { DEFAULT_PAGE_SIZE } from '../../constants.js';
+import { DEFAULT_PAGE_SIZE, ProtocolVersion } from '../../constants.js';
+import { isValidVersion } from '../../version_utils.js';
+import { validateVersion } from '../version.js';
 import {
   isStreamStopEvent,
   applyHistoryLengthSemantics,
@@ -226,10 +229,9 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     }
     this._requireStorableId(incomingMessage.contextId, 'message.contextId');
     if (this.agentCard.capabilities?.pushNotifications) {
-      this._requireStorableId(
-        request.configuration?.taskPushNotificationConfig?.id,
-        'taskPushNotificationConfig.id'
-      );
+      const inlinePushConfig = request.configuration?.taskPushNotificationConfig;
+      this._requireStorableId(inlinePushConfig?.id, 'taskPushNotificationConfig.id');
+      this._validatePushProtocolVersion(inlinePushConfig?.protocolVersion);
     }
     let task: Task | undefined;
     let referenceTasks: Task[] | undefined;
@@ -819,6 +821,10 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     ) {
       const pushConfig = structuredClone(params.configuration.taskPushNotificationConfig);
       pushConfig.taskId = taskId;
+      pushConfig.protocolVersion = resolvePushProtocolVersion(
+        pushConfig.protocolVersion,
+        context.requestedVersion
+      );
       await this.pushNotificationStore?.save(taskId, context, pushConfig);
     }
 
@@ -926,6 +932,10 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     ) {
       const pushConfig = structuredClone(params.configuration.taskPushNotificationConfig);
       pushConfig.taskId = taskId;
+      pushConfig.protocolVersion = resolvePushProtocolVersion(
+        pushConfig.protocolVersion,
+        context.requestedVersion
+      );
       await this.pushNotificationStore?.save(taskId, context, pushConfig);
     }
 
@@ -1209,13 +1219,19 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     const taskId = params.taskId;
     this._requireValidTaskId(taskId);
     this._requireStorableId(params.id, 'id');
+    this._validatePushProtocolVersion(params.protocolVersion);
     const task = await this.taskStore.load(taskId, context);
     if (!task) {
       throw new TaskNotFoundError(`Task not found: ${taskId}`);
     }
 
-    await this.pushNotificationStore?.save(taskId, context, params);
-    return structuredClone(params);
+    const configToSave = structuredClone(params);
+    configToSave.protocolVersion = resolvePushProtocolVersion(
+      configToSave.protocolVersion,
+      context.requestedVersion
+    );
+    await this.pushNotificationStore?.save(taskId, context, configToSave);
+    return structuredClone(configToSave);
   }
 
   async getTaskPushNotificationConfig(
@@ -1232,7 +1248,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
       throw new TaskNotFoundError(`Task not found: ${taskId}`);
     }
 
-    const configs = (await this.pushNotificationStore?.load(taskId, context)) || [];
+    const configs = await this._loadPushNotificationConfigs(taskId, context);
     if (configs.length === 0) {
       // Semantic TaskNotFoundError (rather than a bare A2AError) so REST
       // maps this to 404 and JSON-RPC to -32001, matching Python's
@@ -1240,7 +1256,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
       throw new TaskNotFoundError(`Push notification config not found for task ${taskId}.`);
     }
 
-    const config = configs.find((c) => c.id === params.id);
+    const config = configs.find((candidate) => candidate.id === params.id);
 
     if (!config) {
       throw new TaskNotFoundError(
@@ -1265,7 +1281,7 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     }
 
     return {
-      configs: (await this.pushNotificationStore?.load(taskId, context)) || [],
+      configs: await this._loadPushNotificationConfigs(taskId, context),
       nextPageToken: '',
     };
   }
@@ -1602,6 +1618,29 @@ export class DefaultRequestHandler implements A2ARequestHandler {
         `${field} must be at most ${MAX_CLIENT_ID_LENGTH} characters, got ${id.length}`
       );
     }
+  }
+
+  private _validatePushProtocolVersion(protocolVersion: unknown): void {
+    if (protocolVersion === undefined || protocolVersion === '') {
+      return;
+    }
+    if (typeof protocolVersion !== 'string' || !isValidVersion(protocolVersion)) {
+      throw new RequestMalformedError(
+        'taskPushNotificationConfig.protocolVersion must be a valid version string.'
+      );
+    }
+    validateVersion(protocolVersion, this.agentCard);
+  }
+
+  private async _loadPushNotificationConfigs(
+    taskId: string,
+    context: ServerCallContext
+  ): Promise<TaskPushNotificationConfig[]> {
+    const configs = (await this.pushNotificationStore?.load(taskId, context)) || [];
+    // Surface `'1.0'` for unversioned custom-store records without mutating store-owned objects.
+    return configs.map((config) =>
+      config.protocolVersion ? config : { ...config, protocolVersion: ProtocolVersion.V1_0 }
+    );
   }
 
   private _validateTimelineLength(timelineLength: number | undefined): void {

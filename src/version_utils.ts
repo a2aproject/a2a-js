@@ -36,6 +36,11 @@ export function majorMinor(version: string): string {
   return parsed ? `${parsed.major}.${parsed.minor}` : version;
 }
 
+/** Returns `true` when `version` is a valid `Major[.Minor[.Patch...]]` version string. */
+export function isValidVersion(version: string): boolean {
+  return typeof version === 'string' && parseVersion(version) !== undefined;
+}
+
 function compareVersions(left: NumericVersion, right: NumericVersion): number {
   if (left.major !== right.major) return left.major - right.major;
   return left.minor - right.minor;
