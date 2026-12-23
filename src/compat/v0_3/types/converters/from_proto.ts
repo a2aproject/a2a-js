@@ -37,12 +37,21 @@ import {
 import * as types from '../types.js';
 import { extractTaskId, extractTaskAndPushNotificationConfigId } from './id_decoding.js';
 
+/**
+ * v0.3 proto `history_length` is a plain int32, so an unset field reads as 0,
+ * which v0.3 defines as "no limit". The internal type spells that as absent;
+ * passing 0 through would make the v1.0 handler drop the whole history.
+ */
+function historyLengthFromProto(historyLength: number): number | undefined {
+  return historyLength > 0 ? historyLength : undefined;
+}
+
 /** Converts proto types to internal types. */
 export class FromProto {
   static taskQueryParams(request: GetTaskRequest): types.TaskQueryParams {
     return {
       id: extractTaskId(request.name),
-      historyLength: request.historyLength,
+      historyLength: historyLengthFromProto(request.historyLength),
     };
   }
 
@@ -135,6 +144,7 @@ export class FromProto {
       blocking: configuration.blocking,
       acceptedOutputModes: configuration.acceptedOutputModes,
       pushNotificationConfig: FromProto.pushNotificationConfig(configuration.pushNotification),
+      historyLength: historyLengthFromProto(configuration.historyLength),
     };
   }
 
