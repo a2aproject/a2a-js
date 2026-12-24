@@ -14,6 +14,7 @@ on:
       - '!src/samples/**'
       - 'tsup.config.ts'
       - 'scripts/package_smoke_test.sh'
+      - 'scripts/test-package-install.mjs'
       - 'package.json'
       - 'package-lock.json'
       - 'tsconfig*.json'
@@ -41,5 +42,8 @@ jobs:
           node-version: ${{ matrix.node-version }}
           registry-url: 'https://registry.npmjs.org'
       - run: npm run test:package
+        env:
+          KYSELY_VERSION: ${{ matrix.kysely }}
+      - run: npm run test:package-imports
         env:
           KYSELY_VERSION: ${{ matrix.kysely }}
