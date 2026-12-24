@@ -95,6 +95,26 @@ describe('ResultManager.processEvent("task")', () => {
     expect(saved!.history![0].messageId).toBe('user-1');
   });
 
+  it.each([false, true])(
+    'keeps a snapshot reply in history exactly once (already included: %s)',
+    async (included) => {
+      const rm = new ResultManager(store, context);
+      const question = createMessage(crypto.randomUUID(), 'Which Node.js version are you running?');
+      const reply = createMessage(crypto.randomUUID(), process.version, Role.ROLE_AGENT);
+      rm.setContext(question);
+      const task = createTask(crypto.randomUUID(), crypto.randomUUID(), {
+        status: { state: TaskState.TASK_STATE_COMPLETED, message: reply, timestamp: undefined },
+        history: included ? [question, reply] : [],
+      });
+
+      await rm.processEvent(AgentEvent.task(task));
+
+      const saved = await store.load(task.id, context);
+      expect(saved?.history).toEqual([question, reply]);
+      expect(saved?.timeline?.map(({ entry }) => entry?.$case)).toEqual(['message', 'status']);
+    }
+  );
+
   it('preserves persisted history when the incoming Task event has empty history', async () => {
     // Turn 1: prime the store with a task that already has a multi-message
     // history (the user message and the agent's INPUT_REQUIRED response).
