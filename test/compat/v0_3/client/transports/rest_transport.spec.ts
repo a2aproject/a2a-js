@@ -617,6 +617,43 @@ describe('LegacyRestTransport', () => {
       expect(body.message.role).toBe('ROLE_USER');
     });
 
+    it('keeps append and lastChunk on streamed artifact chunks', async () => {
+      mockFetch.mockResolvedValue(
+        makeSseResponse([
+          {
+            artifactUpdate: {
+              taskId: 't-1',
+              contextId: 'ctx-1',
+              artifact: { artifactId: 'a-1', parts: [{ text: 'first' }] },
+              append: false,
+              lastChunk: false,
+            },
+          },
+          {
+            artifactUpdate: {
+              taskId: 't-1',
+              contextId: 'ctx-1',
+              artifact: { artifactId: 'a-1', parts: [{ text: 'second' }] },
+              append: true,
+              lastChunk: true,
+            },
+          },
+        ])
+      );
+
+      const chunks = [];
+      for await (const event of transport.sendMessageStream(sendMessageRequest())) {
+        if (event.payload?.$case === 'artifactUpdate') {
+          chunks.push(event.payload.value);
+        }
+      }
+
+      expect(chunks.map((c) => [c.append, c.lastChunk])).toEqual([
+        [false, false],
+        [true, true],
+      ]);
+    });
+
     it('resubscribeTask GETs /v1/tasks/:id:subscribe with no body', async () => {
       // The v0.3 proto's `google.api.http` annotation for `SubscribeToTask`
       // maps to `get: "/v1/tasks/{id}:subscribe"` (no request body), and
