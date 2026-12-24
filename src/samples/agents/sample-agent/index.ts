@@ -11,13 +11,15 @@ import { SampleAgentExecutor } from './agent_executor.js';
 
 // --- Server Setup ---
 
+const PORT = process.env.PORT || 41241;
+
 const sampleAgentCard: AgentCard = {
   name: 'Sample Agent',
   description:
     'A sample agent to test the stream functionality and simulate the flow of tasks statuses.',
   supportedInterfaces: [
     {
-      url: 'http://localhost:41241/',
+      url: `http://localhost:${PORT}/`,
       protocolBinding: 'JSONRPC',
       tenant: '',
       protocolVersion: A2A_PROTOCOL_VERSION,
@@ -71,7 +73,6 @@ async function main() {
   app.use(jsonRpcHandler({ requestHandler, userBuilder: UserBuilder.noAuthentication }));
 
   // 5. Start the server
-  const PORT = process.env.PORT || 41241;
   app.listen(PORT, (err) => {
     if (err) {
       throw err;

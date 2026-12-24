@@ -306,12 +306,14 @@ class MovieAgentExecutor implements AgentExecutor {
 
 // --- Server Setup ---
 
+const PORT = process.env.PORT || 41241;
+
 const movieAgentCard: AgentCard = {
   name: 'Movie Agent',
   description: 'An agent that can answer questions about movies and actors using TMDB.',
   supportedInterfaces: [
     {
-      url: 'http://localhost:41241/',
+      url: `http://localhost:${PORT}/`,
       protocolBinding: 'JSONRPC',
       tenant: '',
       protocolVersion: A2A_PROTOCOL_VERSION,
@@ -372,7 +374,6 @@ async function main() {
   app.use(jsonRpcHandler({ requestHandler, userBuilder: UserBuilder.noAuthentication }));
 
   // 5. Start the server
-  const PORT = process.env.PORT || 41241;
   app.listen(PORT, (err) => {
     if (err) {
       throw err;
