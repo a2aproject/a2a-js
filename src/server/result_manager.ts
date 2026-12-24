@@ -99,6 +99,13 @@ function sameStatus(left: TaskStatus | undefined, right: TaskStatus | undefined)
   return JSON.stringify(TaskStatus.toJSON(left)) === JSON.stringify(TaskStatus.toJSON(right));
 }
 
+function appendStatusMessage(task: Task): void {
+  const message = task.status?.message;
+  if (message && !task.history?.some((item) => item.messageId === message.messageId)) {
+    task.history = [...(task.history ?? []), structuredClone(message)];
+  }
+}
+
 function stableStringify(value: unknown): string {
   return JSON.stringify(value, (_key, entryValue: unknown) => {
     if (entryValue && typeof entryValue === 'object' && !Array.isArray(entryValue)) {
@@ -378,6 +385,7 @@ export class ResultManager {
       ? !sameStatus(status, persisted.status)
       : !userMessageAdded || !isBareSubmitted;
     if (status && shouldRecordStatus) {
+      appendStatusMessage(mergedTask);
       const generation = advanceGeneration(mergedTask);
       timeline.push({
         entry: { $case: 'status', value: structuredClone(status) },
@@ -470,13 +478,8 @@ export class ResultManager {
       };
     }
 
-    const update = updateEvent.status?.message;
-    if (update) {
-      if (!task.history?.find((msg) => msg.messageId === update.messageId)) {
-        task.history = [...(task.history || []), structuredClone(update)];
-      }
-    }
     if (task.status) {
+      appendStatusMessage(task);
       task.timeline = [
         ...(task.timeline ?? []),
         { entry: { $case: 'status', value: structuredClone(task.status) }, generation },
