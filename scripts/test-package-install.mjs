@@ -12,12 +12,10 @@ const packageName = packageJson.name;
 const entrypoints = Object.keys(packageJson.exports).map((exportPath) =>
   exportPath === '.' ? packageName : `${packageName}${exportPath.slice(1)}`
 );
-const peerOverrides = {
-  kysely: process.env.KYSELY_VERSION,
-  'better-sqlite3': process.env.BETTER_SQLITE3_VERSION,
-};
 const peerDependencies = Object.keys(packageJson.peerDependencies ?? {}).map((name) => {
-  const version = peerOverrides[name] || packageLock.packages[`node_modules/${name}`].version;
+  const version =
+    (name === 'kysely' && process.env.KYSELY_VERSION) ||
+    packageLock.packages[`node_modules/${name}`].version;
   return `${name}@${version}`;
 });
 
@@ -54,7 +52,11 @@ async function setupConsumer(tempRoot, name, consumerPackage, probeName, probeCo
   await mkdir(consumerDir, { recursive: true });
   await writeJson(path.join(consumerDir, 'package.json'), consumerPackage);
   await writeFile(path.join(consumerDir, probeName), probeContents);
-  runNpm(['install', '--silent', '--no-audit', '--no-fund', ...deps], consumerDir);
+  // No entrypoint loads better-sqlite3, so skip the scripts that would compile it on Node 20.
+  runNpm(
+    ['install', '--silent', '--no-audit', '--no-fund', '--ignore-scripts', ...deps],
+    consumerDir
+  );
   return consumerDir;
 }
 
@@ -137,7 +139,10 @@ try {
     },
     include: ['probe.ts'],
   });
-  runNpm(['exec', '--', 'tsc', '--project', 'tsconfig.json'], tsDir);
+  const tsc = ['exec', '--', 'tsc', '--project', 'tsconfig.json'];
+  runNpm(tsc, tsDir);
+  // Older resolution ignores `exports` and finds the types through `typesVersions` (#287).
+  runNpm([...tsc, '--module', 'commonjs', '--moduleResolution', 'node'], tsDir);
 
   console.log(
     `Packed package install/import checks passed for ${entrypoints.length} entrypoints in ESM, CJS, and TypeScript consumers.`
