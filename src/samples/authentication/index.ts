@@ -1,24 +1,26 @@
 import express from 'express';
-import { A2A_PROTOCOL_VERSION, AgentCard } from '../../index.js';
+import { A2A_PROTOCOL_VERSION, AgentCard, AGENT_CARD_PATH } from '../../index.js';
 import {
   InMemoryTaskStore,
   TaskStore,
   AgentExecutor,
   DefaultRequestHandler,
 } from '../../server/index.js';
-import { jsonRpcHandler } from '../../server/express/index.js';
+import { agentCardHandler, jsonRpcHandler } from '../../server/express/index.js';
 import { AuthenticationAgentExecutor } from './agent_executor.js';
 import { userBuilder } from './user_builder.js';
 import { authenticationHandler } from './authentication_middleware.js';
 
 // --- Server Setup ---
 
+const PORT = process.env.PORT || 41241;
+
 const authenticationAgentCard: AgentCard = {
   name: 'Sample Authentication Agent',
   description: 'A sample agent to test the authentication functionality',
   supportedInterfaces: [
     {
-      url: 'http://localhost:41241/',
+      url: `http://localhost:${PORT}/`,
       protocolBinding: 'JSONRPC',
       tenant: '',
       protocolVersion: A2A_PROTOCOL_VERSION,
@@ -82,6 +84,7 @@ async function main() {
 
   // 4. Create and setup express app, with authentication middleware and user builder.
   const app = express();
+  app.use(`/${AGENT_CARD_PATH}`, agentCardHandler({ agentCardProvider: requestHandler }));
   app.use(authenticationHandler);
   app.use(
     jsonRpcHandler({
@@ -91,7 +94,6 @@ async function main() {
   );
 
   // 5. Start the server
-  const PORT = process.env.PORT || 41241;
   app.listen(PORT, (err: unknown) => {
     if (err) {
       throw err;
@@ -99,9 +101,7 @@ async function main() {
     console.log(
       `[AuthenticationAgent] Server using new framework started on http://localhost:${PORT}`
     );
-    console.log(
-      `[AuthenticationAgent] Agent Card: http://localhost:${PORT}/.well-known/agent-card.json`
-    );
+    console.log(`[AuthenticationAgent] Agent Card: http://localhost:${PORT}/${AGENT_CARD_PATH}`);
     console.log('[AuthenticationAgent] Press Ctrl+C to stop the server');
   });
 }
