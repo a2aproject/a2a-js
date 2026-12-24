@@ -1191,6 +1191,46 @@ export const SecurityRequirement_SchemesEntry: MessageFns<SecurityRequirement_Sc
 
 export const SecurityScheme: MessageFns<SecurityScheme> = {
   fromJSON(object: JsonInput): SecurityScheme {
+    if (isObject(object) && isObject(object.scheme) && typeof object.scheme.$case === 'string') {
+      const val = isObject(object.scheme.value) ? object.scheme.value : {};
+      switch (object.scheme.$case) {
+        case 'apiKeySecurityScheme':
+          return {
+            scheme: {
+              $case: 'apiKeySecurityScheme',
+              value: APIKeySecurityScheme.fromJSON(val),
+            },
+          };
+        case 'httpAuthSecurityScheme':
+          return {
+            scheme: {
+              $case: 'httpAuthSecurityScheme',
+              value: HTTPAuthSecurityScheme.fromJSON(val),
+            },
+          };
+        case 'oauth2SecurityScheme':
+          return {
+            scheme: {
+              $case: 'oauth2SecurityScheme',
+              value: OAuth2SecurityScheme.fromJSON(val),
+            },
+          };
+        case 'openIdConnectSecurityScheme':
+          return {
+            scheme: {
+              $case: 'openIdConnectSecurityScheme',
+              value: OpenIdConnectSecurityScheme.fromJSON(val),
+            },
+          };
+        case 'mtlsSecurityScheme':
+          return {
+            scheme: {
+              $case: 'mtlsSecurityScheme',
+              value: MutualTlsSecurityScheme.fromJSON(val),
+            },
+          };
+      }
+    }
     return {
       scheme: isSet(object.apiKeySecurityScheme)
         ? {
@@ -1387,6 +1427,46 @@ export const MutualTlsSecurityScheme: MessageFns<MutualTlsSecurityScheme> = {
 
 export const OAuthFlows: MessageFns<OAuthFlows> = {
   fromJSON(object: JsonInput): OAuthFlows {
+    if (isObject(object) && isObject(object.flow) && typeof object.flow.$case === 'string') {
+      const val = isObject(object.flow.value) ? object.flow.value : {};
+      switch (object.flow.$case) {
+        case 'authorizationCode':
+          return {
+            flow: {
+              $case: 'authorizationCode',
+              value: AuthorizationCodeOAuthFlow.fromJSON(val),
+            },
+          };
+        case 'clientCredentials':
+          return {
+            flow: {
+              $case: 'clientCredentials',
+              value: ClientCredentialsOAuthFlow.fromJSON(val),
+            },
+          };
+        case 'implicit':
+          return {
+            flow: {
+              $case: 'implicit',
+              value: ImplicitOAuthFlow.fromJSON(val),
+            },
+          };
+        case 'password':
+          return {
+            flow: {
+              $case: 'password',
+              value: PasswordOAuthFlow.fromJSON(val),
+            },
+          };
+        case 'deviceCode':
+          return {
+            flow: {
+              $case: 'deviceCode',
+              value: DeviceCodeOAuthFlow.fromJSON(val),
+            },
+          };
+      }
+    }
     return {
       flow: isSet(object.authorizationCode)
         ? {
