@@ -4,7 +4,7 @@
 version: v2
 inputs:
   - git_repo: https://github.com/a2aproject/A2A.git
-    ref: v1.0.0
+    ref: 97914c1b7f0b6ceff1e2a5e2b11894d72767c10d
     subdir: specification
   - module: buf.build/googleapis/googleapis
     paths:

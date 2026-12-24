@@ -10,12 +10,8 @@ import { JSONRPCResponse } from '../transports/jsonrpc/jsonrpc_transport_handler
 import { A2ARequestHandler } from '../request_handler/a2a_request_handler.js';
 import { JsonRpcTransportHandler } from '../transports/jsonrpc/jsonrpc_transport_handler.js';
 import { ServerCallContextBuilder, defaultServerCallContextBuilder } from '../context.js';
-import {
-  A2A_LEGACY_PROTOCOL_VERSION,
-  A2A_VERSION_HEADER,
-  HTTP_EXTENSION_HEADER,
-  JSON_CONTENT_TYPE,
-} from '../../constants.js';
+import { A2A_VERSION_HEADER, HTTP_EXTENSION_HEADER, JSON_CONTENT_TYPE } from '../../constants.js';
+import { isLegacyVersion } from '../../version_utils.js';
 import { UserBuilder, delegateAsyncIterator } from './common.js';
 import { SSE_HEADERS, formatSSEEvent, formatSSEErrorEvent } from '../../sse_utils.js';
 import { Extensions } from '../../extensions.js';
@@ -71,8 +67,7 @@ export function jsonRpcHandler(options: JsonRpcHandlerOptions): RequestHandler {
   router.post('/', async (req: Request, res: Response) => {
     const useLegacy =
       legacyJsonRpcTransportHandler !== undefined &&
-      (req.header(A2A_VERSION_HEADER) || A2A_LEGACY_PROTOCOL_VERSION) ===
-        A2A_LEGACY_PROTOCOL_VERSION;
+      isLegacyVersion(req.header(A2A_VERSION_HEADER));
     const mapToError = useLegacy
       ? LegacyJsonRpcTransportHandler.mapToLegacyJSONRPCError
       : JsonRpcTransportHandler.mapToJSONRPCError;
@@ -91,20 +86,24 @@ export function jsonRpcHandler(options: JsonRpcHandlerOptions): RequestHandler {
         user,
         headers: req.headers,
         requestedVersion,
+        protocolBinding: 'JSONRPC',
       });
+      context.setProtocolBindingIfAbsent('JSONRPC');
       const agentCard = await options.requestHandler.getAgentCard();
       validateVersion(context.requestedVersion, agentCard, 'JSONRPC');
       const transportHandler = useLegacy ? legacyJsonRpcTransportHandler : jsonRpcTransportHandler;
       const rpcResponseOrStream = await transportHandler.handle(req.body, context);
 
-      if (context.activatedExtensions) {
-        // Legacy path responds with the v0.3 `X-A2A-Extensions`
-        // spelling; v1.0 path responds with `A2A-Extensions`.
-        res.setHeader(
-          useLegacy ? LEGACY_HTTP_EXTENSION_HEADER : HTTP_EXTENSION_HEADER,
-          Array.from(context.activatedExtensions)
-        );
-      }
+      // Legacy path responds with the v0.3 `X-A2A-Extensions` spelling;
+      // v1.0 path responds with `A2A-Extensions`.
+      const setExtensionsHeader = (): void => {
+        if (context.activatedExtensions) {
+          res.setHeader(
+            useLegacy ? LEGACY_HTTP_EXTENSION_HEADER : HTTP_EXTENSION_HEADER,
+            Array.from(context.activatedExtensions)
+          );
+        }
+      };
       if (typeof (rpcResponseOrStream as AsyncGenerator)?.[Symbol.asyncIterator] === 'function') {
         const stream = rpcResponseOrStream as AsyncGenerator<JSONRPCResponse, void, undefined>;
 
@@ -115,6 +114,7 @@ export function jsonRpcHandler(options: JsonRpcHandlerOptions): RequestHandler {
           Object.entries(SSE_HEADERS).forEach(([key, value]) => {
             res.setHeader(key, value);
           });
+          setExtensionsHeader();
           res.flushHeaders();
           try {
             for await (const event of stream) {
@@ -143,13 +143,18 @@ export function jsonRpcHandler(options: JsonRpcHandlerOptions): RequestHandler {
         // UnsupportedOperationError) surfaces as a proper JSON-RPC
         // error with the right HTTP status, rather than a 200 SSE
         // stream carrying a single error event that looks like a
-        // successful subscription to most clients.
+        // successful subscription to most clients. This also lets
+        // extensions the executor activates while producing that first
+        // event reach the header below: `handle()` only returns a lazy
+        // generator, so none of the executor's code has run yet at this
+        // point.
         const iterator = stream[Symbol.asyncIterator]();
         let firstResult: IteratorResult<JSONRPCResponse>;
         try {
           firstResult = await iterator.next();
         } catch (streamError) {
           console.error(`Pre-stream error for request ${req.body?.id}:`, streamError);
+          setExtensionsHeader();
           const errorResponse: JSONRPCErrorResponse = {
             jsonrpc: '2.0',
             id: req.body?.id || null,
@@ -163,6 +168,7 @@ export function jsonRpcHandler(options: JsonRpcHandlerOptions): RequestHandler {
         Object.entries(SSE_HEADERS).forEach(([key, value]) => {
           res.setHeader(key, value);
         });
+        setExtensionsHeader();
         res.flushHeaders();
 
         try {
@@ -193,6 +199,7 @@ export function jsonRpcHandler(options: JsonRpcHandlerOptions): RequestHandler {
         }
       } else {
         const rpcResponse = rpcResponseOrStream as JSONRPCResponse;
+        setExtensionsHeader();
         res.status(200).json(rpcResponse);
       }
     } catch (error) {

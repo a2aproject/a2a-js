@@ -1,8 +1,17 @@
 import { mergeConfig } from 'vitest/config';
-import { defineWorkersConfig } from '@cloudflare/vitest-pool-workers/config';
+import { cloudflareTest } from '@cloudflare/vitest-plugin';
 import defaultConfig from './vitest.config';
 
 const merged = mergeConfig(defaultConfig, {
+  plugins: [
+    cloudflareTest({
+      miniflare: {
+        compatibilityDate: '2024-04-01',
+        // `test/edge/` has no URL to connect to, so its database arrives as `env.TASKS_DB`.
+        d1Databases: { TASKS_DB: 'a2a-edge-tests' },
+      },
+    }),
+  ],
   test: {
     exclude: [
       // Express tests require Node.js-specific APIs (http, Express framework)
@@ -19,6 +28,8 @@ const merged = mergeConfig(defaultConfig, {
       'test/e2e.spec.ts',
       // Spawns the sample agent and CLI as child processes over real sockets.
       'test/integration/samples_smoke.spec.ts',
+      // Runs real Express and gRPC servers to check plugin hooks across every transport.
+      'test/integration/plugins.spec.ts',
       'test/server/push_notification_integration.spec.ts',
       // Push-notification senders are exercised against a real Express webhook
       // (sibling pure-unit serializer tests stay in the edge suite).
@@ -35,15 +46,6 @@ const merged = mergeConfig(defaultConfig, {
       // Node modules should always be excluded
       '**/node_modules/**',
     ],
-    poolOptions: {
-      workers: {
-        miniflare: {
-          compatibilityDate: '2024-04-01',
-          // `test/edge/` has no URL to connect to, so its database arrives as `env.TASKS_DB`.
-          d1Databases: { TASKS_DB: 'a2a-edge-tests' },
-        },
-      },
-    },
   },
 });
 
@@ -53,4 +55,4 @@ merged.test.exclude = (merged.test.exclude as string[]).filter(
   (pattern) => pattern !== 'test/edge/**'
 );
 
-export default defineWorkersConfig(merged);
+export default merged;

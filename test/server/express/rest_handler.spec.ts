@@ -11,6 +11,10 @@ import {
 } from 'vitest';
 import express, { Express } from 'express';
 import request from 'supertest';
+import { once } from 'node:events';
+import type { AddressInfo } from 'node:net';
+import { RestTransport } from '../../../src/client/transports/rest_transport.js';
+import { ServiceParameters, withA2AVersion } from '../../../src/client/service-parameters.js';
 
 import { restHandler, UserBuilder } from '../../../src/server/express/index.js';
 import { A2ARequestHandler } from '../../../src/server/request_handler/a2a_request_handler.js';
@@ -32,6 +36,7 @@ import { FromProto } from '../../../src/types/converters/from_proto.js';
 import { LegacyRestTransportHandler } from '../../../src/compat/v0_3/server/transports/rest/rest_transport_handler.js';
 import {
   STATE_HEADERS_KEY,
+  ServerCallContext,
   ServerCallContextBuilder,
   defaultServerCallContextBuilder,
 } from '../../../src/server/context.js';
@@ -286,11 +291,11 @@ describe('restHandler', () => {
       );
     });
 
-    it('should support historyLength query parameter', async () => {
+    it('should support historyLength and timelineLength query parameters', async () => {
       (mockRequestHandler.getTask as Mock).mockResolvedValue(testTask);
 
       await request(app)
-        .get('/tasks/task-1?historyLength=10')
+        .get('/tasks/task-1?historyLength=10&timelineLength=3')
         .set('A2A-Version', '1.0')
         .expect(200);
 
@@ -299,6 +304,7 @@ describe('restHandler', () => {
           id: 'task-1',
           tenant: '',
           historyLength: 10,
+          timelineLength: 3,
         },
         expect.anything()
       );
@@ -326,6 +332,66 @@ describe('restHandler', () => {
   });
 
   describe('POST /tasks/:taskId:cancel', () => {
+    it.each([{}, { reason: 'user_requested', details: [false, 0, null, { id: 'audit-1' }] }])(
+      'should round-trip cancellation metadata through the REST client and server: %j',
+      async (metadata) => {
+        (mockRequestHandler.cancelTask as Mock).mockResolvedValue(testTask);
+        const server = app.listen(0, '127.0.0.1');
+        await once(server, 'listening');
+        try {
+          const endpoint = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+          const transport = new RestTransport({ endpoint });
+          const result = await transport.cancelTask(
+            { id: 'task-1', tenant: '', metadata },
+            { serviceParameters: ServiceParameters.create(withA2AVersion('1.0')) }
+          );
+
+          expect(result.id).toBe('task-1');
+          expect(mockRequestHandler.cancelTask).toHaveBeenCalledWith(
+            { id: 'task-1', tenant: '', metadata },
+            expect.anything()
+          );
+        } finally {
+          server.closeAllConnections();
+          await new Promise<void>((resolve, reject) => {
+            server.close((error) => (error ? reject(error) : resolve()));
+          });
+        }
+      }
+    );
+
+    it('should default missing body metadata to an empty object', async () => {
+      (mockRequestHandler.cancelTask as Mock).mockResolvedValue(testTask);
+      await request(app)
+        .post('/tasks/task-1:cancel')
+        .set('A2A-Version', '1.0')
+        .send({})
+        .expect(200);
+      expect(mockRequestHandler.cancelTask).toHaveBeenCalledWith(
+        { id: 'task-1', tenant: '', metadata: {} },
+        expect.anything()
+      );
+    });
+
+    it.each(['', '/tenant1'])(
+      'should preserve cancellation metadata for prefix "%s"',
+      async (prefix) => {
+        const metadata = { reason: 'user_requested', audit: { id: 'cancel-001' } };
+        (mockRequestHandler.cancelTask as Mock).mockResolvedValue(testTask);
+
+        await request(app)
+          .post(`${prefix}/tasks/task-1:cancel`)
+          .set('A2A-Version', '1.0')
+          .send({ id: 'body-id-must-not-override-path', metadata })
+          .expect(200);
+
+        expect(mockRequestHandler.cancelTask).toHaveBeenCalledWith(
+          expect.objectContaining({ id: 'task-1', metadata }),
+          expect.anything()
+        );
+      }
+    );
+
     it('should cancel task and return 200 OK', async () => {
       // 200, not 202: a2a-go's v1.0 REST client treats any non-200 status
       // as a hard error and discards the body, so 202 would surface as
@@ -752,6 +818,23 @@ describe('restHandler', () => {
         ).configs;
         assert.isArray(convertedResult);
         assert.lengthOf(convertedResult, configs.length);
+      });
+
+      it('should forward pageSize and pageToken query params to the request handler', async () => {
+        (mockRequestHandler.listTaskPushNotificationConfigs as Mock).mockResolvedValue({
+          configs: [],
+          nextPageToken: '',
+        });
+
+        await request(app)
+          .get('/tasks/task-1/pushNotificationConfigs?pageSize=7&pageToken=cursor-abc')
+          .set('A2A-Version', '1.0')
+          .expect(200);
+
+        expect(mockRequestHandler.listTaskPushNotificationConfigs).toHaveBeenCalledWith(
+          expect.objectContaining({ taskId: 'task-1', pageSize: 7, pageToken: 'cursor-abc' }),
+          expect.anything()
+        );
       });
     });
 
@@ -1593,6 +1676,70 @@ describe('restHandler', () => {
         expect(headers['a2a-version']).to.equal('0.3');
         expect(headers['x-custom']).to.equal('v');
       });
+
+      it('sets HTTP+JSON as the protocol binding on the legacy path', async () => {
+        const contextBuilder = vi.fn(defaultServerCallContextBuilder);
+        const app = express();
+        app.use(
+          restHandler({
+            requestHandler: mockRequestHandler,
+            userBuilder: UserBuilder.noAuthentication,
+            legacyCompat: { enabled: true },
+            contextBuilder,
+          })
+        );
+        let observedBinding: unknown;
+        legacySendMessageStub.mockImplementation(async (_params, context) => {
+          observedBinding = context.protocolBinding;
+          return {
+            kind: 'task',
+            id: 'legacy-binding',
+            contextId: 'ctx',
+            status: { state: 'working' },
+          };
+        });
+
+        await request(app)
+          .post('/v1/message:send')
+          .set('A2A-Version', '0.3')
+          .send(legacyMessageBody)
+          .expect(201);
+
+        expect(contextBuilder.mock.calls[0]![0].protocolBinding).to.equal('HTTP+JSON');
+        expect(observedBinding).to.equal('HTTP+JSON');
+      });
+    });
+  });
+
+  describe('protocolBinding', () => {
+    it('sets HTTP+JSON on the context passed to the request handler', async () => {
+      (mockRequestHandler.getTask as Mock).mockResolvedValue(testTask);
+
+      await request(app).get('/tasks/task-1').set('A2A-Version', '1.0').expect(200);
+
+      const [, context] = (mockRequestHandler.getTask as Mock).mock.calls[0];
+      expect(context.protocolBinding).toBe('HTTP+JSON');
+    });
+
+    it('sets HTTP+JSON on a context built by a custom contextBuilder', async () => {
+      const contextBuilder = vi.fn(() => new ServerCallContext({ requestedVersion: '1.0' }));
+      const customApp = express();
+      customApp.use(
+        restHandler({
+          requestHandler: mockRequestHandler,
+          userBuilder: UserBuilder.noAuthentication,
+          contextBuilder,
+        })
+      );
+      (mockRequestHandler.getTask as Mock).mockResolvedValue(testTask);
+
+      await request(customApp).get('/tasks/task-1').set('A2A-Version', '1.0').expect(200);
+
+      expect(contextBuilder).toHaveBeenCalledWith(
+        expect.objectContaining({ protocolBinding: 'HTTP+JSON' })
+      );
+      const [, context] = (mockRequestHandler.getTask as Mock).mock.calls[0];
+      expect(context.protocolBinding).toBe('HTTP+JSON');
     });
   });
 });

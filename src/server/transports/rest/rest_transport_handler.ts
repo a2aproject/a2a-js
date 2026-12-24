@@ -86,18 +86,31 @@ export class RestTransportHandler {
   async getTask(
     taskId: string,
     context: ServerCallContext,
-    historyLength?: unknown,
-    tenant?: string
+    queryParams: Record<string, unknown> = {}
   ): Promise<Task> {
-    const params: GetTaskRequest = { id: taskId, tenant: tenant || '' };
-    if (historyLength !== undefined) {
-      params.historyLength = this.parseHistoryLength(historyLength);
+    const params: GetTaskRequest = {
+      id: taskId,
+      tenant: (queryParams.tenant as string) || '',
+    };
+    if (queryParams.historyLength !== undefined) {
+      params.historyLength = this.parseHistoryLength(queryParams.historyLength);
+    }
+    if (queryParams.timelineLength !== undefined) {
+      params.timelineLength = this.parseNonNegativeInt(
+        queryParams.timelineLength,
+        'timelineLength'
+      );
     }
     return this.requestHandler.getTask(params, context);
   }
 
-  async cancelTask(taskId: string, context: ServerCallContext, tenant?: string): Promise<Task> {
-    const params: CancelTaskRequest = { id: taskId, tenant: tenant || '', metadata: {} };
+  async cancelTask(
+    taskId: string,
+    context: ServerCallContext,
+    tenant?: string,
+    metadata: CancelTaskRequest['metadata'] = {}
+  ): Promise<Task> {
+    const params: CancelTaskRequest = { id: taskId, tenant: tenant || '', metadata };
     return this.requestHandler.cancelTask(params, context);
   }
 
@@ -121,6 +134,10 @@ export class RestTransportHandler {
       historyLength:
         queryParams.historyLength !== undefined && queryParams.historyLength !== ''
           ? this.parseHistoryLength(queryParams.historyLength)
+          : undefined,
+      timelineLength:
+        queryParams.timelineLength !== undefined
+          ? this.parseNonNegativeInt(queryParams.timelineLength, 'timelineLength')
           : undefined,
       statusTimestampAfter: (queryParams.statusTimestampAfter as string) || undefined,
       includeArtifacts: parseIncludeArtifacts(queryParams.includeArtifacts),
@@ -147,11 +164,19 @@ export class RestTransportHandler {
 
   async listTaskPushNotificationConfigs(
     taskId: string,
-    context: ServerCallContext,
-    tenant?: string
+    queryParams: Record<string, unknown>,
+    context: ServerCallContext
   ): Promise<ListTaskPushNotificationConfigsResponse> {
     const result = await this.requestHandler.listTaskPushNotificationConfigs(
-      { taskId, pageSize: 0, pageToken: '', tenant: tenant || '' },
+      {
+        taskId,
+        pageSize:
+          queryParams.pageSize !== undefined && queryParams.pageSize !== ''
+            ? this.parseNonNegativeInt(queryParams.pageSize, 'pageSize')
+            : 0,
+        pageToken: (queryParams.pageToken as string) || '',
+        tenant: (queryParams.tenant as string) || '',
+      },
       context
     );
     return result;
@@ -203,6 +228,14 @@ export class RestTransportHandler {
     }
     if (parsed < 0) {
       throw new RequestMalformedError('historyLength must be non-negative');
+    }
+    return parsed;
+  }
+
+  private parseNonNegativeInt(value: unknown, name: string): number {
+    const parsed = parseInt(String(value), 10);
+    if (isNaN(parsed) || String(parsed) !== String(value).trim() || parsed < 0) {
+      throw new RequestMalformedError(`${name} must be a non-negative integer`);
     }
     return parsed;
   }
