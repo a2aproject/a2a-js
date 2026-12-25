@@ -187,6 +187,73 @@ describe('SSE Utils', () => {
       expect(JSON.parse(events[1].data)).toEqual({ id: 2 });
     });
 
+    it('dispatches an event whose data field is empty', async () => {
+      // The spec tests the data buffer for emptiness before stripping the
+      // newline each `data` field appends, so a lone `data:` leaves "\n"
+      // and the event is delivered with empty data. Dropping it loses an
+      // `event: error` that carries no payload, and the stream then looks
+      // to the caller as though it simply ended.
+      const sseData = 'event: error\ndata:\n\n';
+      const response = createResponse(sseData);
+
+      const events: SseEvent[] = [];
+      for await (const event of parseSseStream(response)) {
+        events.push(event);
+      }
+
+      expect(events).toHaveLength(1);
+      expect(events[0].type).toBe('error');
+      expect(events[0].data).toBe('');
+    });
+
+    it('treats a colon-less line as that field with an empty value', async () => {
+      // Per the SSE spec a non-empty line containing no colon is processed
+      // with the whole line as the field name and the empty string as the
+      // value, so a bare `data` is a data field.
+      const sseData = 'data\n\ndata: {"id":1}\n\n';
+      const response = createResponse(sseData);
+
+      const events: SseEvent[] = [];
+      for await (const event of parseSseStream(response)) {
+        events.push(event);
+      }
+
+      expect(events).toHaveLength(2);
+      expect(events[0].data).toBe('');
+      expect(JSON.parse(events[1].data)).toEqual({ id: 1 });
+    });
+
+    it('keeps the leading newline when the first data line is empty', async () => {
+      // Each `data` field contributes a newline, so an empty first field
+      // is a blank leading line rather than nothing at all. Joining on
+      // "is eventData still empty" would silently swallow it.
+      const sseData = 'data:\ndata: tail\n\n';
+      const response = createResponse(sseData);
+
+      const events: SseEvent[] = [];
+      for await (const event of parseSseStream(response)) {
+        events.push(event);
+      }
+
+      expect(events).toHaveLength(1);
+      expect(events[0].data).toBe('\ntail');
+    });
+
+    it('resolves an empty event field to the default type', async () => {
+      // An empty event-type buffer means the default, so `event:` with no
+      // value must not surface as an event of type ''.
+      const sseData = 'event:\ndata: {"id":1}\n\n';
+      const response = createResponse(sseData);
+
+      const events: SseEvent[] = [];
+      for await (const event of parseSseStream(response)) {
+        events.push(event);
+      }
+
+      expect(events).toHaveLength(1);
+      expect(events[0].type).toBe('message');
+    });
+
     it('handles \\r\\n line endings', async () => {
       // Per the SSE spec, lines may end with `\r\n`, `\r`, or `\n`. Our
       // tokenizer splits on `\n` and strips an optional trailing `\r`

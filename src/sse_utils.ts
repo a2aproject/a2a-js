@@ -101,6 +101,11 @@ export async function* parseSseStream(
   let buffer = '';
   let eventType = 'message';
   let eventData = '';
+  // Whether this event has carried a `data` field at all, which is not the
+  // same as that field having content: `data:` with an empty value is still
+  // a data field. Tracked separately because `eventData` cannot tell the two
+  // apart once the value is the empty string.
+  let dataSeen = false;
   let skipLeadingLf = false;
 
   const stream = response.body.pipeThrough(new TextDecoderStream());
@@ -126,24 +131,46 @@ export async function* parseSseStream(
       buffer = buffer.substring(lineEndIndex + delimiterLength);
 
       if (line === '') {
-        if (eventData) {
+        // The spec dispatches unless the data buffer is empty, and it makes
+        // that test before stripping the trailing newline each `data` field
+        // appends. So a lone `data:` leaves the buffer holding "\n" — not
+        // empty — and its event is delivered carrying empty data. The buffer
+        // is only ever empty when no `data` field was seen at all, which is
+        // what dataSeen tracks.
+        if (dataSeen) {
           yield { type: eventType, data: eventData };
           eventData = '';
           eventType = 'message';
+          dataSeen = false;
         }
       } else if (line.startsWith(':')) {
         // Comment line per the SSE spec — ignored.
-      } else if (line.startsWith('event:')) {
-        eventType = stripOptionalLeadingSpace(line.substring('event:'.length));
-      } else if (line.startsWith('data:')) {
-        // Multiple consecutive `data:` lines within a single event are
-        // joined by `\n` per the SSE spec. Some servers (e.g.
-        // sse_starlette in a2a-python) pretty-print JSON across lines,
-        // so append instead of overwriting.
-        const fieldValue = stripOptionalLeadingSpace(line.substring('data:'.length));
-        eventData = eventData === '' ? fieldValue : `${eventData}\n${fieldValue}`;
-        if (eventData.length > maxEventSizeBytes) {
-          throw sseSizeError('SSE event data', maxEventSizeBytes);
+      } else {
+        // A non-empty line without a colon is that field name with an empty
+        // value, so `data` on its own is a data field rather than a line to
+        // drop.
+        const colonIndex = line.indexOf(':');
+        const field = colonIndex === -1 ? line : line.substring(0, colonIndex);
+        const fieldValue =
+          colonIndex === -1 ? '' : stripOptionalLeadingSpace(line.substring(colonIndex + 1));
+
+        if (field === 'event') {
+          // An empty event-type buffer means the default type, so `event:`
+          // with no value resolves to `message` rather than to the empty
+          // string. Resolving here keeps the dispatch sites unchanged.
+          eventType = fieldValue === '' ? 'message' : fieldValue;
+        } else if (field === 'data') {
+          // Multiple consecutive `data:` lines within a single event are
+          // joined by `\n` per the SSE spec. Some servers (e.g.
+          // sse_starlette in a2a-python) pretty-print JSON across lines,
+          // so append instead of overwriting. The separator is keyed on
+          // dataSeen rather than on eventData being non-empty, so an event
+          // whose first data line is empty keeps its leading newline.
+          eventData = dataSeen ? `${eventData}\n${fieldValue}` : fieldValue;
+          dataSeen = true;
+          if (eventData.length > maxEventSizeBytes) {
+            throw sseSizeError('SSE event data', maxEventSizeBytes);
+          }
         }
       }
     }
