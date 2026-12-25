@@ -136,7 +136,7 @@ async function serve(executor: AgentExecutor, plugins: A2APlugin[]): Promise<Age
     undefined,
     undefined,
     undefined,
-    { plugins }
+    { plugins, webhookValidation: { allowPrivateNetworks: true } }
   );
   const userBuilder = UserBuilder.noAuthentication;
 

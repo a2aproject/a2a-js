@@ -10,6 +10,11 @@ import {
 } from './push_notification_serializer.js';
 import { SequentialPluginManager } from '../../plugins/manager.js';
 import type { A2APlugin, PluginManager, PushRequest } from '../../plugins/types.js';
+import {
+  createWebhookUrlValidator,
+  type WebhookUrlValidationOptions,
+  type WebhookUrlValidator,
+} from './webhook_url_validator.js';
 
 export interface DefaultPushNotificationSenderOptions {
   /** Timeout in milliseconds for the abort controller. Defaults to 5000ms. */
@@ -42,17 +47,35 @@ export interface DefaultPushNotificationSenderOptions {
    * order. See `@a2a-js/sdk/plugins`.
    */
   plugins?: A2APlugin[];
+
+  /**
+   * SSRF validation options for webhook URLs per A2A spec §13.2.
+   * Enabled by default (rejecting private, loopback, and link-local addresses).
+   * Pass `false` to disable validation, or supply options such as
+   * `{ allowPrivateNetworks: true }` or `{ allowedHosts: [...] }`.
+   */
+  webhookValidation?: WebhookUrlValidationOptions | false;
+
+  /**
+   * Custom webhook URL validator function. Overrides `webhookValidation`
+   * when provided.
+   */
+  validateWebhookUrl?: WebhookUrlValidator;
 }
 
 export class DefaultPushNotificationSender implements PushNotificationSender {
   private readonly pushNotificationStore: PushNotificationStore;
   private notificationChain: Map<string, Promise<unknown>>;
   private readonly options: Required<
-    Omit<DefaultPushNotificationSenderOptions, 'serializers' | 'plugins'>
+    Omit<
+      DefaultPushNotificationSenderOptions,
+      'serializers' | 'plugins' | 'webhookValidation' | 'validateWebhookUrl'
+    >
   >;
   private readonly serializers: Map<string, PushNotificationSerializer>;
   private readonly fallbackSerializer: PushNotificationSerializer;
   private readonly plugins: PluginManager;
+  private readonly urlValidator?: WebhookUrlValidator;
   // Avoid log spam when many notifications target the same unknown version.
   private readonly warnedMissingSerializers: Set<string> = new Set();
 
@@ -67,6 +90,11 @@ export class DefaultPushNotificationSender implements PushNotificationSender {
       tokenHeaderName: options.tokenHeaderName ?? 'X-A2A-Notification-Token',
     };
     this.plugins = new SequentialPluginManager(...(options.plugins ?? []));
+    if (options.validateWebhookUrl) {
+      this.urlValidator = options.validateWebhookUrl;
+    } else if (options.webhookValidation !== false) {
+      this.urlValidator = createWebhookUrlValidator(options.webhookValidation);
+    }
 
     // Seed with the built-in v1.0 serializer, then overlay user-supplied
     // entries. User entries with key '1.0' override the default
@@ -253,6 +281,12 @@ export class DefaultPushNotificationSender implements PushNotificationSender {
       if (hooks) await this.plugins.beforePushSend(request);
       if (request.skip) return;
 
+      // Re-validate at dispatch time to guard against DNS rebinding or
+      // unvalidated configs persisted directly in the store.
+      if (this.urlValidator) {
+        await this.urlValidator(url);
+      }
+
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), this.options.timeout);
       start = performance.now();
@@ -262,6 +296,8 @@ export class DefaultPushNotificationSender implements PushNotificationSender {
           headers: request.headers,
           body,
           signal: controller.signal,
+          // Prevent redirect-based SSRF (e.g. 307 to an internal address).
+          redirect: 'error',
         });
         statusCode = response.status;
 

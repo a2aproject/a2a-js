@@ -34,6 +34,7 @@ const merged = mergeConfig(defaultConfig, {
       // Push-notification senders are exercised against a real Express webhook
       // (sibling pure-unit serializer tests stay in the edge suite).
       'test/server/push_notification_sender_serializer.spec.ts',
+      'test/server/push_notification_ssrf.spec.ts',
       'test/compat/v0_3/server/push_notification/create_legacy_aware_sender.spec.ts',
       // The store suites reach their databases through native drivers. The stores
       // themselves are runtime-agnostic, which `test/edge/` proves against D1.
