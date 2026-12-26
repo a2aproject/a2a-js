@@ -2,7 +2,12 @@ import { Task, ListTasksRequest, ListTasksResponse, TaskState } from '../index.j
 import { ServerCallContext } from './context.js';
 import { DEFAULT_PAGE_SIZE } from '../constants.js';
 import { OwnerResolver, resolveUserScope } from './owner_resolver.js';
-import { decodePageToken, encodePageToken, ScopedStore } from './utils.js';
+import {
+  applyHistoryLengthSemantics,
+  decodePageToken,
+  encodePageToken,
+  ScopedStore,
+} from './utils.js';
 
 /**
  * Interface for task storage providers. Implementations SHOULD use
@@ -134,11 +139,12 @@ export class InMemoryTaskStore implements TaskStore {
     const paginatedTasks = tasks.slice(0, pageSize);
 
     const resultTasks = paginatedTasks.map((task) => {
-      const taskCopy = structuredClone(task);
+      const taskCopy = { ...task };
       if (!includeArtifacts) {
         taskCopy.artifacts = [];
       }
-      return taskCopy;
+      applyHistoryLengthSemantics(taskCopy, params);
+      return structuredClone(taskCopy);
     });
 
     let nextPageToken = '';

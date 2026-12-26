@@ -18,6 +18,7 @@ import { AgentExecutor } from '../../src/server/agent_execution/agent_executor.j
 import { RequestContext } from '../../src/server/agent_execution/request_context.js';
 import { AgentEvent, ExecutionEventBus } from '../../src/server/events/execution_event_bus.js';
 import { User } from '../../src/server/authentication/user.js';
+import { makeArtifact, makeMessage, makeTask } from '../support/database/builders.js';
 
 class TestUser implements User {
   constructor(private readonly _userName: string) {}
@@ -48,7 +49,27 @@ function createTask(id: string, contextId: string = 'ctx-1'): Task {
   };
 }
 
-describe('InMemoryTaskStore timestamp ordering', () => {
+describe('InMemoryTaskStore listing', () => {
+  it('omits unrequested payloads without changing the stored task', async () => {
+    const store = new InMemoryTaskStore();
+    const ctx = createContext();
+    const message = makeMessage();
+    const task = makeTask({
+      artifacts: [makeArtifact()],
+      history: [message],
+      timeline: [{ entry: { $case: 'message', value: message }, generation: 1 }],
+    });
+    await store.save(task, ctx);
+
+    const params = ListTasksRequest.fromJSON({ historyLength: 0, timelineLength: 0 });
+    const [listed] = (await store.list(params, ctx)).tasks;
+    expect(listed.artifacts).toEqual([]);
+    expect(listed.history).toEqual([]);
+    expect(listed.timeline).toBeUndefined();
+    listed.status!.state = TaskState.TASK_STATE_COMPLETED;
+    expect(await store.load(task.id, ctx)).toEqual(task);
+  });
+
   it('pages by instant, using the id only for equivalent timestamps', async () => {
     const store = new InMemoryTaskStore();
     const ctx = createContext();
