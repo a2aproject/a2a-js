@@ -57,7 +57,7 @@ export class JsonRpcTransportHandler {
     requestBody: string | Record<string, unknown>,
     context: ServerCallContext
   ): Promise<JSONRPCResponse | AsyncGenerator<JSONRPCResponse, void, undefined>> {
-    let rpcRequest: A2ARequest = { jsonrpc: '2.0', method: '' };
+    let rpcRequest: A2ARequest | null = { jsonrpc: '2.0', method: '' };
     try {
       if (typeof requestBody === 'string') {
         rpcRequest = JSON.parse(requestBody);
@@ -78,7 +78,7 @@ export class JsonRpcTransportHandler {
       );
       return {
         jsonrpc: '2.0',
-        id: rpcRequest.id ?? null,
+        id: rpcRequest?.id ?? null,
         error: mappedError,
       } as JSONRPCErrorResponse;
     }
@@ -220,7 +220,10 @@ export class JsonRpcTransportHandler {
     }
   }
 
-  private isRequestValid(rpcRequest: A2ARequest): boolean {
+  private isRequestValid(rpcRequest: A2ARequest | null): rpcRequest is A2ARequest {
+    if (!rpcRequest || typeof rpcRequest !== 'object' || Array.isArray(rpcRequest)) {
+      return false;
+    }
     if (rpcRequest.jsonrpc !== '2.0') {
       return false;
     }

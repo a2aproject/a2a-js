@@ -137,6 +137,16 @@ describe('LegacyJsonRpcTransportHandler', () => {
       expect(response.error.message).toBe('Invalid request body type.');
     });
 
+    it('returns invalid-request for a JSON null request body', async () => {
+      const response = (await transportHandler.handle(
+        'null',
+        defaultContext
+      )) as legacy.JSONRPCErrorResponse;
+      expect(response.id).toBe(null);
+      expect(response.error.code).toBe(-32600);
+      expect(response.error.message).toBe('Invalid JSON-RPC Request.');
+    });
+
     it('returns invalid-request for missing jsonrpc', async () => {
       const response = (await transportHandler.handle(
         { method: 'tasks/get', id: 1, params: { id: 't' } } as Record<string, unknown>,

@@ -64,6 +64,16 @@ describe('JsonRpcTransportHandler', () => {
       expect(response.error.message).to.equal('Invalid request body type.');
     });
 
+    it('should return an invalid params error for a JSON null request body', async () => {
+      const response = (await transportHandler.handle(
+        'null',
+        defaultContext
+      )) as JSONRPCErrorResponse;
+      expect(response.id).to.equal(null);
+      expect(response.error.code).to.equal(A2A_ERROR_CODE.INVALID_PARAMS);
+      expect(response.error.message).to.equal('Invalid JSON-RPC Request.');
+    });
+
     it('should return an invalid params error for missing jsonrpc property', async () => {
       const request = { method: 'foo', id: 1 };
       const response = (await transportHandler.handle(

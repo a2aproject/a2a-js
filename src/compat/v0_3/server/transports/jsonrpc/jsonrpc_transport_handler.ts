@@ -58,7 +58,7 @@ export class LegacyJsonRpcTransportHandler {
     requestBody: string | Record<string, unknown>,
     context: ServerCallContext
   ): Promise<LegacyJSONRPCResponse | AsyncGenerator<LegacyJSONRPCResponse, void, undefined>> {
-    let rpcRequest: LegacyA2ARequest = { jsonrpc: '2.0', method: '' };
+    let rpcRequest: LegacyA2ARequest | null = { jsonrpc: '2.0', method: '' };
     try {
       if (typeof requestBody === 'string') {
         rpcRequest = JSON.parse(requestBody);
@@ -79,7 +79,7 @@ export class LegacyJsonRpcTransportHandler {
       );
       return {
         jsonrpc: '2.0',
-        id: rpcRequest.id ?? null,
+        id: rpcRequest?.id ?? null,
         error: mappedError,
       };
     }
@@ -225,7 +225,10 @@ export class LegacyJsonRpcTransportHandler {
     }
   }
 
-  private isRequestValid(rpcRequest: LegacyA2ARequest): boolean {
+  private isRequestValid(rpcRequest: LegacyA2ARequest | null): rpcRequest is LegacyA2ARequest {
+    if (!rpcRequest || typeof rpcRequest !== 'object' || Array.isArray(rpcRequest)) {
+      return false;
+    }
     if (rpcRequest.jsonrpc !== '2.0') {
       return false;
     }
