@@ -203,9 +203,11 @@ A2A supports webhook-based push notifications:
 1. Declare `capabilities.pushNotifications: true` on your agent card.
 2. Wire `InMemoryPushNotificationStore` and `DefaultPushNotificationSender`
    into `DefaultRequestHandler` (or provide your own implementations).
-3. Clients send a `taskPushNotificationConfig` (URL + optional token) with
-   their `MessageSendParams`. The server POSTs every task / status / artifact
-   event to that URL.
+3. On the client, set `configuration.taskPushNotificationConfig` on the
+   `SendMessageRequest` you pass to `client.sendMessage()`. The
+   [sample client](src/samples/agents/push-notification-agent/client.ts) sets
+   the webhook URL and token and leaves `taskId` empty for a new task.
+   The server POSTs task, status, and artifact events to that URL.
 
 See the spec section
 [Push Notifications](https://a2a-protocol.org/v1.0.0/specification/#43-push-notification-objects)
