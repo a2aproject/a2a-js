@@ -435,11 +435,9 @@ describe('ToProto', () => {
       expect(ToProto.oauthFlows(f3).flow?.$case).toBe('authorizationCode');
     });
 
-    it('should throw on unsupported flow', () => {
+    it('should convert empty flows to an unset flow', () => {
       const flows: types.OAuthFlows = {};
-      expect(() => ToProto.oauthFlows(flows)).toThrow(
-        A2AError.internalError('Unsupported OAuth flows')
-      );
+      expect(ToProto.oauthFlows(flows)).toEqual({ flow: undefined });
     });
   });
 

@@ -189,8 +189,8 @@ export function toCompatSecurityScheme(core: V1SecurityScheme): legacy.SecurityS
 
 /**
  * Picks a flow in deterministic order (authorizationCode → clientCredentials
- * → implicit → password). Throws if no flow is present — the proto oneof
- * has no "empty" representation.
+ * → implicit → password). If no flow is present, the proto oneof is left
+ * unset, which is how a dropped v1.0 `deviceCode` flow comes back.
  */
 export function toCoreOAuthFlows(compat: legacy.OAuthFlows): V1OAuthFlows {
   if (compat.authorizationCode) {
@@ -229,7 +229,7 @@ export function toCoreOAuthFlows(compat: legacy.OAuthFlows): V1OAuthFlows {
     };
     return { flow: { $case: 'password', value } };
   }
-  throw A2AError.invalidParams('OAuthFlows must declare at least one flow');
+  return { flow: undefined };
 }
 
 /**

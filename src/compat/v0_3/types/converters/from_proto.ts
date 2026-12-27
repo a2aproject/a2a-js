@@ -416,7 +416,10 @@ export class FromProto {
   }
 
   static oauthFlows(flows: OAuthFlows): types.OAuthFlows {
-    switch (flows.flow?.$case) {
+    if (!flows.flow) {
+      return {};
+    }
+    switch (flows.flow.$case) {
       case 'implicit':
         return {
           implicit: {

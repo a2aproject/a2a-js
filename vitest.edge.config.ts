@@ -25,6 +25,8 @@ const merged = mergeConfig(defaultConfig, {
       // Node-only for the same reason as the v1.0 gRPC tests above.
       'test/compat/v0_3/server/grpc/**',
       'test/compat/v0_3/client/transports/grpc/**',
+      // Runs real Express and gRPC servers for the v0.3 device code flow.
+      'test/compat/v0_3/device_code_flow.spec.ts',
       'test/e2e.spec.ts',
       // Spawns the sample agent and CLI as child processes over real sockets.
       'test/integration/samples_smoke.spec.ts',
