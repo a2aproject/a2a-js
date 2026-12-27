@@ -208,7 +208,9 @@ export class ToProto {
         },
       };
     } else {
-      throw A2AError.internalError(`Unsupported OAuth flows`);
+      // No v0.3 flow is set, e.g. for a v1.0 device code flow, which v0.3
+      // does not have.
+      return { flow: undefined };
     }
   }
 

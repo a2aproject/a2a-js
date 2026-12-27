@@ -188,8 +188,41 @@ describe('security', () => {
       expect(toCompatOAuthFlows(core)).toEqual({});
     });
 
-    it('throws when compat flows are empty going to core', () => {
-      expect(() => toCoreOAuthFlows({})).toThrow(A2AError);
+    it('maps empty compat flows to an unset flow going to core', () => {
+      expect(toCoreOAuthFlows({})).toEqual({ flow: undefined });
+    });
+
+    it('reads back a deviceCode scheme that was dropped going to compat', () => {
+      const core: V1SecurityScheme = {
+        scheme: {
+          $case: 'oauth2SecurityScheme',
+          value: {
+            description: 'Device code',
+            oauth2MetadataUrl: 'https://auth.example/.well-known/oauth-authorization-server',
+            flows: {
+              flow: {
+                $case: 'deviceCode',
+                value: {
+                  deviceAuthorizationUrl: 'https://auth.example/device',
+                  tokenUrl: 'https://auth.example/token',
+                  refreshUrl: '',
+                  scopes: {},
+                },
+              },
+            },
+          },
+        },
+      };
+      expect(toCoreSecurityScheme(toCompatSecurityScheme(core))).toEqual({
+        scheme: {
+          $case: 'oauth2SecurityScheme',
+          value: {
+            description: 'Device code',
+            oauth2MetadataUrl: 'https://auth.example/.well-known/oauth-authorization-server',
+            flows: { flow: undefined },
+          },
+        },
+      });
     });
   });
 });
