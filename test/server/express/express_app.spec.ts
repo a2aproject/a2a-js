@@ -70,7 +70,11 @@ describe('A2AExpressApp', () => {
       legacyCompat: { enabled: true },
     });
 
-  const createRpcRequest = (id: string | null, method = 'SendMessage', params: object = {}) => ({
+  const createRpcRequest = (
+    id: string | number | null,
+    method = 'SendMessage',
+    params: object = {}
+  ) => ({
     jsonrpc: '2.0',
     method,
     id,
@@ -1039,6 +1043,107 @@ describe('A2AExpressApp', () => {
       // No extensions activated; no header in response.
       assert.notProperty(response.headers, 'a2a-extensions');
       assert.notProperty(response.headers, 'x-a2a-extensions');
+    });
+  });
+
+  describe('JSON-RPC id: 0 preservation in error responses', () => {
+    it('preserves id: 0 in outer catch error response (e.g. invalid A2A-Version)', async () => {
+      setupA2ARoutes(expressApp, mockRequestHandler);
+
+      const response = await request(expressApp)
+        .post('/')
+        .set('A2A-Version', '9.9')
+        .send(createRpcRequest(0, 'GetTask', { id: 't' }))
+        .expect(200);
+
+      expect(response.body.jsonrpc).to.equal('2.0');
+      expect(response.body.id).to.equal(0);
+      expect(response.body.error).to.exist;
+    });
+
+    it('preserves id: 0 in pre-stream error response', async () => {
+      setupA2ARoutes(expressApp, mockRequestHandler);
+
+      const mockImmediateErrorStream = {
+        // eslint-disable-next-line require-yield
+        async *[Symbol.asyncIterator]() {
+          throw new RequestMalformedError('Immediate streaming error');
+        },
+      };
+      handleStub.mockResolvedValue(mockImmediateErrorStream);
+
+      const response = await request(expressApp)
+        .post('/')
+        .set('A2A-Version', '1.0')
+        .send(createRpcRequest(0, 'SendStreamingMessage'))
+        .expect(200);
+
+      expect(response.body.jsonrpc).to.equal('2.0');
+      expect(response.body.id).to.equal(0);
+      expect(response.body.error).to.exist;
+    });
+
+    it('preserves id: 0 in mid-stream SSE error event', async () => {
+      setupA2ARoutes(expressApp, mockRequestHandler);
+
+      const mockErrorStream = {
+        async *[Symbol.asyncIterator]() {
+          yield { jsonrpc: '2.0', id: 0, result: { step: 1 } };
+          throw new RequestMalformedError('Mid-stream error');
+        },
+      };
+      handleStub.mockResolvedValue(mockErrorStream);
+
+      const response = await request(expressApp)
+        .post('/')
+        .set('A2A-Version', '1.0')
+        .send(createRpcRequest(0, 'SendStreamingMessage'))
+        .expect(200);
+
+      assert.include(response.text, 'event: error');
+      const errorDataMatch = response.text.match(/event: error\ndata: (.+)/);
+      expect(errorDataMatch).to.not.be.null;
+      const errorPayload = JSON.parse(errorDataMatch![1]);
+      expect(errorPayload.id).to.equal(0);
+    });
+
+    it('preserves id: 0 in legacy tasks/resubscribe SSE error event', async () => {
+      const legacyCard: AgentCard = {
+        ...testAgentCard,
+        supportedInterfaces: [
+          ...testAgentCard.supportedInterfaces,
+          {
+            url: 'http://localhost:8080/jsonrpc',
+            protocolBinding: 'JSONRPC',
+            tenant: '',
+            protocolVersion: '0.3',
+          },
+        ],
+      };
+      (mockRequestHandler.getAgentCard as Mock).mockResolvedValue(legacyCard);
+      setupA2ARoutesWithLegacyCompat(expressApp, mockRequestHandler);
+
+      const mockLegacyErrorStream = {
+        // eslint-disable-next-line require-yield
+        async *[Symbol.asyncIterator]() {
+          throw new RequestMalformedError('Legacy stream error');
+        },
+      };
+      vi.spyOn(LegacyJsonRpcTransportHandler.prototype, 'handle').mockResolvedValue(
+        mockLegacyErrorStream as unknown as AsyncGenerator<never, void, undefined>
+      );
+
+      const response = await request(expressApp)
+        .post('/')
+        .set('A2A-Version', '0.3')
+        .send(createRpcRequest(0, 'tasks/resubscribe'))
+        .expect(200);
+
+      assert.include(response.text, 'event: error');
+      const errorDataMatch = response.text.match(/event: error\ndata: (.+)/);
+      expect(errorDataMatch).to.not.be.null;
+      const errorPayload = JSON.parse(errorDataMatch![1]);
+      expect(errorPayload.id).to.equal(0);
     });
   });
 });
