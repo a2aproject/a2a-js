@@ -48,6 +48,39 @@ function createTask(id: string, contextId: string = 'ctx-1'): Task {
   };
 }
 
+describe('InMemoryTaskStore timestamp ordering', () => {
+  it('pages by instant, using the id only for equivalent timestamps', async () => {
+    const store = new InMemoryTaskStore();
+    const ctx = createContext();
+    for (const [id, timestamp] of [
+      ['a', '2026-01-01T00:00:00.900000001Z'],
+      ['b', '2026-01-01T00:00:00.9Z'],
+      ['c', '2025-12-31T19:00:00.900-05:00'],
+      ['d', '2026-01-01T00:00:00Z'],
+      ['e', '2026-01-01T01:00:00+02:00'],
+    ]) {
+      const task = createTask(id);
+      task.status!.timestamp = timestamp;
+      await store.save(task, ctx);
+    }
+    const params: ListTasksRequest = {
+      tenant: '',
+      contextId: '',
+      status: undefined,
+      pageSize: 2,
+      pageToken: '',
+      statusTimestampAfter: '',
+    };
+    const first = await store.list(params, ctx);
+    const second = await store.list({ ...params, pageToken: first.nextPageToken }, ctx);
+    const last = await store.list({ ...params, pageToken: second.nextPageToken }, ctx);
+    expect(first.tasks.map((task) => task.id)).toEqual(['a', 'c']);
+    expect(second.tasks.map((task) => task.id)).toEqual(['b', 'd']);
+    expect(last.tasks.map((task) => task.id)).toEqual(['e']);
+    expect(last.nextPageToken).toBe('');
+  });
+});
+
 describe('InMemoryTaskStore tenant isolation', () => {
   let store: InMemoryTaskStore;
 

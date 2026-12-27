@@ -42,6 +42,16 @@ export interface TaskStore {
   list(params: ListTasksRequest, context: ServerCallContext): Promise<ListTasksResponse>;
 }
 
+// Use UTC with a fixed-width fraction so offsets and precision do not affect ordering.
+function timestampKey(timestamp: string | undefined): string {
+  if (!timestamp) return '';
+  const millis = Date.parse(timestamp);
+  if (Number.isNaN(millis)) return '';
+  // Date retains only milliseconds. Preserve the remaining protobuf nanoseconds.
+  const fraction = /\.(\d+)/.exec(timestamp)?.[1] ?? '';
+  return new Date(millis).toISOString().slice(0, -1) + fraction.slice(3, 9).padEnd(6, '0');
+}
+
 /**
  * In-memory {@link TaskStore} backed by a triple-nested Map
  * (tenant -> owner -> taskId -> Task). Owner identity comes from an
@@ -94,11 +104,12 @@ export class InMemoryTaskStore implements TaskStore {
     }
 
     // Sort by timestamp descending; break ties by id descending.
+    const times = new Map(tasks.map((task) => [task, timestampKey(task.status?.timestamp)]));
     tasks.sort((taskA, taskB) => {
-      const timeA = taskA.status?.timestamp || '';
-      const timeB = taskB.status?.timestamp || '';
+      const timeA = times.get(taskA)!;
+      const timeB = times.get(taskB)!;
       if (timeB !== timeA) {
-        return timeB.localeCompare(timeA);
+        return timeB > timeA ? 1 : -1;
       }
       return taskB.id.localeCompare(taskA.id);
     });
