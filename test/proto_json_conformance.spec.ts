@@ -1,5 +1,17 @@
 import { describe, it, expect } from 'vitest';
-import { Part, TaskStatus } from '../src/index.js';
+import {
+  GetTaskRequest,
+  ListTasksRequest,
+  Part,
+  SendMessageRequest,
+  StreamRequest,
+  StreamResponse,
+  Task,
+  TaskStatus,
+  TaskMessageUpdateEvent,
+  TaskStatusUpdateEvent,
+  TaskView,
+} from '../src/index.js';
 
 /**
  * proto3 JSON conformance for the generated codecs.
@@ -83,6 +95,137 @@ describe('proto3 JSON conformance', () => {
     // arm survives depends on the order of the generated fromJSON body.
     it.fails('rejects more than one content arm', () => {
       expect(() => Part.fromJSON({ text: 'hello', url: 'https://example.com/x' })).toThrow();
+    });
+  });
+
+  describe('v1.1 fields', () => {
+    it('writes int64 generation as a string and reads string or number', () => {
+      const task = Task.fromJSON({ id: 't', generation: '7' });
+      expect(task.generation).toBe(7);
+      expect((Task.toJSON(task) as any).generation).toBe('7');
+      expect(TaskStatusUpdateEvent.fromJSON({ generation: 3 }).generation).toBe(3);
+    });
+
+    it('omits unset 1.1 fields so a 1.0 payload round-trips unchanged', () => {
+      const v10 = {
+        id: 't',
+        contextId: 'c',
+        status: { state: 'TASK_STATE_WORKING' },
+        artifacts: [{ artifactId: 'a', parts: [{ text: 'x' }] }],
+      };
+      expect(Task.toJSON(Task.fromJSON(v10))).toEqual(v10);
+    });
+
+    it('accepts objects built without the new optional fields', () => {
+      const task: Task = {
+        id: 't',
+        contextId: 'c',
+        status: undefined,
+        artifacts: [],
+        history: [],
+        metadata: undefined,
+      };
+      expect(Task.toJSON(task)).toEqual({ id: 't', contextId: 'c' });
+    });
+
+    it('round-trips the timeline and artifact generations', () => {
+      const json = {
+        id: 't',
+        timeline: [
+          { message: { messageId: 'm', role: 'ROLE_USER' }, generation: '1' },
+          { status: { state: 'TASK_STATE_WORKING' }, generation: '2' },
+        ],
+        artifacts: [
+          { artifactId: 'a', startGeneration: '3', endGeneration: '4', role: 'ROLE_USER' },
+        ],
+        generation: '4',
+      };
+      expect(Task.toJSON(Task.fromJSON(json))).toEqual(json);
+    });
+
+    it('fails open on unknown TimelineEntry kinds while keeping generation (§3.2.8)', () => {
+      const decoded = Task.fromJSON({
+        id: 't',
+        timeline: [{ futureKind: { value: 1 }, generation: '5' }],
+      });
+      expect(decoded.timeline).toEqual([{ entry: undefined, generation: 5 }]);
+    });
+
+    it('round-trips the new StreamResponse payloads', () => {
+      const messageUpdate = {
+        messageUpdate: { taskId: 't', message: { messageId: 'm' }, generation: '2' },
+      };
+      expect(StreamResponse.toJSON(StreamResponse.fromJSON(messageUpdate))).toEqual(messageUpdate);
+      const error = { error: { code: 'INVALID', referenceId: 'm' } };
+      expect(StreamResponse.toJSON(StreamResponse.fromJSON(error))).toEqual(error);
+    });
+
+    it('round-trips request fields', () => {
+      const send = {
+        artifactUpdates: [{ taskId: 't', artifact: { artifactId: 'a' } }],
+        configuration: { timelineLength: 5, ifGenerationMatch: '3' },
+      };
+      expect(SendMessageRequest.toJSON(SendMessageRequest.fromJSON(send))).toEqual(send);
+      const live = { subscribe: { id: 't', lastSeenGeneration: '9' } };
+      expect(StreamRequest.toJSON(StreamRequest.fromJSON(live))).toEqual(live);
+      const get = { id: 't', timelineLength: 0, currentGeneration: '2' };
+      expect(GetTaskRequest.toJSON(GetTaskRequest.fromJSON(get))).toEqual(get);
+      // Non-numeric JSON values must not coerce to 0/1 and bypass handler validation.
+      for (const badValue of ['', '   ', false, true, []] as unknown[]) {
+        expect(
+          GetTaskRequest.fromJSON({ id: 't', timelineLength: badValue }).timelineLength
+        ).toBeNaN();
+      }
+      expect(GetTaskRequest.fromJSON({ id: 't', timelineLength: '0' }).timelineLength).toBe(0);
+    });
+
+    it('round-trips the task model timestamps', () => {
+      const task = {
+        id: 't',
+        artifacts: [{ artifactId: 'a', updatedAt: '2026-01-02T03:04:05Z' }],
+        timeline: [
+          {
+            status: { state: 'TASK_STATE_WORKING' },
+            generation: '1',
+            timestamp: '2026-01-02T03:04:05Z',
+          },
+        ],
+        generation: '1',
+        updatedAt: '2026-01-02T03:04:05Z',
+        createdAt: '2026-01-01T00:00:00Z',
+      };
+      expect(Task.toJSON(Task.fromJSON(task))).toEqual(task);
+      const status = { taskId: 't', generation: '2', timestamp: '2026-01-02T03:04:06Z' };
+      expect(TaskStatusUpdateEvent.toJSON(TaskStatusUpdateEvent.fromJSON(status))).toEqual(status);
+      const message = { taskId: 't', generation: '3', timestamp: '2026-01-02T03:04:07Z' };
+      expect(TaskMessageUpdateEvent.toJSON(TaskMessageUpdateEvent.fromJSON(message))).toEqual(
+        message
+      );
+      expect(Task.fromJSON({ id: 't', updated_at: 'x', created_at: 'y' })).toMatchObject({
+        updatedAt: 'x',
+        createdAt: 'y',
+      });
+    });
+
+    it('round-trips the task view, by name or number, and omits it when unspecified', () => {
+      const send = { configuration: { taskView: 'TASK_VIEW_SUMMARY' } };
+      expect(SendMessageRequest.toJSON(SendMessageRequest.fromJSON(send))).toEqual(send);
+      expect(GetTaskRequest.fromJSON({ id: 't', view: 1 }).view).toBe(TaskView.TASK_VIEW_FULL);
+      expect(
+        GetTaskRequest.toJSON(GetTaskRequest.fromJSON({ id: 't', view: 'TASK_VIEW_FULL' }))
+      ).toEqual({ id: 't', view: 'TASK_VIEW_FULL' });
+      expect(ListTasksRequest.toJSON({ ...ListTasksRequest.fromJSON({}), view: 0 })).toEqual({});
+      expect(
+        SendMessageRequest.fromJSON({ configuration: { task_view: 2 } }).configuration?.taskView
+      ).toBe(TaskView.TASK_VIEW_SUMMARY);
+    });
+
+    it('sends a stream request message as `request`', () => {
+      const live = { request: { message: { messageId: 'm' } } };
+      expect(StreamRequest.toJSON(StreamRequest.fromJSON(live))).toEqual(live);
+      expect(
+        StreamRequest.fromJSON({ sendMessage: { message: { messageId: 'm' } } }).payload
+      ).toBeUndefined();
     });
   });
 });

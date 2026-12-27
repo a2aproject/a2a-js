@@ -10,7 +10,17 @@ export const protobufPackage = "lf.a2a.v1";
 
 /** Older protoc compilers don't understand edition yet. */
 
-/** Defines the possible lifecycle states of a `Task`. */
+/**
+ * Defines the possible lifecycle states of a `Task`.
+ *
+ * States are either terminal or non-terminal. Terminal states (COMPLETED,
+ * FAILED, CANCELED, REJECTED) end the task: the server accepts no further
+ * messages or updates for it. Non-terminal states, including the interrupted
+ * states INPUT_REQUIRED and AUTH_REQUIRED, leave the task lifecycle under the
+ * server's control: the server may continue processing the task and transition
+ * it to another state (including out of an interrupted state) without a message
+ * from the client, and may accept further messages.
+ */
 export enum TaskState {
   /** TASK_STATE_UNSPECIFIED - The task is in an unknown or indeterminate state. */
   TASK_STATE_UNSPECIFIED = 0,
@@ -48,6 +58,23 @@ export enum Role {
   UNRECOGNIZED = -1,
 }
 
+/**
+ * Defines which `Task` fields are returned to a client. Follows view
+ * enumeration pattern from [AIP-157](https://google.aip.dev/157).
+ */
+export enum TaskView {
+  /** TASK_VIEW_UNSPECIFIED - Not set. The request's default applies. */
+  TASK_VIEW_UNSPECIFIED = 0,
+  /** TASK_VIEW_FULL - All fields. */
+  TASK_VIEW_FULL = 1,
+  /**
+   * TASK_VIEW_SUMMARY - All fields except `artifacts`, `history`, and `timeline`. Fields added to
+   * `Task` in future versions may also be left out.
+   */
+  TASK_VIEW_SUMMARY = 2,
+  UNRECOGNIZED = -1,
+}
+
 /** Configuration of a send message request. */
 export interface SendMessageConfiguration {
   /**
@@ -63,10 +90,13 @@ export interface SendMessageConfiguration {
     | TaskPushNotificationConfig
     | undefined;
   /**
-   * The maximum number of most recent messages from the task's history to retrieve in
-   * the response. An unset value means the client does not impose any limit. A
-   * value of zero is a request to not include any messages. The server MUST NOT
-   * return more messages than the provided value, but MAY apply a lower limit.
+   * Deprecated: set `task_view` instead. The maximum number of most recent
+   * messages from the task's history to retrieve in the response. An unset value
+   * means the client does not impose any limit. A value of zero is a request to
+   * not include any messages. The server MUST NOT return more messages than the
+   * provided value, but MAY apply a lower limit. Removed in 2.0. See ADR-002.
+   *
+   * @deprecated
    */
   historyLength?:
     | number
@@ -79,6 +109,29 @@ export interface SendMessageConfiguration {
    * (`INPUT_REQUIRED`, `AUTH_REQUIRED`) state before returning.
    */
   returnImmediately: boolean;
+  /**
+   * Optional. If set, the server MUST reject the request with an appropriate
+   * error (HTTP 409 Conflict / gRPC ABORTED) if the task's
+   * current generation does not equal this value at the time the message is
+   * processed. Use this to implement optimistic concurrency control and
+   * prevent lost-update races when multiple clients interact with the same task.
+   */
+  ifGenerationMatch?:
+    | number
+    | undefined;
+  /**
+   * Optional. Controls which fields to return when the response includes a
+   * `Task`. Defaults to `TASK_VIEW_FULL`.
+   */
+  taskView?: TaskView;
+  /**
+   * Deprecated: set the task view instead. The maximum number of most recent
+   * `timeline` entries to return. Not part of the A2A 1.1 proto, so it is
+   * sent over JSON-RPC and REST only.
+   *
+   * @deprecated
+   */
+  timelineLength?: number | undefined;
 }
 
 /**
@@ -106,14 +159,56 @@ export interface Task {
   artifacts: Artifact[];
   /**
    * protolint:disable REPEATED_FIELD_NAMES_PLURALIZED
-   * The history of interactions from a `Task`.
+   * Deprecated: read the task `timeline` instead, which records the interaction
+   * (agent status entries and client messages) in generation order. Servers
+   * continue to populate `history` throughout the v1.x line for backward
+   * compatibility; it is removed in 2.0. See ADR-002.
+   *
+   * @deprecated
    */
   history: Message[];
+  /**
+   * Optional. The coherent, generation-ordered record of the interaction: agent
+   * status entries and client messages. Each status entry corresponds to a
+   * `TaskStatusUpdateEvent` already delivered on the wire, so no new event type
+   * is required to stream it. See ADR-002.
+   */
+  timeline?: TimelineEntry[];
   /**
    * protolint:enable REPEATED_FIELD_NAMES_PLURALIZED
    * A key/value object to store custom metadata about a task.
    */
-  metadata: { [key: string]: any } | undefined;
+  metadata:
+    | { [key: string]: any }
+    | undefined;
+  /**
+   * Sequentially increasing counter incremented by exactly 1 by the server on
+   * every state-changing mutation to this task, with each mutation mapping 1:1
+   * to one event. Mutations include: a status update recorded as a
+   * `TimelineEntry` (any `TaskStatusUpdateEvent`, including a progress message
+   * that does not change `TaskState`); and an `Artifact` addition or update.
+   * Starts at 1 when the task is created.
+   * May be used for event ordering, long-polling, and optimistic concurrency.
+   */
+  generation?: number;
+  /**
+   * ISO 8601 Timestamp when this task was last updated: the task's "last activity"
+   * time. The server MUST set it when the task is created and on every mutation
+   * that advances `generation`, whether that is a timeline entry or an artifact
+   * update, and MUST keep it non-decreasing. Informational — `generation`, not
+   * this value, orders events and guards concurrency.
+   * Example: "2023-10-27T10:00:00Z"
+   */
+  updatedAt?:
+    | string
+    | undefined;
+  /**
+   * ISO 8601 Timestamp when this task was created. The server SHOULD set it when
+   * the task is created, and it never changes afterwards. Being immutable, it is
+   * the key `ListTasks` orders by: a task cannot move between pages while a client
+   * is paging through results. Example: "2023-10-27T10:00:00Z"
+   */
+  createdAt?: string | undefined;
 }
 
 /** A container for the status of a task */
@@ -125,8 +220,14 @@ export interface TaskStatus {
     | Message
     | undefined;
   /**
-   * ISO 8601 Timestamp when the status was recorded.
-   * Example: "2023-10-27T10:00:00Z"
+   * Deprecated: read `TimelineEntry.timestamp` for a timeline entry's time,
+   * `TaskStatusUpdateEvent.timestamp` for a status event's time, or
+   * `Task.updated_at` for the task's last activity. Servers continue to populate
+   * this field throughout the v1.x line for backward compatibility; it is removed
+   * in 2.0.
+   * ISO 8601 Timestamp when the status was recorded. Example: "2023-10-27T10:00:00Z"
+   *
+   * @deprecated
    */
   timestamp: string | undefined;
 }
@@ -195,7 +296,10 @@ export interface Message {
 
 /** Artifacts represent task outputs. */
 export interface Artifact {
-  /** Unique identifier (e.g. UUID) for the artifact. It must be unique within a task. */
+  /**
+   * Unique identifier (e.g. UUID) for the artifact. It must be unique within a
+   * task, and identifies the artifact for updates regardless of who wrote it.
+   */
   artifactId: string;
   /** A human readable name for the artifact. */
   name: string;
@@ -209,6 +313,111 @@ export interface Artifact {
     | undefined;
   /** The URIs of extensions that are present or contributed to this Artifact. */
   extensions: string[];
+  /** Optional. The task `generation` at which this artifact first appeared. */
+  startGeneration?: number;
+  /**
+   * Optional. The task `generation` of the latest update to this artifact. Set
+   * together with `start_generation` when the artifact is created (the two are
+   * equal for an artifact written in a single update), then advanced to the
+   * `generation` of each later `TaskArtifactUpdateEvent` for this artifact. The
+   * update with `last_chunk` set to true fixes its final value.
+   */
+  endGeneration?: number;
+  /**
+   * Optional. Records who originally created this artifact, rather than acting
+   * as part of its identity. Servers populate it on stored and emitted
+   * `Artifact`s: `ROLE_USER` for client-written artifacts and `ROLE_AGENT` for
+   * agent outputs. Consumers treat `ROLE_UNSPECIFIED` as `ROLE_AGENT` for
+   * compatibility with artifacts written before 1.1.
+   */
+  role?: Role;
+  /**
+   * ISO 8601 Timestamp when this artifact was last created or updated; the server
+   * MUST set it, to the time of the latest chunk or revision (including for
+   * client-written artifacts). Because the whole `Artifact` travels in a
+   * `TaskArtifactUpdateEvent`, this is also that event's time, which is why the
+   * event carries no `timestamp` of its own. Informational: it is not an ordering
+   * key — `generation` orders artifacts. Example: "2023-10-27T10:00:00Z"
+   */
+  updatedAt?: string | undefined;
+}
+
+/**
+ * `TimelineEntry` is a single, generation-ordered entry in a task's timeline.
+ * The timeline is the coherent, replayable record of the interaction on the
+ * wire: agent status progression (each `TaskStatus` carrying the agent's
+ * `message` and state) interleaved with client messages, in the order they
+ * occurred. Agent status entries are delivered on the wire by the existing
+ * `TaskStatusUpdateEvent`, so the timeline needs no new event type. The `entry`
+ * is a `oneof` so additional entry kinds can be added later; clients MUST fail
+ * open and skip an entry whose `entry` kind they do not recognise (its
+ * `generation` is still accounted for). See ADR-002.
+ */
+export interface TimelineEntry {
+  /** The content of this timeline entry. */
+  entry?:
+    | //
+    /**
+     * A standalone message recorded in the timeline, used for client input
+     * (`ROLE_USER`). Agent messages are carried by `status` entries.
+     */
+    { $case: "message"; value: Message }
+    | //
+    /**
+     * An agent status recorded in the timeline: the state plus the agent's
+     * `message` at that point. Streamed via `TaskStatusUpdateEvent`.
+     */
+    { $case: "status"; value: TaskStatus }
+    | undefined;
+  /**
+   * The task's `generation` at the point this entry was appended. Entries are
+   * ordered by this value, establishing a total order independent of wall-clock
+   * time. These values are monotonic but NOT contiguous: other mutations
+   * (notably `Artifact` updates) also advance `generation`, so gaps between
+   * entries are expected, and artifacts are placed relative to entries via their
+   * `start_generation`/`end_generation` (see `Task.generation`).
+   */
+  generation: number;
+  /**
+   * ISO 8601 Timestamp when this entry was recorded; the server MUST set it on
+   * every timeline entry it returns. It equals the `timestamp` on the event that
+   * delivered this entry, so a timeline assembled from the stream matches one read
+   * from a snapshot. Informational only: entries are ordered by `generation`,
+   * never by this value. Replaces the deprecated `TaskStatus.timestamp`.
+   * Example: "2023-10-27T10:00:00Z"
+   */
+  timestamp?: string | undefined;
+}
+
+/**
+ * An event sent by the server to notify clients of a new message added to the task (e.g. client input).
+ * Emitted only to clients that negotiated a compatible protocol version (>= 1.1).
+ */
+export interface TaskMessageUpdateEvent {
+  /** The ID of the task that the message belongs to. */
+  taskId: string;
+  /** The ID of the context that this task belongs to. */
+  contextId: string;
+  /** The message that was appended to the task. */
+  message:
+    | Message
+    | undefined;
+  /** Optional. Metadata associated with the message update. */
+  metadata:
+    | { [key: string]: any }
+    | undefined;
+  /**
+   * The task's `generation` after this message was appended, allowing clients
+   * to order it correctly in the timeline and detect missed events.
+   */
+  generation: number;
+  /**
+   * ISO 8601 Timestamp when this mutation occurred; the server MUST set it.
+   * Informational only: events are ordered by `generation`, never by this value.
+   * A client folding this event into a local timeline uses it as the resulting
+   * `TimelineEntry.timestamp`. Example: "2023-10-27T10:00:00Z"
+   */
+  timestamp?: string | undefined;
 }
 
 /** An event sent by the agent to notify the client of a change in a task's status. */
@@ -222,7 +431,24 @@ export interface TaskStatusUpdateEvent {
     | TaskStatus
     | undefined;
   /** Optional. Metadata associated with the task update. */
-  metadata: { [key: string]: any } | undefined;
+  metadata:
+    | { [key: string]: any }
+    | undefined;
+  /**
+   * The task's generation after this update was applied. Clients can use this
+   * to detect missed events (a gap in generation values) and to correlate
+   * events with a specific task snapshot.
+   */
+  generation?: number;
+  /**
+   * ISO 8601 Timestamp when this mutation occurred; the server MUST set it.
+   * Informational only: events are ordered by `generation`, never by this value.
+   * A client folding this event into a local timeline uses it as the resulting
+   * `TimelineEntry.timestamp`. Replaces the deprecated `status.timestamp` as this
+   * event's time; while both are populated the two MUST be equal.
+   * Example: "2023-10-27T10:00:00Z"
+   */
+  timestamp?: string | undefined;
 }
 
 /** A task delta where an artifact has been generated. */
@@ -237,13 +463,21 @@ export interface TaskArtifactUpdateEvent {
     | undefined;
   /**
    * If true, the content of this artifact should be appended to a previously
-   * sent artifact with the same ID.
+   * sent artifact with the same `artifact_id`.
    */
   append: boolean;
   /** If true, this is the final chunk of the artifact. */
   lastChunk: boolean;
   /** Optional. Metadata associated with the artifact update. */
-  metadata: { [key: string]: any } | undefined;
+  metadata:
+    | { [key: string]: any }
+    | undefined;
+  /**
+   * The task's generation after this artifact update was applied. Clients can
+   * use this to detect missed events (a gap in generation values) and to
+   * correlate events with a specific task snapshot.
+   */
+  generation?: number;
 }
 
 /** Defines authentication details, used for push notifications. */
@@ -264,8 +498,9 @@ export interface AuthenticationInfo {
  */
 export interface AgentInterface {
   /**
-   * The URL where this interface is available. Must be a valid absolute HTTPS URL in production.
-   * Example: "https://api.example.com/a2a/v1", "https://grpc.example.com/a2a"
+   * The URL or address where this interface is available. For HTTP-based transports, must be a valid absolute
+   * HTTPS URL in production. For gRPC, the address should be in the format "hostname:port".
+   * Example: "https://api.example.com/a2a/v1", "grpc.example.com:443"
    */
   url: string;
   /**
@@ -274,7 +509,14 @@ export interface AgentInterface {
    * supported are `JSONRPC`, `GRPC` and `HTTP+JSON`.
    */
   protocolBinding: string;
-  /** Tenant ID to be used in the request when calling the agent. */
+  /**
+   * Optional. An opaque string used for routing requests to a specific agent
+   * or tenant when multiple agents are served behind a single A2A endpoint.
+   * When set, clients MUST include this value in the `tenant` field of all
+   * request messages sent to this interface. The server is responsible for
+   * interpreting the value and routing requests accordingly; the protocol
+   * does not define its format or semantics.
+   */
   tenant: string;
   /**
    * The version of the A2A protocol this interface exposes.
@@ -377,7 +619,14 @@ export interface AgentCapabilities {
   /** A list of protocol extensions supported by the agent. */
   extensions: AgentExtension[];
   /** Indicates if the agent supports providing an extended agent card when authenticated. */
-  extendedAgentCard?: boolean | undefined;
+  extendedAgentCard?:
+    | boolean
+    | undefined;
+  /**
+   * Indicates if the agent accepts client-written artifacts (`ROLE_USER`) in
+   * `SendMessageRequest.artifact_updates`.
+   */
+  userArtifacts?: boolean | undefined;
 }
 
 /** A declaration of a protocol extension supported by an Agent. */
@@ -432,7 +681,10 @@ export interface AgentCardSignature {
 
 /** A container associating a push notification configuration with a specific task. */
 export interface TaskPushNotificationConfig {
-  /** Optional. Tenant ID. */
+  /**
+   * Optional. Opaque routing identifier. Must match the `tenant` value from
+   * the selected `AgentInterface` in the Agent Card when that field is set.
+   */
   tenant: string;
   /**
    * The push notification configuration details.
@@ -446,7 +698,15 @@ export interface TaskPushNotificationConfig {
   /** A token unique for this task or session. */
   token: string;
   /** Authentication information required to send the notification. */
-  authentication: AuthenticationInfo | undefined;
+  authentication:
+    | AuthenticationInfo
+    | undefined;
+  /**
+   * Optional. The A2A protocol version to use when delivering the notification.
+   * Defaults to the version of the request that created the configuration,
+   * or "1.0" if unset.
+   */
+  protocolVersion?: string;
 }
 
 /**
@@ -679,9 +939,16 @@ export interface DeviceCodeOAuthFlow_ScopesEntry {
 
 /** Represents a request for the `SendMessage` method. */
 export interface SendMessageRequest {
-  /** Optional. Tenant ID, provided as a path parameter. */
+  /**
+   * Optional. Opaque routing identifier. Must match the `tenant` value from
+   * the selected `AgentInterface` in the Agent Card when that field is set.
+   */
   tenant: string;
-  /** The message to send to the agent. */
+  /**
+   * The message to send to the agent. Required when creating a task (when no
+   * `task_id` is provided); may be omitted only when sending `artifact_updates`
+   * to an existing task.
+   */
   message:
     | Message
     | undefined;
@@ -690,27 +957,98 @@ export interface SendMessageRequest {
     | SendMessageConfiguration
     | undefined;
   /** A flexible key-value map for passing additional context or parameters. */
-  metadata: { [key: string]: any } | undefined;
+  metadata:
+    | { [key: string]: any }
+    | undefined;
+  /**
+   * Optional. Client-written artifact updates to send alongside `message` (for
+   * example, initial input artifacts when creating a task) or on their own to
+   * an existing task. Requires `AgentCard.capabilities.user_artifacts` to be
+   * `true`. The `generation` field on each update is owned by the server:
+   * clients MUST leave it unset and servers MUST ignore any value sent.
+   */
+  artifactUpdates?: TaskArtifactUpdateEvent[];
+}
+
+/**
+ * A wrapper object used in streaming operations to encapsulate different types of client input.
+ * New `payload` kinds MAY be added in future minor versions. A server that
+ * receives a request whose payload kind it does not recognise MUST reject that
+ * request (on a live stream, with a `StreamError`) rather than terminating the
+ * stream.
+ */
+export interface StreamRequest {
+  /**
+   * Optional. Opaque routing identifier. Must match the `tenant` value from
+   * the selected `AgentInterface` in the Agent Card when that field is set.
+   */
+  tenant: string;
+  /** The payload of the stream request. */
+  payload?:
+    | //
+    /**
+     * Send a message and/or client-written artifact updates on the stream,
+     * optionally with per-request configuration.
+     */
+    { $case: "request"; value: SendMessageRequest }
+    | //
+    /**
+     * Attach to an existing task. Only valid as the first request of a stream;
+     * a server that receives it later MUST reject it with a `StreamError`.
+     */
+    { $case: "subscribe"; value: SubscribeToTaskRequest }
+    | undefined;
 }
 
 /** Represents a request for the `GetTask` method. */
 export interface GetTaskRequest {
-  /** Optional. Tenant ID, provided as a path parameter. */
+  /**
+   * Optional. Opaque routing identifier. Must match the `tenant` value from
+   * the selected `AgentInterface` in the Agent Card when that field is set.
+   */
   tenant: string;
   /** The resource ID of the task to retrieve. */
   id: string;
   /**
-   * The maximum number of most recent messages from the task's history to retrieve. An
-   * unset value means the client does not impose any limit. A value of zero is
-   * a request to not include any messages. The server MUST NOT return more
-   * messages than the provided value, but MAY apply a lower limit.
+   * Deprecated: set `view` instead. The maximum number of most recent
+   * messages from the task's history to retrieve. An unset value means the
+   * client does not impose any limit. A value of zero is a request to not
+   * include any messages. The server MUST NOT return more messages than the
+   * provided value, but MAY apply a lower limit. Removed in 2.0. See ADR-002.
+   *
+   * @deprecated
    */
-  historyLength?: number | undefined;
+  historyLength?:
+    | number
+    | undefined;
+  /**
+   * Optional. If set, the server SHOULD NOT return until the task's generation
+   * is strictly greater than this value, enabling efficient long-polling.
+   * The server MAY return earlier (e.g. on timeout) with the current task state.
+   * If the task's current generation already exceeds this value the server
+   * MUST return immediately.
+   */
+  currentGeneration?:
+    | number
+    | undefined;
+  /** Optional. Controls which task fields to return. Defaults to `TASK_VIEW_FULL`. */
+  view?: TaskView;
+  /**
+   * Deprecated: set the task view instead. The maximum number of most recent
+   * `timeline` entries to return. Not part of the A2A 1.1 proto, so it is
+   * sent over JSON-RPC and REST only.
+   *
+   * @deprecated
+   */
+  timelineLength?: number | undefined;
 }
 
 /** Parameters for listing tasks with optional filtering criteria. */
 export interface ListTasksRequest {
-  /** Tenant ID, provided as a path parameter. */
+  /**
+   * Optional. Opaque routing identifier. Must match the `tenant` value from
+   * the selected `AgentInterface` in the Agent Card when that field is set.
+   */
   tenant: string;
   /** Filter tasks by context ID to get tasks from a specific conversation or session. */
   contextId: string;
@@ -731,22 +1069,51 @@ export interface ListTasksRequest {
    * Provide this to retrieve the subsequent page.
    */
   pageToken: string;
-  /** The maximum number of messages to include in each task's history. */
+  /**
+   * Deprecated: set `view` instead. The maximum number of messages to
+   * include in each task's history. Removed in 2.0. See ADR-002.
+   *
+   * @deprecated
+   */
   historyLength?:
     | number
     | undefined;
   /**
+   * Deprecated: this filters on `TaskStatus.timestamp`, which is itself
+   * deprecated. Servers continue to honour it throughout the v1.x line; both are
+   * removed in 2.0.
    * Filter tasks which have a status updated after the provided timestamp in ISO 8601 format (e.g., "2023-10-27T10:00:00Z").
    * Only tasks with a status timestamp time greater than or equal to this value will be returned.
+   *
+   * @deprecated
    */
   statusTimestampAfter:
     | string
     | undefined;
   /**
-   * Whether to include artifacts in the returned tasks.
-   * Defaults to false to reduce payload size.
+   * Deprecated: use `view` instead. Whether to include artifacts in the returned tasks.
+   * Defaults to false to reduce payload size. Ignored when `view` is set.
+   *
+   * @deprecated
    */
-  includeArtifacts?: boolean | undefined;
+  includeArtifacts?:
+    | boolean
+    | undefined;
+  /**
+   * Optional. Controls which task fields to return. If unset, the server
+   * defaults to compatibility behavior where artifact and history inclusion
+   * are controlled by `include_artifacts` and `history_length` respectively,
+   * and `timeline` is not returned.
+   */
+  view?: TaskView;
+  /**
+   * Deprecated: set the task view instead. The maximum number of most recent
+   * `timeline` entries to return. Not part of the A2A 1.1 proto, so it is
+   * sent over JSON-RPC and REST only.
+   *
+   * @deprecated
+   */
+  timelineLength?: number | undefined;
 }
 
 /** Result object for `ListTasks` method containing an array of tasks and pagination information. */
@@ -763,7 +1130,10 @@ export interface ListTasksResponse {
 
 /** Represents a request for the `CancelTask` method. */
 export interface CancelTaskRequest {
-  /** Optional. Tenant ID, provided as a path parameter. */
+  /**
+   * Optional. Opaque routing identifier. Must match the `tenant` value from
+   * the selected `AgentInterface` in the Agent Card when that field is set.
+   */
   tenant: string;
   /** The resource ID of the task to cancel. */
   id: string;
@@ -773,7 +1143,10 @@ export interface CancelTaskRequest {
 
 /** Represents a request for the `GetTaskPushNotificationConfig` method. */
 export interface GetTaskPushNotificationConfigRequest {
-  /** Optional. Tenant ID, provided as a path parameter. */
+  /**
+   * Optional. Opaque routing identifier. Must match the `tenant` value from
+   * the selected `AgentInterface` in the Agent Card when that field is set.
+   */
   tenant: string;
   /** The parent task resource ID. */
   taskId: string;
@@ -783,7 +1156,10 @@ export interface GetTaskPushNotificationConfigRequest {
 
 /** Represents a request for the `DeleteTaskPushNotificationConfig` method. */
 export interface DeleteTaskPushNotificationConfigRequest {
-  /** Optional. Tenant ID, provided as a path parameter. */
+  /**
+   * Optional. Opaque routing identifier. Must match the `tenant` value from
+   * the selected `AgentInterface` in the Agent Card when that field is set.
+   */
   tenant: string;
   /** The parent task resource ID. */
   taskId: string;
@@ -793,15 +1169,28 @@ export interface DeleteTaskPushNotificationConfigRequest {
 
 /** Represents a request for the `SubscribeToTask` method. */
 export interface SubscribeToTaskRequest {
-  /** Optional. Tenant ID, provided as a path parameter. */
+  /**
+   * Optional. Opaque routing identifier. Must match the `tenant` value from
+   * the selected `AgentInterface` in the Agent Card when that field is set.
+   */
   tenant: string;
   /** The resource ID of the task to subscribe to. */
   id: string;
+  /**
+   * Optional. A hint to resume after this `generation`: when set, the server
+   * MUST either continue the stream from that `generation` or open with a
+   * `Task` snapshot. When unset, the server MUST open with a `Task` snapshot
+   * and stream onward from it.
+   */
+  lastSeenGeneration?: number | undefined;
 }
 
 /** Represents a request for the `ListTaskPushNotificationConfigs` method. */
 export interface ListTaskPushNotificationConfigsRequest {
-  /** Optional. Tenant ID, provided as a path parameter. */
+  /**
+   * Optional. Opaque routing identifier. Must match the `tenant` value from
+   * the selected `AgentInterface` in the Agent Card when that field is set.
+   */
   tenant: string;
   /** The parent task resource ID. */
   taskId: string;
@@ -813,7 +1202,10 @@ export interface ListTaskPushNotificationConfigsRequest {
 
 /** Represents a request for the `GetExtendedAgentCard` method. */
 export interface GetExtendedAgentCardRequest {
-  /** Optional. Tenant ID, provided as a path parameter. */
+  /**
+   * Optional. Opaque routing identifier. Must match the `tenant` value from
+   * the selected `AgentInterface` in the Agent Card when that field is set.
+   */
   tenant: string;
 }
 
@@ -830,7 +1222,12 @@ export interface SendMessageResponse {
     | undefined;
 }
 
-/** A wrapper object used in streaming operations to encapsulate different types of response data. */
+/**
+ * A wrapper object used in streaming operations to encapsulate different types of response data.
+ * New `payload` kinds MAY be added in future minor versions. A client that
+ * receives a response whose payload kind it does not recognise MUST skip it and
+ * continue reading the stream, rather than failing or closing the stream.
+ */
 export interface StreamResponse {
   /** The payload of the stream response. */
   payload?:
@@ -846,7 +1243,44 @@ export interface StreamResponse {
     | //
     /** An event indicating a task artifact update. */
     { $case: "artifactUpdate"; value: TaskArtifactUpdateEvent }
+    | //
+    /** An event indicating a new message was appended to the task (e.g. client input). */
+    { $case: "messageUpdate"; value: TaskMessageUpdateEvent }
+    | //
+    /** A non-fatal rejection of a single client request on the uplink. */
+    { $case: "error"; value: StreamError }
     | undefined;
+}
+
+/**
+ * A non-fatal, stream-local in-band rejection reported on a live stream. It
+ * rejects a single client request without terminating the stream, so the client
+ * can correct and retry. A `StreamError` does not mutate task state: it is
+ * never recorded in `Task.timeline`, never increments `Task.generation`, and is
+ * returned only to the caller that sent the rejected request (never delivered
+ * to other subscribers or push notification webhooks). Conditions that make the
+ * stream itself unusable remain transport-level errors and close the stream as
+ * before.
+ */
+export interface StreamError {
+  /** The ID of the task the rejected request applied to, when known. */
+  taskId: string;
+  /**
+   * A machine-readable identifier for the rejection, using the same codes as
+   * the equivalent unary operation (e.g. `INVALID_ARGUMENT` for a malformed
+   * request, `UNAVAILABLE` when the agent is not accepting input right now).
+   */
+  code: string;
+  /** A human readable description of why the request was rejected. */
+  message: string;
+  /**
+   * Optional. The `message_id` of the rejected client `Message`, or the
+   * `artifact_id` of the rejected artifact update, so the client can correlate
+   * the rejection with what it sent.
+   */
+  referenceId: string;
+  /** Optional. Metadata associated with the rejection. */
+  metadata: { [key: string]: any } | undefined;
 }
 
 /**

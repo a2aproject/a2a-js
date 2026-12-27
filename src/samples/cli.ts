@@ -138,6 +138,16 @@ function fetchWithHeaders(headers: ServiceParameters): typeof fetch {
 }
 
 // --- State ---
+// Interrupted tasks can be resumed. Terminal tasks only carry the context forward.
+function isTerminal(state: TaskState | undefined): boolean {
+  return (
+    state === TaskState.TASK_STATE_COMPLETED ||
+    state === TaskState.TASK_STATE_FAILED ||
+    state === TaskState.TASK_STATE_CANCELED ||
+    state === TaskState.TASK_STATE_REJECTED
+  );
+}
+
 let currentTaskId: string | undefined = undefined; // Initialize as undefined
 let currentContextId: string | undefined = undefined; // Initialize as undefined
 
@@ -446,12 +456,7 @@ async function main() {
             const typedEvent = payload.value as TaskStatusUpdateEvent;
             printAgentEvent(AgentEvent.statusUpdate(typedEvent));
 
-            if (
-              typedEvent.status?.state === TaskState.TASK_STATE_COMPLETED ||
-              typedEvent.status?.state === TaskState.TASK_STATE_FAILED ||
-              typedEvent.status?.state === TaskState.TASK_STATE_CANCELED ||
-              typedEvent.status?.state === TaskState.TASK_STATE_REJECTED
-            ) {
+            if (isTerminal(typedEvent.status?.state)) {
               console.log(
                 colorize(
                   'yellow',
@@ -493,7 +498,9 @@ async function main() {
             console.log(
               `${prefix} ${colorize('blue', 'ℹ️ Task Stream Event:')} ID: ${task.id}, Context: ${task.contextId}, Status: ${taskStateToJSON(task.status!.state)}`
             );
-            if (task.id !== currentTaskId) {
+            if (isTerminal(task.status?.state)) {
+              currentTaskId = undefined;
+            } else if (task.id !== currentTaskId) {
               console.log(
                 colorize('dim', `   Task ID updated from ${currentTaskId || 'N/A'} to ${task.id}`)
               );

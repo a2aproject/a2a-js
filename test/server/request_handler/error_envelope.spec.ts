@@ -104,6 +104,29 @@ describe('DefaultRequestHandler synthetic error Task id (blocking path)', () => 
     expect(result.status.state).toBe(TaskState.TASK_STATE_FAILED);
   });
 
+  it('executor that throws synchronously returns the FAILED Task and releases the bus', async () => {
+    let observedRequestTaskId = '';
+    mockExecutor.execute.mockImplementation((ctx) => {
+      observedRequestTaskId = ctx.taskId;
+      throw new Error('thrown before returning a promise');
+    });
+
+    const result = (await handler.sendMessage(
+      {
+        message: makeMessage('msg-err-sync', 'kick off'),
+        tenant: '',
+        configuration: undefined,
+        metadata: {},
+      },
+      serverContext
+    )) as Task;
+
+    expect(result.id).toBe(observedRequestTaskId);
+    expect(result.status.state).toBe(TaskState.TASK_STATE_FAILED);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(eventBusManager.getByTaskId(observedRequestTaskId, serverContext)).toBeUndefined();
+  });
+
   it('synthetic Task id matches the explicit taskId the client supplied on the incoming message', async () => {
     // Prime the store so _createRequestContext finds the existing task.
     const existingTaskId = 'client-supplied-task-id';

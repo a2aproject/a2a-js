@@ -2,13 +2,21 @@ import {
   Artifact,
   Message,
   Task,
+  TaskState,
+  TaskStatus,
   TaskStatusUpdateEvent,
   TaskArtifactUpdateEvent,
+  TimelineEntry,
 } from '../index.js';
 import { ServerCallContext } from './context.js';
-import { AgentExecutionEvent, assertUnreachableEvent } from './events/execution_event_bus.js';
+import {
+  AgentExecutionEvent,
+  AgentEvent,
+  assertUnreachableEvent,
+} from './events/execution_event_bus.js';
 import { TaskStore } from './store.js';
 import { TERMINAL_STATE_LIST } from './utils.js';
+import type { PluginManager, TaskEventInfo } from '../plugins/types.js';
 
 /**
  * Per-(tenant, owner, taskId) write serializer shared across every
@@ -56,6 +64,101 @@ async function serializeByScope<T>(key: string, fn: () => Promise<T>): Promise<T
 }
 
 /**
+ * Runs `fn` under the same per-task write lock {@link ResultManager} uses,
+ * for writes made outside it (the follow-up message append in
+ * `DefaultRequestHandler`), so their load-modify-save can't race a drain.
+ */
+export function withTaskWriteLock<T>(
+  context: ServerCallContext,
+  taskId: string,
+  fn: () => Promise<T>
+): Promise<T> {
+  return serializeByScope(lockKey(context, taskId), fn);
+}
+
+/** Advances a task's `generation` by one and returns it; a task stored before v1.1 starts at 1. */
+export function advanceGeneration(task: Task): number {
+  task.generation = (task.generation ?? 0) + 1;
+  return task.generation;
+}
+
+function stampArtifactGeneration(
+  artifact: Artifact,
+  startGeneration: number,
+  endGeneration: number
+): Artifact {
+  artifact.startGeneration = startGeneration;
+  artifact.endGeneration = endGeneration;
+  return artifact;
+}
+
+function sameStatus(left: TaskStatus | undefined, right: TaskStatus | undefined): boolean {
+  if (!left || !right) {
+    return left === right;
+  }
+  return JSON.stringify(TaskStatus.toJSON(left)) === JSON.stringify(TaskStatus.toJSON(right));
+}
+
+function stableStringify(value: unknown): string {
+  return JSON.stringify(value, (_key, entryValue: unknown) => {
+    if (entryValue && typeof entryValue === 'object' && !Array.isArray(entryValue)) {
+      const sorted: Record<string, unknown> = {};
+      for (const propKey of Object.keys(entryValue).sort()) {
+        sorted[propKey] = (entryValue as Record<string, unknown>)[propKey];
+      }
+      return sorted;
+    }
+    return entryValue;
+  });
+}
+
+function stripEmptyMetadata(record: Record<string, unknown>): void {
+  const metadata = record.metadata;
+  if (
+    metadata &&
+    typeof metadata === 'object' &&
+    !Array.isArray(metadata) &&
+    Object.values(metadata).every((entryValue) => entryValue === undefined)
+  ) {
+    delete record.metadata;
+  }
+}
+
+function artifactContentKey(artifact: Artifact): string {
+  const json = Artifact.toJSON(artifact) as Record<string, unknown>;
+  delete json.startGeneration;
+  delete json.endGeneration;
+  stripEmptyMetadata(json);
+  if (Array.isArray(json.parts)) {
+    for (const part of json.parts) {
+      if (part && typeof part === 'object') {
+        stripEmptyMetadata(part as Record<string, unknown>);
+      }
+    }
+  }
+  return stableStringify(json);
+}
+
+/** Returns a shallow copy of `event` with `generation` set; messages are returned as is. */
+function withGeneration(
+  event: AgentExecutionEvent,
+  generation: number | undefined
+): AgentExecutionEvent {
+  switch (event.kind) {
+    case 'message':
+      return event;
+    case 'task':
+      return AgentEvent.task({ ...event.data, generation });
+    case 'statusUpdate':
+      return AgentEvent.statusUpdate({ ...event.data, generation });
+    case 'artifactUpdate':
+      return AgentEvent.artifactUpdate({ ...event.data, generation });
+    default:
+      assertUnreachableEvent(event);
+  }
+}
+
+/**
  * Tracks the in-flight task/message state for a single A2A request and
  * persists updates to the {@link TaskStore}.
  *
@@ -73,17 +176,20 @@ async function serializeByScope<T>(key: string, fn: () => Promise<T>): Promise<T
 export class ResultManager {
   private readonly taskStore: TaskStore;
   private readonly serverCallContext: ServerCallContext;
+  private readonly plugins?: PluginManager;
 
   private currentTask?: Task;
   private latestUserMessage?: Message;
   private finalMessageResult?: Message;
+  private pendingReport?: TaskEventInfo;
   // taskId of the last event processed under the lock, used to warn if
   // an executor switches tasks mid-stream on the same RM.
   private lastSeenTaskId?: string;
 
-  constructor(taskStore: TaskStore, serverCallContext: ServerCallContext) {
+  constructor(taskStore: TaskStore, serverCallContext: ServerCallContext, plugins?: PluginManager) {
     this.taskStore = taskStore;
     this.serverCallContext = serverCallContext;
+    this.plugins = plugins;
   }
 
   public setContext(latestUserMessage: Message): void {
@@ -96,8 +202,34 @@ export class ResultManager {
    * Store-touching branches run under a per-(tenant, owner, taskId) lock
    * so concurrent RMs linearize their load-merge-save sequences. The
    * `message` branch is in-memory only and intentionally unlocked.
+   *
+   * Returns a copy of `event` carrying the task's new `generation` when
+   * persisted, or `event` unchanged when nothing was written (e.g. a
+   * standalone message or an ignored update). The input object is never
+   * mutated.
    */
-  public async processEvent(event: AgentExecutionEvent): Promise<void> {
+  public async processEvent(event: AgentExecutionEvent): Promise<AgentExecutionEvent> {
+    let report: TaskEventInfo | undefined;
+    try {
+      await this.applyEvent(event);
+    } finally {
+      report = this.pendingReport;
+      this.pendingReport = undefined;
+    }
+    // Report outside the lock, so a hook may write to the same task without deadlocking.
+    if (report && this.plugins?.hasTaskHooks) {
+      await this.plugins.onTaskEvent(report);
+    }
+    if (report?.event) {
+      return report.event;
+    }
+    // An unchanged Task snapshot echo skips saving but still returns the persisted Task snapshot.
+    return event.kind === 'task' && this.currentTask
+      ? AgentEvent.task(structuredClone(this.currentTask))
+      : event;
+  }
+
+  private async applyEvent(event: AgentExecutionEvent): Promise<void> {
     switch (event.kind) {
       case 'message': {
         // Final-result messages may be returned to callers verbatim, so
@@ -181,39 +313,103 @@ export class ResultManager {
     // Deep-clone the incoming Task so further executor mutations can't
     // leak into our state.
     const mergedTask: Task = structuredClone(taskEvent);
+    const persisted = persistedTask?.id === taskEvent.id ? persistedTask : undefined;
+    // The server owns `generation` and `timeline`; start from persisted state.
+    mergedTask.generation = persisted?.generation;
 
-    if (persistedTask && persistedTask.id === taskEvent.id) {
+    if (persisted) {
       // Preserve persisted history when the incoming event omits it. If
       // the incoming event carries its own history, treat it as
       // authoritative (the executor is responsible for what's persisted).
-      if ((!mergedTask.history || mergedTask.history.length === 0) && persistedTask.history) {
-        mergedTask.history = structuredClone(persistedTask.history);
+      if ((!mergedTask.history || mergedTask.history.length === 0) && persisted.history) {
+        mergedTask.history = structuredClone(persisted.history);
       }
 
-      // Merge artifacts by `artifactId`; incoming wins for collisions.
-      mergedTask.artifacts = this.mergeArtifacts(persistedTask.artifacts, taskEvent.artifacts);
-
-      // Merge metadata; incoming wins for key collisions.
-      if (persistedTask.metadata || taskEvent.metadata) {
+      // Merge metadata; incoming wins for key collisions. Leave `undefined` when
+      // persisted has no metadata and incoming only carries an empty `{}` placeholder.
+      if (persisted.metadata || Object.keys(taskEvent.metadata ?? {}).length > 0) {
         mergedTask.metadata = {
-          ...structuredClone(persistedTask.metadata ?? {}),
+          ...structuredClone(persisted.metadata ?? {}),
           ...structuredClone(taskEvent.metadata ?? {}),
         };
+      } else {
+        mergedTask.metadata = undefined;
       }
     }
 
-    // Ensure the latest user message is in history. Clone again so the
-    // same reference can't be shared between the history array and the
-    // `latestUserMessage` slot when the same RM handles multiple events.
+    const timeline: TimelineEntry[] = persisted?.timeline
+      ? structuredClone(persisted.timeline)
+      : [];
+
+    // Ensure the latest user message is in history and timeline. Clone again so the
+    // same reference can't be shared between arrays and `latestUserMessage`.
+    let mutated = false;
+    let userMessageAdded = false;
     if (this.latestUserMessage) {
       const latest = this.latestUserMessage;
       if (!mergedTask.history?.find((msg) => msg.messageId === latest.messageId)) {
         mergedTask.history = [structuredClone(latest), ...(mergedTask.history || [])];
       }
+      const alreadyInTimeline = timeline.some(
+        (entry) =>
+          entry.entry?.$case === 'message' && entry.entry.value.messageId === latest.messageId
+      );
+      if (!alreadyInTimeline) {
+        const generation = advanceGeneration(mergedTask);
+        timeline.push({ entry: { $case: 'message', value: structuredClone(latest) }, generation });
+        userMessageAdded = true;
+        mutated = true;
+      }
+    }
+
+    // Merge artifacts after the user message so new/updated artifacts interleave
+    // between client input and the task's resulting status (§3.2.8).
+    mergedTask.artifacts = this.mergeArtifacts(persisted?.artifacts, taskEvent.artifacts, () => {
+      mutated = true;
+      return advanceGeneration(mergedTask);
+    });
+
+    // Omit bare SUBMITTED on creation when the user message already holds generation 1,
+    // so every timeline entry has a unique generation (§3.2.8). On existing tasks, only
+    // record a changed status, never an unchanged snapshot echo.
+    const status = mergedTask.status;
+    const isBareSubmitted = status?.state === TaskState.TASK_STATE_SUBMITTED && !status.message;
+    const shouldRecordStatus = persisted
+      ? !sameStatus(status, persisted.status)
+      : !userMessageAdded || !isBareSubmitted;
+    if (status && shouldRecordStatus) {
+      const generation = advanceGeneration(mergedTask);
+      timeline.push({
+        entry: { $case: 'status', value: structuredClone(status) },
+        generation,
+      });
+      mutated = true;
+    }
+    if (timeline.length > 0) {
+      mergedTask.timeline = timeline;
+    } else {
+      delete mergedTask.timeline;
+    }
+
+    // Advance generation for non-timeline mutations (e.g. metadata) and ensure new tasks
+    // start at 1; skip saving on an unchanged snapshot echo (§3.2.7).
+    if (!mutated) {
+      const isUnchangedEcho =
+        persisted !== undefined &&
+        JSON.stringify(Task.toJSON({ ...mergedTask, timeline: undefined })) ===
+          JSON.stringify(Task.toJSON({ ...persisted, timeline: undefined }));
+      if (isUnchangedEcho) {
+        this.currentTask = mergedTask;
+        return;
+      }
+      advanceGeneration(mergedTask);
     }
 
     this.currentTask = mergedTask;
-    await this.saveCurrentTask();
+    await this.saveCurrentTask(
+      AgentEvent.task(structuredClone(mergedTask)),
+      persisted?.status?.state
+    );
   }
 
   /**
@@ -261,6 +457,8 @@ export class ResultManager {
       return;
     }
 
+    const generation = advanceGeneration(task);
+
     // Clone the incoming status so caller-side mutation can't drift state.
     task.status = structuredClone(updateEvent.status);
 
@@ -278,8 +476,14 @@ export class ResultManager {
         task.history = [...(task.history || []), structuredClone(update)];
       }
     }
+    if (task.status) {
+      task.timeline = [
+        ...(task.timeline ?? []),
+        { entry: { $case: 'status', value: structuredClone(task.status) }, generation },
+      ];
+    }
     this.currentTask = task;
-    await this.saveCurrentTask();
+    await this.saveCurrentTask(AgentEvent.statusUpdate(updateEvent), persistedState);
   }
 
   private async applyArtifactUpdate(artifactEvent: TaskArtifactUpdateEvent): Promise<void> {
@@ -294,17 +498,24 @@ export class ResultManager {
       return;
     }
 
+    const generation = advanceGeneration(task);
+
     if (!task.artifacts) {
       task.artifacts = [];
     }
     const existingArtifactIndex = task.artifacts.findIndex(
       (art) => art.artifactId === artifact.artifactId
     );
+    let startGeneration = generation;
+    let resolvedRole = artifact.role;
     if (existingArtifactIndex !== -1) {
+      const existingArtifact = task.artifacts[existingArtifactIndex];
+      startGeneration = existingArtifact.startGeneration || generation;
+      // Original creator role wins once set (§3.2.1); incoming fills in if unset.
+      resolvedRole = existingArtifact.role || artifact.role;
       if (artifactEvent.append) {
         // Clone incoming parts/metadata so the persisted artifact owns
         // its own deep copies.
-        const existingArtifact = task.artifacts[existingArtifactIndex];
         existingArtifact.parts = [
           ...(existingArtifact.parts || []),
           ...structuredClone(artifact.parts || []),
@@ -316,11 +527,21 @@ export class ResultManager {
             ...existingArtifact.metadata,
             ...structuredClone(artifact.metadata),
           };
+        if (resolvedRole) existingArtifact.role = resolvedRole;
+        stampArtifactGeneration(existingArtifact, startGeneration, generation);
       } else {
-        task.artifacts[existingArtifactIndex] = structuredClone(artifact);
+        const replaced = stampArtifactGeneration(
+          structuredClone(artifact),
+          startGeneration,
+          generation
+        );
+        if (resolvedRole) replaced.role = resolvedRole;
+        task.artifacts[existingArtifactIndex] = replaced;
       }
     } else {
-      task.artifacts.push(structuredClone(artifact));
+      task.artifacts.push(
+        stampArtifactGeneration(structuredClone(artifact), generation, generation)
+      );
     }
 
     // Merge event-level metadata into the task; incoming wins for collisions.
@@ -331,8 +552,20 @@ export class ResultManager {
       };
     }
 
+    // Stamp generation bounds onto a copy of the outgoing event's artifact (§3.2.1, §3.2.8)
+    // without mutating the shared object published on the bus.
+    const stampedArtifact = stampArtifactGeneration(
+      structuredClone(artifact),
+      startGeneration,
+      generation
+    );
+    if (resolvedRole) stampedArtifact.role = resolvedRole;
+
     this.currentTask = task;
-    await this.saveCurrentTask();
+    await this.saveCurrentTask(
+      AgentEvent.artifactUpdate({ ...artifactEvent, artifact: stampedArtifact }),
+      task.status?.state
+    );
   }
 
   /**
@@ -343,13 +576,11 @@ export class ResultManager {
    */
   private mergeArtifacts(
     persisted: Artifact[] | undefined,
-    incoming: Artifact[] | undefined
+    incoming: Artifact[] | undefined,
+    nextGeneration: () => number
   ): Artifact[] {
-    if (!persisted || persisted.length === 0) {
-      return incoming ? structuredClone(incoming) : [];
-    }
     if (!incoming || incoming.length === 0) {
-      return structuredClone(persisted);
+      return persisted ? structuredClone(persisted) : [];
     }
 
     const incomingById = new Map<string, Artifact>();
@@ -357,30 +588,54 @@ export class ResultManager {
       incomingById.set(art.artifactId, art);
     }
 
-    const merged: Artifact[] = persisted.map((art) =>
-      structuredClone(incomingById.get(art.artifactId) ?? art)
-    );
-    const seenIds = new Set(persisted.map((art) => art.artifactId));
-    for (const art of incoming) {
-      if (!seenIds.has(art.artifactId)) {
-        merged.push(structuredClone(art));
+    const merged: Artifact[] = (persisted ?? []).map((art) => {
+      const replacement = incomingById.get(art.artifactId);
+      incomingById.delete(art.artifactId);
+      if (!replacement) {
+        return structuredClone(art);
       }
+      const resolvedRole = art.role || replacement.role;
+      const candidate = resolvedRole ? { ...replacement, role: resolvedRole } : replacement;
+      if (artifactContentKey(candidate) === artifactContentKey(art)) {
+        return structuredClone(art);
+      }
+      const generation = nextGeneration();
+      return stampArtifactGeneration(
+        structuredClone(candidate),
+        art.startGeneration || generation,
+        generation
+      );
+    });
+    for (const art of incomingById.values()) {
+      const generation = nextGeneration();
+      merged.push(stampArtifactGeneration(structuredClone(art), generation, generation));
     }
     return merged;
   }
 
-  private async saveCurrentTask(): Promise<void> {
-    if (this.currentTask) {
-      await this.taskStore.save(this.currentTask, this.serverCallContext);
+  private async saveCurrentTask(
+    event: AgentExecutionEvent,
+    fromState: TaskState | undefined
+  ): Promise<void> {
+    const task = this.currentTask;
+    if (!task) {
+      return;
     }
+    await this.taskStore.save(task, this.serverCallContext);
+    this.pendingReport = {
+      taskId: task.id,
+      fromState,
+      toState: task.status?.state ?? TaskState.TASK_STATE_UNSPECIFIED,
+      event: withGeneration(event, task.generation),
+      task,
+      context: this.serverCallContext,
+    };
   }
 
   /**
    * Returns the final result (Message or Task) after the event stream
-   * has been fully processed. Returns the internally-tracked object
-   * directly (not a clone) so downstream callers can apply in-place
-   * edits; safe because RMs are scoped to a single request and discarded
-   * immediately after.
+   * has been fully processed. Returns the internally-tracked reference,
+   * so callers that trim or mutate the response must clone it first.
    */
   public getFinalResult(): Message | Task | undefined {
     if (this.finalMessageResult) {

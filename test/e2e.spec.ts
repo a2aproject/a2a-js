@@ -295,6 +295,33 @@ describe('Client E2E tests', () => {
             },
             {
               payload: {
+                $case: 'artifactUpdate',
+                value: {
+                  taskId,
+                  contextId,
+                  artifact: {
+                    artifactId: 'art-1',
+                    name: 'output',
+                    description: '',
+                    parts: [
+                      {
+                        content: { $case: 'text', value: 'hello' },
+                        mediaType: 'text/plain',
+                        filename: '',
+                        metadata: undefined,
+                      },
+                    ],
+                    metadata: {},
+                    extensions: [],
+                  },
+                  append: false,
+                  lastChunk: true,
+                  metadata: {},
+                },
+              },
+            },
+            {
+              payload: {
                 $case: 'statusUpdate',
                 value: {
                   taskId,
@@ -337,7 +364,30 @@ describe('Client E2E tests', () => {
             actual.push(message);
           }
 
-          expect(removeUndefinedFields(actual)).to.deep.equal(removeUndefinedFields(expected));
+          expect(removeUndefinedFields(actual)).to.deep.equal(
+            // Each persisted event carries the task's generation after it, and the
+            // opening task carries the timeline entries recorded on creation.
+            removeUndefinedFields(
+              expected.map((event: any, index: number) => {
+                const value = { ...event.payload.value, generation: index + 1 };
+                if (event.payload.$case === 'task') {
+                  value.timeline = [
+                    {
+                      entry: { $case: 'message', value: createTestMessage('1', 'test') },
+                      generation: 1,
+                    },
+                  ];
+                } else if (event.payload.$case === 'artifactUpdate') {
+                  value.artifact = {
+                    ...event.payload.value.artifact,
+                    startGeneration: index + 1,
+                    endGeneration: index + 1,
+                  };
+                }
+                return { payload: { ...event.payload, value } };
+              })
+            )
+          );
         });
 
         it('should fallback to non-streaming sendMessage if agent does not support streaming', async () => {
