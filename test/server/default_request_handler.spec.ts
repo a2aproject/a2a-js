@@ -1852,13 +1852,18 @@ describe('DefaultRequestHandler as A2ARequestHandler', () => {
 
   describe('history limits on shared task store references', () => {
     it.each([undefined, 0, 1])(
-      'getTask and listTasks preserve shared timeline for timelineLength=%s',
+      'getTask and listTasks preserve a frozen snapshot for timelineLength=%s',
       async (timelineLength) => {
-        const shared = createTestTask('shared-timeline');
-        shared.timeline = ['t1', 't2'].map((id, index) => ({
-          entry: { $case: 'message' as const, value: createTestMessage(id, id) },
-          generation: index + 1,
-        }));
+        const shared = Object.freeze({
+          ...createTestTask('shared-timeline', [
+            createTestMessage('h1', 'one'),
+            createTestMessage('h2', 'two'),
+          ]),
+          timeline: ['t1', 't2'].map((id, index) => ({
+            entry: { $case: 'message' as const, value: createTestMessage(id, id) },
+            generation: index + 1,
+          })),
+        });
         const page = { tasks: [shared], totalSize: 1, pageSize: 1, nextPageToken: '' };
         const store: TaskStore = {
           async save() {},
@@ -1875,22 +1880,28 @@ describe('DefaultRequestHandler as A2ARequestHandler', () => {
           mockAgentExecutor,
           executionEventBusManager
         );
+        const getParams = { id: shared.id, tenant: '' };
+        const listParams: ListTasksRequest = {
+          tenant: '',
+          contextId: '',
+          status: undefined,
+          pageToken: '',
+          statusTimestampAfter: undefined,
+        };
+        const earlier = await customHandler.getTask(getParams, serverCallContext);
+        // A limit equal to the history length still exercises the history write path.
+        const limits = { historyLength: 2, timelineLength };
         const getResult = await customHandler.getTask(
-          { id: shared.id, tenant: '', timelineLength },
+          { ...getParams, ...limits },
           serverCallContext
         );
         const listResult = await customHandler.listTasks(
-          {
-            tenant: '',
-            timelineLength,
-            contextId: '',
-            status: undefined,
-            pageToken: '',
-            statusTimestampAfter: undefined,
-          },
+          { ...listParams, ...limits },
           serverCallContext
         );
+        const fresh = await customHandler.listTasks(listParams, serverCallContext);
         for (const result of [getResult, listResult.tasks[0]]) {
+          expect(result.history).toEqual(shared.history);
           if (timelineLength === 0) {
             expect(result.timeline).toBeUndefined();
           } else {
@@ -1899,13 +1910,10 @@ describe('DefaultRequestHandler as A2ARequestHandler', () => {
             );
           }
         }
-        expect(shared.timeline).toHaveLength(2);
-        expect(page.tasks[0].timeline).toHaveLength(2);
-        const subsequent = await customHandler.getTask(
-          { id: shared.id, tenant: '' },
-          serverCallContext
-        );
-        expect(subsequent.timeline).toHaveLength(2);
+        for (const result of [earlier, fresh.tasks[0]]) {
+          expect(result.history).toHaveLength(2);
+          expect(result.timeline).toHaveLength(2);
+        }
       }
     );
 
