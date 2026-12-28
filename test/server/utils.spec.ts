@@ -6,7 +6,10 @@ import {
   INPUT_REQUIRED_STATE_LIST,
   INTERRUPTED_STATE_LIST,
   TERMINAL_STATE_LIST,
+  encodePageToken,
+  decodePageToken,
 } from '../../src/server/utils.js';
+import { RequestMalformedError } from '../../src/errors/index.js';
 
 describe('utils interrupted-state lists', () => {
   describe('INPUT_REQUIRED_STATE_LIST', () => {
@@ -71,5 +74,27 @@ describe('utils interrupted-state lists', () => {
         expect(inputSet.has(state)).toBe(false);
       }
     });
+  });
+});
+
+describe('decodePageToken', () => {
+  it('round-trips a valid token produced by encodePageToken', () => {
+    const token = encodePageToken('2026-01-01T00:00:00.000Z', 'task|123');
+    expect(decodePageToken(token)).toEqual({
+      timestamp: '2026-01-01T00:00:00.000Z',
+      id: 'task|123',
+    });
+  });
+
+  it('rejects non-base64 characters that Buffer.from silently ignores', () => {
+    const valid = encodePageToken('2026-01-01T00:00:00.000Z', 'task-1');
+    expect(() => decodePageToken(`!!!${valid}!!!`)).toThrow(RequestMalformedError);
+  });
+
+  it('rejects empty timestamp or empty id segments', () => {
+    const emptyTimestamp = Buffer.from('|task-1').toString('base64');
+    const emptyId = Buffer.from('2026-01-01T00:00:00.000Z|').toString('base64');
+    expect(() => decodePageToken(emptyTimestamp)).toThrow(RequestMalformedError);
+    expect(() => decodePageToken(emptyId)).toThrow(RequestMalformedError);
   });
 });
