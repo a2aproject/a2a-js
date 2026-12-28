@@ -222,8 +222,9 @@ export class RestTransportHandler {
     if (value === undefined || value === null) {
       throw new RequestMalformedError('historyLength is required');
     }
-    const parsed = parseInt(String(value), 10);
-    if (isNaN(parsed)) {
+    const text = String(value).trim();
+    const parsed = Number(text);
+    if (!/^[+-]?\d+$/.test(text) || !Number.isSafeInteger(parsed)) {
       throw new RequestMalformedError('historyLength must be a valid integer');
     }
     if (parsed < 0) {
