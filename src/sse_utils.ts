@@ -139,10 +139,16 @@ export async function* parseSseStream(
         // what dataSeen tracks.
         if (dataSeen) {
           yield { type: eventType, data: eventData };
-          eventData = '';
-          eventType = 'message';
-          dataSeen = false;
         }
+        // Reset on every blank line, including the one that dispatched
+        // nothing: the spec clears both buffers on the early return it takes
+        // when the data buffer is empty. Resetting only alongside a dispatch
+        // leaves an `event:` from a block that carried no data attached to
+        // whatever event comes next, so `event: error\n\ndata: {...}\n\n`
+        // delivers the data as `error` rather than as the default type.
+        eventData = '';
+        eventType = 'message';
+        dataSeen = false;
       } else if (line.startsWith(':')) {
         // Comment line per the SSE spec — ignored.
       } else {

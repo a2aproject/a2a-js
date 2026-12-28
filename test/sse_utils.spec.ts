@@ -254,6 +254,31 @@ describe('SSE Utils', () => {
       expect(events[0].type).toBe('message');
     });
 
+    it.each([
+      ['\\n', 'event: error\n\ndata: {"id":1}\n\n'],
+      ['\\r\\n', 'event: error\r\n\r\ndata: {"id":1}\r\n\r\n'],
+      ['\\r', 'event: error\r\rdata: {"id":1}\r\r'],
+    ])(
+      'does not carry an event type past a block that dispatched nothing (%s)',
+      async (_, sseData) => {
+        // The blank line after `event: error` dispatches nothing, because no
+        // data field was seen. The spec still clears both buffers there, so
+        // the next event is the default type. Left set, the stale type would
+        // mark an ordinary message as an error — the dangerous direction,
+        // since a client routes on it.
+        const response = createResponse(sseData);
+
+        const events: SseEvent[] = [];
+        for await (const event of parseSseStream(response)) {
+          events.push(event);
+        }
+
+        expect(events).toHaveLength(1);
+        expect(events[0].type).toBe('message');
+        expect(JSON.parse(events[0].data)).toEqual({ id: 1 });
+      }
+    );
+
     it('handles \\r\\n line endings', async () => {
       // Per the SSE spec, lines may end with `\r\n`, `\r`, or `\n`. Our
       // tokenizer splits on `\n` and strips an optional trailing `\r`
