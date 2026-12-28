@@ -236,6 +236,27 @@ describe('RestTransportHandler', () => {
     });
   });
 
+  describe.each([
+    { historyLength: '1.5' },
+    { historyLength: '2messages' },
+    { historyLength: '1e2' },
+    { historyLength: ['1', '2'] },
+  ])('invalid historyLength $historyLength', ({ historyLength }) => {
+    it('rejects getTask before dispatch', async () => {
+      await expect(
+        transportHandler.getTask('task-1', mockContext, { historyLength })
+      ).rejects.toThrow('historyLength must be a valid integer');
+      expect(mockRequestHandler.getTask).not.toHaveBeenCalled();
+    });
+
+    it('rejects listTasks before dispatch', async () => {
+      await expect(transportHandler.listTasks({ historyLength }, mockContext)).rejects.toThrow(
+        'historyLength must be a valid integer'
+      );
+      expect(mockRequestHandler.listTasks).not.toHaveBeenCalled();
+    });
+  });
+
   describe('getTask', () => {
     it('should get task by ID', async () => {
       const result = await transportHandler.getTask('task-1', mockContext);
