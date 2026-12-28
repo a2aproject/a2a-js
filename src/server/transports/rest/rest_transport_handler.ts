@@ -32,7 +32,13 @@ import {
 export { HTTP_STATUS, mapErrorToStatus, toHTTPError };
 
 export function parseIncludeArtifacts(value: unknown): boolean {
-  return value === 'true' || value === true;
+  if (value === undefined || value === '' || value === false || value === 'false') {
+    return false;
+  }
+  if (value === true || value === 'true') {
+    return true;
+  }
+  throw new RequestMalformedError('includeArtifacts must be "true" or "false"');
 }
 
 /**
@@ -123,7 +129,11 @@ export class RestTransportHandler {
       contextId: (queryParams.contextId as string) || '',
       status: queryParams.status
         ? taskStateFromJSON(
-            isNaN(Number(queryParams.status)) ? queryParams.status : Number(queryParams.status)
+            typeof queryParams.status === 'string' && queryParams.status.trim() === ''
+              ? queryParams.status
+              : isNaN(Number(queryParams.status))
+                ? queryParams.status
+                : Number(queryParams.status)
           )
         : TaskState.TASK_STATE_UNSPECIFIED,
       pageSize:

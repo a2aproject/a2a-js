@@ -341,6 +341,26 @@ describe('RestTransportHandler', () => {
       );
     });
 
+    it('should forward a whitespace-only status filter as UNRECOGNIZED instead of UNSPECIFIED', async () => {
+      (mockRequestHandler.listTasks as Mock).mockResolvedValue(mockListResponse);
+
+      await transportHandler.listTasks({ status: '   ' }, mockContext);
+
+      expect(mockRequestHandler.listTasks as Mock).toHaveBeenCalledWith(
+        expect.objectContaining({ status: TaskState.UNRECOGNIZED }),
+        mockContext
+      );
+    });
+
+    it('should reject invalid includeArtifacts query values with RequestMalformedError', async () => {
+      await expect(
+        transportHandler.listTasks({ includeArtifacts: 'yes' }, mockContext)
+      ).rejects.toThrow(RequestMalformedError);
+      await expect(
+        transportHandler.listTasks({ includeArtifacts: '1' }, mockContext)
+      ).rejects.toThrow(RequestMalformedError);
+    });
+
     it('should forward an out-of-range numeric status filter as UNRECOGNIZED for the request handler to reject', async () => {
       (mockRequestHandler.listTasks as Mock).mockResolvedValue(mockListResponse);
 
