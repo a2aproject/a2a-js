@@ -168,6 +168,13 @@ describe('LegacyJsonRpcTransport', () => {
       expect(task.id).toBe('t-1');
       expect(task.status?.state).toBe(TaskState.TASK_STATE_COMPLETED);
     });
+    it('rejects a success response that has no result member', async () => {
+      mockFetch.mockResolvedValue(makeJsonResponse({ jsonrpc: '2.0', id: 1 }));
+
+      await expect(transport.getTask({ tenant: '', id: 't-1' })).rejects.toThrow(
+        "JSON-RPC response for tasks/get is missing 'result' field."
+      );
+    });
   });
 
   describe('cancelTask', () => {

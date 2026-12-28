@@ -177,6 +177,25 @@ describe('JsonRpcTransport', () => {
         `Invalid JSON-RPC response for SSE event: expected 'jsonrpc' to be exactly '2.0', got ${received}.`
       );
     });
+    it('rejects a unary success response that has no result member', async () => {
+      mockFetch.mockResolvedValue(
+        new Response(JSON.stringify({ jsonrpc: '2.0', id: 1 }), { status: 200 })
+      );
+
+      await expect(transport.getTask({ tenant: '', id: 'task-1' })).rejects.toThrow(
+        "JSON-RPC response for GetTask is missing 'result' field."
+      );
+    });
+
+    it('accepts a null result for methods that return nothing', async () => {
+      mockFetch.mockResolvedValue(
+        new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: null }), { status: 200 })
+      );
+
+      await expect(
+        transport.deleteTaskPushNotificationConfig({ tenant: '', taskId: 'task-1', id: 'cfg-1' })
+      ).resolves.toBeUndefined();
+    });
   });
 
   describe('SSE error events', () => {

@@ -285,6 +285,12 @@ export class JsonRpcTransport implements Transport {
       );
     }
 
+    // JSON-RPC 2.0 §5: `result` is REQUIRED on success. `null` is valid
+    // (DeleteTaskPushNotificationConfig returns it); a missing member is not.
+    if (!('result' in rpcResponse)) {
+      throw new Error(`JSON-RPC response for ${method} is missing 'result' field.`);
+    }
+
     return rpcResponse;
   }
 

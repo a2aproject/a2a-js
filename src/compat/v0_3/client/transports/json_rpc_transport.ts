@@ -285,6 +285,12 @@ export class LegacyJsonRpcTransport implements Transport {
       );
     }
 
+    // JSON-RPC 2.0 §5: `result` is REQUIRED on success. `null` is valid
+    // (tasks/pushNotificationConfig/delete returns it); a missing member is not.
+    if (!('result' in json)) {
+      throw new Error(`JSON-RPC response for ${rpcRequest.method} is missing 'result' field.`);
+    }
+
     return json;
   }
 
