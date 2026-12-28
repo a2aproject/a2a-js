@@ -34,7 +34,7 @@ Alternatively, you can generate and execute the SQL script offline:
 cd src/samples
 
 # Option B: Render SQL offline and execute it
-npm run a2a-db -- upgrade --sql --dialect sqlite > schema.sql
+npm run --silent a2a-db -- upgrade --sql --dialect sqlite > schema.sql
 sqlite3 a2a.db < schema.sql
 ```
 
