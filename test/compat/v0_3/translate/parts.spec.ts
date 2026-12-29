@@ -51,6 +51,16 @@ describe('parts', () => {
       expect(() => toCorePart(compat)).toThrow(A2AError);
     });
 
+    it.each([
+      ['missing', { kind: 'file' }],
+      ['null', { kind: 'file', file: null }],
+      ['a string', { kind: 'file', file: 'aGVsbG8=' }],
+      ['non-string bytes', { kind: 'file', file: { bytes: 123 } }],
+      ['non-string uri', { kind: 'file', file: { uri: null } }],
+    ])('throws an A2AError when the file part `file` is %s', (_label, compat) => {
+      expect(() => toCorePart(compat as unknown as legacy.Part)).toThrow(A2AError);
+    });
+
     it('converts a data part (plain object)', () => {
       const compat: legacy.Part = { kind: 'data', data: { x: 1 } };
       const core = toCorePart(compat);

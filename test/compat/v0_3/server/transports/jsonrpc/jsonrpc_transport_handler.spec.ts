@@ -211,6 +211,22 @@ describe('LegacyJsonRpcTransportHandler', () => {
       });
     });
 
+    it('returns invalid-params for message/send with a file part missing `file`', async () => {
+      const response = (await transportHandler.handle(
+        {
+          jsonrpc: '2.0',
+          method: 'message/send',
+          id: 1,
+          params: {
+            message: { kind: 'message', messageId: 'm-1', role: 'user', parts: [{ kind: 'file' }] },
+          },
+        },
+        defaultContext
+      )) as legacy.JSONRPCErrorResponse;
+      expect(response.error.code).toBe(-32602);
+      expect(mockRequestHandler.sendMessage).not.toHaveBeenCalled();
+    });
+
     it('accepts agent/getAuthenticatedExtendedCard without params', async () => {
       (mockRequestHandler.getAuthenticatedExtendedAgentCard as Mock).mockResolvedValue(
         streamingAgentCard
