@@ -224,7 +224,7 @@ export class GrpcTransport implements Transport {
     call: GrpcUnaryCall<TReq, TRes>,
     converter: (res: TRes) => TResponse
   ): Promise<TResponse> {
-    return new Promise((resolve, reject) => {
+    const result = await new Promise<TRes>((resolve, reject) => {
       let onAbort: (() => void) | undefined;
 
       const clientCall = call(
@@ -238,7 +238,7 @@ export class GrpcTransport implements Transport {
           if (error) {
             return reject(fromGrpcError(error, method));
           }
-          resolve(converter(response));
+          resolve(response);
         }
       );
 
@@ -251,6 +251,7 @@ export class GrpcTransport implements Transport {
         }
       }
     });
+    return converter(result);
   }
 
   private async _sendGrpcRequest<TReq, TRes>(

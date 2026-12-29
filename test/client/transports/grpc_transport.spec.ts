@@ -34,13 +34,6 @@ vi.mock('../../../src/grpc/pb/a2a.js', () => {
   return { A2AServiceClient };
 });
 
-// FromProto is mocked as pass-through so the transport flow can be inspected directly.
-vi.mock('../../../src/types/converters/from_proto.js', () => ({
-  FromProto: {
-    sendMessageResult: vi.fn((x) => x),
-  },
-}));
-
 describe('GrpcTransport', () => {
   let transport: GrpcTransport;
   let mockGrpcClient: A2AServiceClient;
@@ -103,7 +96,9 @@ describe('GrpcTransport', () => {
     it('should send message successfully', async () => {
       const params = createMessageParams();
       const mockResult = createMockMessage();
-      mockUnarySuccess(mockGrpcClient.sendMessage as Mock, mockResult);
+      mockUnarySuccess(mockGrpcClient.sendMessage as Mock, {
+        payload: { $case: 'message', value: mockResult },
+      });
 
       const result = await transport.sendMessage(params);
 
@@ -111,10 +106,22 @@ describe('GrpcTransport', () => {
       expect(mockGrpcClient.sendMessage).toHaveBeenCalled();
     });
 
+    it('should reject a missing result when the gRPC callback runs after the call returns', async () => {
+      const send = mockGrpcClient.sendMessage as Mock;
+      send.mockReturnValueOnce({});
+
+      const result = transport.sendMessage(createMessageParams());
+      const callback = send.mock.calls[0][3];
+      expect(() => callback(null, { payload: undefined })).not.toThrow();
+      await expect(result).rejects.toThrow('Invalid SendMessageResponse: missing result');
+    });
+
     it('should pass service parameters as metadata', async () => {
       const params = createMessageParams();
       const options = { serviceParameters: { 'x-test-header': 'test-value' } };
-      mockUnarySuccess(mockGrpcClient.sendMessage as Mock, {});
+      mockUnarySuccess(mockGrpcClient.sendMessage as Mock, {
+        payload: { $case: 'task', value: createMockTask('task-123') },
+      });
 
       await transport.sendMessage(params, options);
 
