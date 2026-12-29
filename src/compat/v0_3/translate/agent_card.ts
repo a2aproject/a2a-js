@@ -338,7 +338,7 @@ export function duplicateInterfacesForLegacy(
   const source = interfaces ?? [];
   const result = structuredClone(source);
   for (const binding of bindings) {
-    const hasLegacy = source.some(
+    const hasLegacy = result.some(
       (intf) =>
         intf.protocolBinding === binding &&
         (!intf.protocolVersion || isLegacyVersion(intf.protocolVersion))
