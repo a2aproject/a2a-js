@@ -55,11 +55,17 @@ export function toCorePart(compatPart: legacy.Part): V1Part {
 
   if (compatPart.kind === 'file') {
     const file = compatPart.file;
+    if (!isPlainObject(file)) {
+      throw A2AError.invalidParams('Invalid file part: `file` must be an object');
+    }
     const mediaType = file.mimeType ?? '';
     const filename = file.name ?? '';
     const metadata = deepCloneMetadata(compatPart.metadata);
 
     if ('bytes' in file) {
+      if (typeof file.bytes !== 'string') {
+        throw A2AError.invalidParams('Invalid file part: `bytes` must be a base64 string');
+      }
       return {
         content: { $case: 'raw', value: Buffer.from(file.bytes, 'base64') },
         metadata,
@@ -68,6 +74,9 @@ export function toCorePart(compatPart: legacy.Part): V1Part {
       };
     }
     if ('uri' in file) {
+      if (typeof file.uri !== 'string') {
+        throw A2AError.invalidParams('Invalid file part: `uri` must be a string');
+      }
       return {
         content: { $case: 'url', value: file.uri },
         metadata,
