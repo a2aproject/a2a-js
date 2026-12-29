@@ -148,17 +148,22 @@ export function encodePageToken(timestamp: string, id: string): string {
   return Buffer.from(`${timestamp}|${id}`).toString('base64');
 }
 
+const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
 export function decodePageToken(pageToken: string): { timestamp: string; id: string } {
-  try {
-    const [timestamp, ...idParts] = Buffer.from(pageToken, 'base64').toString('utf-8').split('|');
-    if (idParts.length === 0) {
-      throw new RequestMalformedError('Invalid page token format.');
-    }
-    return { timestamp, id: idParts.join('|') };
-  } catch (e) {
-    if (e instanceof RequestMalformedError) throw e;
+  if (pageToken.length === 0 || !BASE64_PATTERN.test(pageToken)) {
     throw new RequestMalformedError('Token is not a valid base64-encoded cursor.');
   }
+  const decoded = Buffer.from(pageToken, 'base64');
+  if (decoded.toString('base64') !== pageToken) {
+    throw new RequestMalformedError('Token is not a valid base64-encoded cursor.');
+  }
+  const [timestamp, ...idParts] = decoded.toString('utf-8').split('|');
+  const id = idParts.join('|');
+  if (idParts.length === 0 || id.length === 0) {
+    throw new RequestMalformedError('Invalid page token format.');
+  }
+  return { timestamp, id };
 }
 
 /**
