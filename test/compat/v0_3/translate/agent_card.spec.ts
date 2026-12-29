@@ -441,6 +441,16 @@ describe('agent_card', () => {
         expect(out[4]).toEqual({ ...v1('HTTP+JSON'), protocolVersion: '0.3' });
       });
 
+      it('adds only one v0.3 mirror when a binding is repeated', () => {
+        const input = [v1('JSONRPC'), v1('HTTP+JSON')];
+        const out = duplicateInterfacesForLegacy(input, ['JSONRPC', 'HTTP+JSON', 'JSONRPC']);
+        expect(out).toEqual([
+          ...input,
+          { ...v1('JSONRPC'), protocolVersion: '0.3' },
+          { ...v1('HTTP+JSON'), protocolVersion: '0.3' },
+        ]);
+      });
+
       it('is idempotent when a binding already has a v0.3 entry', () => {
         const input = [v1('JSONRPC'), { ...v1('JSONRPC'), protocolVersion: '0.3' }];
         const out = duplicateInterfacesForLegacy(input, ['JSONRPC']);
