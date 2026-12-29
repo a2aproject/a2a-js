@@ -160,7 +160,7 @@ export function decodePageToken(pageToken: string): { timestamp: string; id: str
   }
   const [timestamp, ...idParts] = decoded.toString('utf-8').split('|');
   const id = idParts.join('|');
-  if (idParts.length === 0 || timestamp.length === 0 || id.length === 0) {
+  if (idParts.length === 0 || id.length === 0) {
     throw new RequestMalformedError('Invalid page token format.');
   }
   return { timestamp, id };

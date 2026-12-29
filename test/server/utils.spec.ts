@@ -91,10 +91,23 @@ describe('decodePageToken', () => {
     expect(() => decodePageToken(`!!!${valid}!!!`)).toThrow(RequestMalformedError);
   });
 
-  it('rejects empty timestamp or empty id segments', () => {
-    const emptyTimestamp = Buffer.from('|task-1').toString('base64');
+  it.each(['task-1', 'task|123'])('round-trips an empty timestamp with id %s', (id) => {
+    const token = encodePageToken('', id);
+    expect(decodePageToken(token)).toEqual({ timestamp: '', id });
+  });
+
+  it('rejects empty id segments', () => {
     const emptyId = Buffer.from('2026-01-01T00:00:00.000Z|').toString('base64');
-    expect(() => decodePageToken(emptyTimestamp)).toThrow(RequestMalformedError);
+    const emptyTimestampAndId = Buffer.from('|').toString('base64');
     expect(() => decodePageToken(emptyId)).toThrow(RequestMalformedError);
+    expect(() => decodePageToken(emptyTimestampAndId)).toThrow(RequestMalformedError);
+  });
+
+  it('rejects invalid tokens with an empty timestamp or no separator', () => {
+    const valid = encodePageToken('', 'task-1');
+    expect(() => decodePageToken('!!!' + valid + '!!!')).toThrow(RequestMalformedError);
+    expect(() => decodePageToken(valid.replace(/=+$/, ''))).toThrow(RequestMalformedError);
+    const noSeparator = Buffer.from('task-1').toString('base64');
+    expect(() => decodePageToken(noSeparator)).toThrow(RequestMalformedError);
   });
 });
