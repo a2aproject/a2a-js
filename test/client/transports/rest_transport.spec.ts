@@ -1,3 +1,4 @@
+import { Role, type SendMessageRequest } from '../../../src/index.js';
 import {
   RestTransport,
   RestTransportFactory,
@@ -528,6 +529,97 @@ describe('RestTransport', () => {
         expect(url).to.equal(`${endpoint}/tasks/${taskId}/pushNotificationConfigs/${configId}`);
         expect(options?.method).to.equal('DELETE');
       });
+    });
+  });
+
+  describe('SSE Content-Type validation', () => {
+    const streamRequest: SendMessageRequest = {
+      tenant: '',
+      message: {
+        messageId: 'stream-msg-1',
+        role: Role.ROLE_USER,
+        parts: [],
+        contextId: '',
+        taskId: '',
+        extensions: [],
+        metadata: undefined,
+        referenceTaskIds: [],
+      },
+      configuration: undefined,
+      metadata: {},
+    };
+
+    it('accepts case-insensitive Content-Type with parameters', async () => {
+      const event: Record<string, unknown> = {
+        message: {
+          messageId: 'reply-1',
+          role: 'ROLE_AGENT',
+          parts: [],
+        },
+      };
+      mockFetch.mockResolvedValue(
+        new Response(`data: ${JSON.stringify(event)}\n\n`, {
+          status: 200,
+          headers: { 'Content-Type': 'TEXT/EVENT-STREAM; charset=utf-8' },
+        })
+      );
+
+      const events = [];
+      for await (const ev of transport.sendMessageStream(streamRequest)) {
+        events.push(ev);
+      }
+
+      expect(events).toHaveLength(1);
+      expect(events[0].payload?.$case).toBe('message');
+    });
+
+    it('rejects prefix-colliding Content-Type and cancels the response body', async () => {
+      let cancelled = false;
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('data: {}\n\n'));
+        },
+        cancel() {
+          cancelled = true;
+        },
+      });
+      mockFetch.mockResolvedValue(
+        new Response(body, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream-custom' },
+        })
+      );
+
+      const stream = transport.sendMessageStream(streamRequest);
+      await expect(stream.next()).rejects.toThrow(
+        "Invalid response Content-Type for SSE stream. Expected 'text/event-stream', got 'text/event-stream-custom'."
+      );
+      expect(cancelled).toBe(true);
+    });
+
+    it('surfaces the Content-Type error without waiting if body.cancel() never settles', async () => {
+      let cancelCalled = false;
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('data: {}\n\n'));
+        },
+        cancel() {
+          cancelCalled = true;
+          return new Promise<void>(() => {});
+        },
+      });
+      mockFetch.mockResolvedValue(
+        new Response(body, {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      );
+
+      const stream = transport.sendMessageStream(streamRequest);
+      await expect(stream.next()).rejects.toThrow(
+        "Invalid response Content-Type for SSE stream. Expected 'text/event-stream', got 'application/json'."
+      );
+      expect(cancelCalled).toBe(true);
     });
   });
 

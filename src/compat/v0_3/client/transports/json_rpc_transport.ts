@@ -19,7 +19,7 @@ import {
 import type { SendMessageResult } from '../../../../index.js';
 import type { RequestOptions } from '../../../../client/multitransport-client.js';
 import { Transport } from '../../../../client/transports/transport.js';
-import { parseSseStream } from '../../../../sse_utils.js';
+import { isEventStreamContentType, parseSseStream } from '../../../../sse_utils.js';
 import type {
   AgentCard as V1AgentCard,
   CancelTaskRequest as V1CancelTaskRequest,
@@ -329,7 +329,7 @@ export class LegacyJsonRpcTransport implements Transport {
         `HTTP error establishing stream for ${rpcRequest.method}: ${response.status} ${response.statusText}. Response: ${errorBody || '(empty)'}`
       );
     }
-    if (!response.headers.get('Content-Type')?.startsWith('text/event-stream')) {
+    if (!isEventStreamContentType(response.headers.get('Content-Type'))) {
       try {
         const body = await response.text();
         const errorJson: JSONRPCErrorResponse = JSON.parse(body);

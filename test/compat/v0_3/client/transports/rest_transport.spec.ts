@@ -675,4 +675,70 @@ describe('LegacyRestTransport', () => {
       expect(headers['Content-Type']).toBe('application/json');
     });
   });
+
+  describe('SSE Content-Type validation', () => {
+    const streamRequest: V1SendMessageRequest = {
+      tenant: '',
+      message: {
+        messageId: 'legacy-ct-1',
+        role: Role.ROLE_USER,
+        parts: [],
+        contextId: '',
+        taskId: '',
+        extensions: [],
+        metadata: undefined,
+        referenceTaskIds: [],
+      },
+      configuration: undefined,
+      metadata: {},
+    };
+
+    it('accepts case-insensitive Content-Type with parameters', async () => {
+      const legacyMessage: Record<string, unknown> = {
+        message: {
+          messageId: 'legacy-reply-1',
+          role: 'ROLE_AGENT',
+          parts: [],
+        },
+      };
+      mockFetch.mockResolvedValue(
+        new Response(formatSSEEvent(legacyMessage), {
+          status: 200,
+          headers: { 'Content-Type': 'TEXT/EVENT-STREAM; charset=utf-8' },
+        })
+      );
+
+      const events = [];
+      for await (const ev of transport.sendMessageStream(streamRequest)) {
+        events.push(ev);
+      }
+
+      expect(events).toHaveLength(1);
+      expect(events[0].payload?.$case).toBe('message');
+    });
+
+    it('rejects prefix-colliding Content-Type and cancels the response body', async () => {
+      let cancelled = false;
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('data: {}\n\n'));
+        },
+        cancel() {
+          cancelled = true;
+        },
+      });
+      mockFetch.mockResolvedValue(
+        new Response(body, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream-custom' },
+        })
+      );
+
+      const stream = transport.sendMessageStream(streamRequest);
+      await expect(stream.next()).rejects.toThrow(
+        "Invalid response Content-Type for SSE stream. Expected 'text/event-stream', got 'text/event-stream-custom'."
+      );
+      expect(cancelled).toBe(true);
+    });
+  });
 });

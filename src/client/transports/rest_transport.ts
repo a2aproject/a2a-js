@@ -4,7 +4,7 @@ import { fromRestErrorBody } from '../../errors/index.js';
 import { SendMessageResult, A2A_PROTOCOL_VERSION, A2A_CONTENT_TYPE } from '../../index.js';
 import { JSON_CONTENT_TYPE } from '../../constants.js';
 import { RequestOptions } from '../multitransport-client.js';
-import { parseSseStream } from '../../sse_utils.js';
+import { isEventStreamContentType, parseSseStream } from '../../sse_utils.js';
 import { Transport, TransportFactory } from './transport.js';
 import { isLegacyVersion, negotiateVersion } from '../../version_utils.js';
 import { pickMatchingInterface } from './pick_interface.js';
@@ -391,7 +391,8 @@ export class RestTransport implements Transport {
     }
 
     const contentType = response.headers.get('Content-Type');
-    if (!contentType?.startsWith('text/event-stream')) {
+    if (!isEventStreamContentType(contentType)) {
+      void response.body?.cancel?.().catch(() => {});
       throw new Error(
         `Invalid response Content-Type for SSE stream. Expected 'text/event-stream', got '${contentType}'.`
       );

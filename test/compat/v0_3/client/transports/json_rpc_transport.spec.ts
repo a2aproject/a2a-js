@@ -531,4 +531,63 @@ describe('LegacyJsonRpcTransport', () => {
       expect(headers['Content-Type']).toBe('application/json');
     });
   });
+
+  describe('SSE Content-Type validation', () => {
+    const streamRequest: V1SendMessageRequest = {
+      tenant: '',
+      message: {
+        messageId: 'legacy-jrpc-ct-1',
+        role: Role.ROLE_USER,
+        parts: [],
+        contextId: '',
+        taskId: '',
+        extensions: [],
+        metadata: undefined,
+        referenceTaskIds: [],
+      },
+      configuration: undefined,
+      metadata: {},
+    };
+
+    it('accepts case-insensitive Content-Type with parameters', async () => {
+      const envelope: Record<string, unknown> = {
+        jsonrpc: '2.0',
+        id: 1,
+        result: {
+          kind: 'message',
+          messageId: 'legacy-jrpc-reply-1',
+          role: 'agent',
+          parts: [],
+        },
+      };
+      mockFetch.mockResolvedValue(
+        new Response(formatSSEEvent(envelope), {
+          status: 200,
+          headers: { 'Content-Type': 'TEXT/EVENT-STREAM; charset=utf-8' },
+        })
+      );
+
+      const events = [];
+      for await (const ev of transport.sendMessageStream(streamRequest)) {
+        events.push(ev);
+      }
+
+      expect(events).toHaveLength(1);
+      expect(events[0].payload?.$case).toBe('message');
+    });
+
+    it('rejects prefix-colliding Content-Type', async () => {
+      mockFetch.mockResolvedValue(
+        new Response('not an event stream', {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream-custom' },
+        })
+      );
+
+      const stream = transport.sendMessageStream(streamRequest);
+      await expect(stream.next()).rejects.toThrow(
+        "Invalid response Content-Type for SSE stream for message/stream. Expected 'text/event-stream'."
+      );
+    });
+  });
 });
