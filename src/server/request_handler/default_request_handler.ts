@@ -92,10 +92,13 @@ export interface DefaultRequestHandlerOptions {
 
   /**
    * Reject an incoming message part whose declared media type is not among
-   * the card's `defaultInputModes`, per §3.1.1. Defaults to `false`, since
-   * a card may advertise informal modes (`text`) while clients send real
-   * media types (`text/plain`), and enforcing that mismatch would refuse
-   * traffic an existing agent accepts today.
+   * the card's `defaultInputModes` or any skill's `inputModes`, per §3.1.1.
+   * Comparison uses the type/subtype only: parameters are stripped and
+   * matching is case-insensitive, so `Text/Plain` and
+   * `text/plain; charset=utf-8` match `text/plain`. Defaults to `false`,
+   * since a card may advertise informal modes (`text`) while clients send
+   * real media types (`text/plain`), and enforcing that mismatch would
+   * refuse traffic an existing agent accepts today.
    */
   validateInputModes?: boolean;
 
@@ -110,6 +113,11 @@ export interface DefaultRequestHandlerOptions {
 // The database stores declare context_id and config_id as varchar(36). Ids the
 // client chooses are checked against it here, so every store accepts the same ids.
 const MAX_CLIENT_ID_LENGTH = 36;
+
+/** RFC 9110 type/subtype: drop parameters and compare case-insensitively. */
+function normalizeMediaType(mediaType: string): string {
+  return mediaType.split(';', 1)[0].trim().toLowerCase();
+}
 
 /**
  * Default implementation of the A2A request handler.
@@ -202,12 +210,16 @@ export class DefaultRequestHandler implements A2ARequestHandler {
   }
 
   private _validateInputModes(message: Message, agentCard: AgentCard): void {
-    const supportedModes = agentCard.defaultInputModes ?? [];
+    const supportedModes = [
+      ...(agentCard.defaultInputModes ?? []),
+      ...(agentCard.skills ?? []).flatMap((skill) => skill.inputModes ?? []),
+    ];
     if (!this.validateInputModes || supportedModes.length === 0) {
       return;
     }
+    const supportedNormalized = new Set(supportedModes.map(normalizeMediaType));
     for (const part of message.parts ?? []) {
-      if (part.mediaType && !supportedModes.includes(part.mediaType)) {
+      if (part.mediaType && !supportedNormalized.has(normalizeMediaType(part.mediaType))) {
         throw new ContentTypeNotSupportedError(
           `Media type '${part.mediaType}' is not supported. ` +
             `Supported media types: ${supportedModes.join(', ')}.`

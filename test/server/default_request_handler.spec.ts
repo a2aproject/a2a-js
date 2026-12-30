@@ -5236,6 +5236,51 @@ describe('DefaultRequestHandler as A2ARequestHandler', () => {
       expect(result).toBeDefined();
     });
 
+    it('accepts a media type that differs only in case', async () => {
+      const result = await handlerWithValidation().sendMessage(
+        messageWithMediaType('Text/Plain'),
+        serverCallContext
+      );
+      expect(result).toBeDefined();
+    });
+
+    it('accepts a media type with parameters when the type/subtype matches', async () => {
+      const result = await handlerWithValidation().sendMessage(
+        messageWithMediaType('text/plain; charset=utf-8'),
+        serverCallContext
+      );
+      expect(result).toBeDefined();
+    });
+
+    it('accepts a media type declared only on a skill', async () => {
+      const handlerWithSkillMode = new DefaultRequestHandler(
+        {
+          ...testAgentCard,
+          defaultInputModes: ['text/plain'],
+          skills: [
+            {
+              ...testAgentCard.skills[0],
+              inputModes: ['image/png'],
+            },
+          ],
+        },
+        mockTaskStore,
+        mockAgentExecutor,
+        new DefaultExecutionEventBusManager(),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { validateInputModes: true }
+      );
+
+      const result = await handlerWithSkillMode.sendMessage(
+        messageWithMediaType('image/png'),
+        serverCallContext
+      );
+      expect(result).toBeDefined();
+    });
+
     it('accepts a part that declares no media type', async () => {
       const result = await handlerWithValidation().sendMessage(
         messageWithMediaType(''),
@@ -5252,9 +5297,70 @@ describe('DefaultRequestHandler as A2ARequestHandler', () => {
       await expect(generator.next()).rejects.toThrow(ContentTypeNotSupportedError);
     });
 
+    it('accepts a media type that differs only in case on the streaming path', async () => {
+      const events: StreamResponse[] = [];
+      for await (const event of handlerWithValidation().sendMessageStream(
+        messageWithMediaType('Text/Plain'),
+        serverCallContext
+      )) {
+        events.push(event);
+      }
+      expect(events.length).toBeGreaterThan(0);
+    });
+
+    it('accepts a media type with parameters on the streaming path', async () => {
+      const events: StreamResponse[] = [];
+      for await (const event of handlerWithValidation().sendMessageStream(
+        messageWithMediaType('text/plain; charset=utf-8'),
+        serverCallContext
+      )) {
+        events.push(event);
+      }
+      expect(events.length).toBeGreaterThan(0);
+    });
+
+    it('accepts a media type declared only on a skill on the streaming path', async () => {
+      const handlerWithSkillMode = new DefaultRequestHandler(
+        {
+          ...testAgentCard,
+          defaultInputModes: ['text/plain'],
+          skills: [
+            {
+              ...testAgentCard.skills[0],
+              inputModes: ['image/png'],
+            },
+          ],
+        },
+        mockTaskStore,
+        mockAgentExecutor,
+        new DefaultExecutionEventBusManager(),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { validateInputModes: true }
+      );
+
+      const events: StreamResponse[] = [];
+      for await (const event of handlerWithSkillMode.sendMessageStream(
+        messageWithMediaType('image/png'),
+        serverCallContext
+      )) {
+        events.push(event);
+      }
+      expect(events.length).toBeGreaterThan(0);
+    });
+
     it('accepts any media type when the card declares no input modes', async () => {
       const handlerWithoutModes = new DefaultRequestHandler(
-        { ...testAgentCard, defaultInputModes: [] },
+        {
+          ...testAgentCard,
+          defaultInputModes: [],
+          skills: testAgentCard.skills.map((skill) => ({
+            ...skill,
+            inputModes: [] as string[],
+          })),
+        },
         mockTaskStore,
         mockAgentExecutor,
         new DefaultExecutionEventBusManager(),
