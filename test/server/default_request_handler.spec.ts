@@ -5351,6 +5351,83 @@ describe('DefaultRequestHandler as A2ARequestHandler', () => {
       expect(events.length).toBeGreaterThan(0);
     });
 
+    describe('mixed parts and skill-specific modes', () => {
+      const messageWithMediaTypes = (mediaTypes: string[]): SendMessageRequest => {
+        const request = messageWithMediaType('');
+        request.message!.messageId = `msg-input-mode-mixed-${mediaTypes.join('+') || 'none'}`;
+        request.message!.parts = mediaTypes.map(
+          (mediaType) => messageWithMediaType(mediaType).message!.parts[0]
+        );
+        return request;
+      };
+
+      const handlerForCard = (
+        defaultInputModes: string[],
+        skillInputModes: string[]
+      ): DefaultRequestHandler =>
+        new DefaultRequestHandler(
+          {
+            ...testAgentCard,
+            defaultInputModes,
+            skills: [{ ...testAgentCard.skills[0], inputModes: skillInputModes }],
+          },
+          mockTaskStore,
+          mockAgentExecutor,
+          new DefaultExecutionEventBusManager(),
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          { validateInputModes: true }
+        );
+
+      const sendPaths: Array<
+        [string, (h: DefaultRequestHandler, r: SendMessageRequest) => Promise<unknown>]
+      > = [
+        ['sendMessage', (h, r) => h.sendMessage(r, serverCallContext)],
+        [
+          'sendMessageStream',
+          async (h, r) => {
+            const events: StreamResponse[] = [];
+            for await (const event of h.sendMessageStream(r, serverCallContext)) {
+              events.push(event);
+            }
+          },
+        ],
+      ];
+
+      describe.each(sendPaths)('%s', (_name, send) => {
+        it.each([
+          ['supported part first', ['text/plain', unsupportedMediaType]],
+          ['unsupported part first', [unsupportedMediaType, 'text/plain']],
+          ['with a part that declares no media type', ['text/plain', '', unsupportedMediaType]],
+          ['unsupported part first, then an undeclared part', [unsupportedMediaType, '']],
+        ])('rejects mixed parts (%s) before execute is called', async (_label, mediaTypes) => {
+          await expect(
+            send(handlerWithValidation(), messageWithMediaTypes(mediaTypes))
+          ).rejects.toThrow(ContentTypeNotSupportedError);
+          expect((mockAgentExecutor as MockAgentExecutor).execute).not.toHaveBeenCalled();
+        });
+
+        it('accepts parameterized default mode and a skill-only mode differing in case', async () => {
+          await expect(
+            send(
+              handlerForCard(['text/plain'], ['IMAGE/PNG']),
+              messageWithMediaTypes(['Text/Plain; charset=utf-8', 'image/png'])
+            )
+          ).resolves.not.toThrow();
+          expect((mockAgentExecutor as MockAgentExecutor).execute).toHaveBeenCalledTimes(1);
+        });
+
+        it('still validates when defaultInputModes is empty but a skill declares modes', async () => {
+          await expect(
+            send(handlerForCard([], ['image/png']), messageWithMediaTypes([unsupportedMediaType]))
+          ).rejects.toThrow(ContentTypeNotSupportedError);
+          expect((mockAgentExecutor as MockAgentExecutor).execute).not.toHaveBeenCalled();
+        });
+      });
+    });
+
     it('accepts any media type when the card declares no input modes', async () => {
       const handlerWithoutModes = new DefaultRequestHandler(
         {
