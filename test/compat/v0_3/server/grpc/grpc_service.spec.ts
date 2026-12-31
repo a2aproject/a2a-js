@@ -215,6 +215,26 @@ describe('legacyGrpcService', () => {
       expect(v1Req.configuration.historyLength).toBeUndefined();
     });
 
+    it('passes a negative history_length through unchanged', async () => {
+      const call = createMockUnaryCall({
+        request: { messageId: 'm1', role: V1Role.ROLE_USER, content: [] },
+        configuration: {
+          blocking: true,
+          acceptedOutputModes: [],
+          pushNotification: undefined,
+          historyLength: -1,
+        },
+        metadata: undefined,
+      });
+      const callback = vi.fn();
+
+      await handler.sendMessage(call, callback);
+
+      assert.isNull(callback.mock.calls[0][0]);
+      const [v1Req] = (mockRequestHandler.sendMessage as Mock).mock.calls[0];
+      expect(v1Req.configuration.historyLength).toBe(-1);
+    });
+
     it('maps a thrown TaskNotFoundError to NOT_FOUND with ErrorInfo metadata', async () => {
       (mockRequestHandler.sendMessage as Mock).mockRejectedValue(
         new TaskNotFoundError('Task missing')
@@ -375,6 +395,7 @@ describe('legacyGrpcService', () => {
     it.each([
       [0, undefined],
       [2, 2],
+      [-1, -1],
     ])('maps history_length %s to historyLength %s', async (protoValue, expected) => {
       (mockRequestHandler.getTask as Mock).mockResolvedValue(v1Task('t-1'));
       const call = createMockUnaryCall({ name: 'tasks/t-1', historyLength: protoValue });
