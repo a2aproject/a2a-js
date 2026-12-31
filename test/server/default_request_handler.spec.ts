@@ -5207,18 +5207,90 @@ describe('DefaultRequestHandler as A2ARequestHandler', () => {
       });
     });
 
-    const handlerWithValidation = (): DefaultRequestHandler =>
+    const handlerWithValidation = (
+      card = testAgentCard,
+      provider?: AgentCard | ExtendedAgentCardProvider,
+      validateInputModes = true
+    ): DefaultRequestHandler =>
       new DefaultRequestHandler(
-        testAgentCard,
+        card,
         mockTaskStore,
         mockAgentExecutor,
         new DefaultExecutionEventBusManager(),
         undefined,
         undefined,
+        provider,
         undefined,
-        undefined,
-        { validateInputModes: true }
+        { validateInputModes }
       );
+
+    describe('extended Agent Cards', () => {
+      const publicCard = {
+        ...testAgentCard,
+        capabilities: { ...testAgentCard.capabilities, extendedAgentCard: true },
+      };
+      const modes = ['text/plain', 'image/png'];
+      const imageCard = {
+        ...publicCard,
+        defaultInputModes: modes,
+        skills: publicCard.skills.map((skill) => ({ ...skill, inputModes: modes })),
+      };
+      const alice = new ServerCallContext({ user: { isAuthenticated: true, userName: 'alice' } });
+      const imageRequest = () => {
+        const request = messageWithMediaType('image/png');
+        request.message!.parts[0].content = { $case: 'raw', value: Buffer.from([137, 80, 78, 71]) };
+        return request;
+      };
+
+      describe.each(['static', 'callback'])('%s provider', (kind) => {
+        const provider = kind === 'static' ? imageCard : async () => imageCard;
+
+        it('accepts the advertised image in sendMessage', async () => {
+          const handler = handlerWithValidation(publicCard, provider);
+          const card = await handler.getAuthenticatedExtendedAgentCard({ tenant: '' }, alice);
+          expect(card.defaultInputModes).toContain('image/png');
+          await expect(handler.sendMessage(imageRequest(), alice)).resolves.toMatchObject({
+            messageId: 'msg-input-mode-reply',
+          });
+        });
+
+        it('accepts the advertised image in sendMessageStream', async () => {
+          const handler = handlerWithValidation(publicCard, provider);
+          const stream = handler.sendMessageStream(imageRequest(), alice);
+          await expect(stream.next()).resolves.toMatchObject({ done: false });
+          await expect(stream.next()).resolves.toMatchObject({ done: true });
+        });
+
+        it('keeps anonymous requests on the public card', async () => {
+          const handler = handlerWithValidation(publicCard, provider);
+          const anonymous = new ServerCallContext({ user: new UnauthenticatedUser() });
+          await expect(handler.sendMessage(imageRequest(), anonymous)).rejects.toThrow(
+            ContentTypeNotSupportedError
+          );
+        });
+      });
+
+      it("respects a second caller's narrower card even when the public card allows images", async () => {
+        const bob = new ServerCallContext({ user: { isAuthenticated: true, userName: 'bob' } });
+        const handler = handlerWithValidation(imageCard, async (ctx) =>
+          ctx.user?.userName === 'alice' ? imageCard : publicCard
+        );
+        await handler.sendMessage(imageRequest(), alice);
+        await expect(handler.sendMessage(imageRequest(), bob)).rejects.toThrow(
+          ContentTypeNotSupportedError
+        );
+      });
+
+      it('skips the provider when there is no input mode to validate', async () => {
+        const provider = vi.fn(async () => imageCard);
+        await handlerWithValidation(publicCard, provider, false).sendMessage(imageRequest(), alice);
+        await handlerWithValidation(publicCard, provider).sendMessage(
+          messageWithMediaType(''),
+          alice
+        );
+        expect(provider).not.toHaveBeenCalled();
+      });
+    });
 
     it('rejects a media type the card does not advertise', async () => {
       await expect(

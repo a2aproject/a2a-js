@@ -183,22 +183,22 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     if (!this.agentCard.capabilities?.extendedAgentCard) {
       throw new UnsupportedOperationError('Agent does not support authenticated extended card.');
     }
-    if (!this.extendedAgentCardProvider) {
-      throw new ExtendedAgentCardNotConfiguredError();
-    }
-    let agentCard: AgentCard;
-    if (typeof this.extendedAgentCardProvider === 'function') {
-      agentCard = await this.extendedAgentCardProvider(context);
-    } else if (context.user?.isAuthenticated) {
-      agentCard = this.extendedAgentCardProvider;
-    } else {
-      agentCard = this.agentCard;
-    }
-
+    const agentCard = await this._resolveExtendedAgentCard(context);
     if (this.agentCardSignatureGenerator) {
       return this.agentCardSignatureGenerator(agentCard);
     }
     return agentCard;
+  }
+
+  // Resolve the card without signing it or running GetExtendedAgentCard hooks during a send.
+  private async _resolveExtendedAgentCard(context: ServerCallContext): Promise<AgentCard> {
+    if (!this.extendedAgentCardProvider) {
+      throw new ExtendedAgentCardNotConfiguredError();
+    }
+    if (typeof this.extendedAgentCardProvider === 'function') {
+      return this.extendedAgentCardProvider(context);
+    }
+    return context.user?.isAuthenticated ? this.extendedAgentCardProvider : this.agentCard;
   }
 
   private _validateInputModes(message: Message, agentCard: AgentCard): void {
@@ -235,7 +235,15 @@ export class DefaultRequestHandler implements A2ARequestHandler {
     let referenceTasks: Task[] | undefined;
 
     const agentCard = await this.getAgentCard();
-    this._validateInputModes(incomingMessage, agentCard);
+    const inputCard =
+      this.validateInputModes &&
+      context.user?.isAuthenticated &&
+      agentCard.capabilities?.extendedAgentCard &&
+      this.extendedAgentCardProvider &&
+      incomingMessage.parts?.some((part) => part.mediaType)
+        ? await this._resolveExtendedAgentCard(context)
+        : agentCard;
+    this._validateInputModes(incomingMessage, inputCard);
     const agentExtensions = agentCard.capabilities?.extensions ?? [];
 
     // The client MUST declare support for every required extension.
@@ -1611,6 +1619,10 @@ export class DefaultRequestHandler implements A2ARequestHandler {
   }
 }
 
+/**
+ * Resolves the extended card for the current caller. With `validateInputModes` enabled,
+ * authenticated sends that declare a media type also call this provider.
+ */
 export type ExtendedAgentCardProvider = (context: ServerCallContext) => Promise<AgentCard>;
 
 interface ActiveBusExecution {
