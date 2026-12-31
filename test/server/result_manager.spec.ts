@@ -11,7 +11,7 @@ import {
   TaskArtifactUpdateEvent,
 } from '../../src/types/pb/a2a.js';
 import { ServerCallContext } from '../../src/server/context.js';
-import { ResultManager } from '../../src/server/result_manager.js';
+import { ResultManager, withTaskWriteLock } from '../../src/server/result_manager.js';
 import { InMemoryTaskStore } from '../../src/server/store.js';
 import { AgentEvent } from '../../src/server/events/execution_event_bus.js';
 import { sequential, type TaskEventInfo } from '../../src/plugins/index.js';
@@ -1567,5 +1567,132 @@ describe('ResultManager task plugin hooks', () => {
       [TaskState.TASK_STATE_SUBMITTED, TaskState.TASK_STATE_CANCELED],
     ]);
     expect((await store.load('t1', context))?.status?.state).toBe(TaskState.TASK_STATE_CANCELED);
+  });
+
+  it('serializes concurrent writes from co-owners sharing an OwnerResolver scope', async () => {
+    const teamStore = new InMemoryTaskStore(() => 'team');
+    const taskId = 'task-co-owners-1';
+    const contextId = 'ctx-co-owners-1';
+    const aliceCtx = new ServerCallContext({
+      user: { isAuthenticated: true, userName: 'alice' },
+    });
+    const bobCtx = new ServerCallContext({
+      user: { isAuthenticated: true, userName: 'bob' },
+    });
+
+    await teamStore.save(
+      createTask(taskId, contextId, {
+        history: [createMessage('seed-1', 'seed')],
+        status: {
+          state: TaskState.TASK_STATE_INPUT_REQUIRED,
+          message: undefined,
+          timestamp: undefined,
+        },
+      }),
+      aliceCtx
+    );
+
+    const rmAlice = new ResultManager(teamStore, aliceCtx);
+    rmAlice.setContext(createMessage('user-A', 'from alice'));
+    const rmBob = new ResultManager(teamStore, bobCtx);
+    rmBob.setContext(createMessage('user-B', 'from bob'));
+
+    const taskEvent = createTask(taskId, contextId, {
+      status: {
+        state: TaskState.TASK_STATE_WORKING,
+        message: undefined,
+        timestamp: undefined,
+      },
+      history: [],
+    });
+
+    await Promise.all([
+      rmAlice.processEvent(AgentEvent.task(structuredClone(taskEvent))),
+      rmBob.processEvent(AgentEvent.task(structuredClone(taskEvent))),
+    ]);
+
+    const final = await teamStore.load(taskId, aliceCtx);
+    const ids = (final!.history ?? []).map((m) => m.messageId);
+    expect(ids).toContain('seed-1');
+    expect(ids).toContain('user-A');
+    expect(ids).toContain('user-B');
+  });
+
+  it('serializes withTaskWriteLock follow-up writes against a co-owner ResultManager drain', async () => {
+    const teamStore = new InMemoryTaskStore(() => 'team');
+    const taskId = 'task-co-owners-2';
+    const contextId = 'ctx-co-owners-2';
+    const aliceCtx = new ServerCallContext({
+      user: { isAuthenticated: true, userName: 'alice' },
+    });
+    const bobCtx = new ServerCallContext({
+      user: { isAuthenticated: true, userName: 'bob' },
+    });
+
+    await teamStore.save(
+      createTask(taskId, contextId, {
+        history: [createMessage('seed-1', 'seed')],
+        status: {
+          state: TaskState.TASK_STATE_INPUT_REQUIRED,
+          message: undefined,
+          timestamp: undefined,
+        },
+      }),
+      aliceCtx
+    );
+
+    let releaseAliceSave!: () => void;
+    const aliceSaveGate = new Promise<void>((r) => (releaseAliceSave = r));
+    let aliceSaveStarted!: () => void;
+    const aliceSaveStartedPromise = new Promise<void>((r) => (aliceSaveStarted = r));
+
+    const slowStore: InMemoryTaskStore = Object.create(teamStore) as InMemoryTaskStore;
+    let firstSave = true;
+    slowStore.save = async (task, ctx) => {
+      if (firstSave) {
+        firstSave = false;
+        aliceSaveStarted();
+        await aliceSaveGate;
+      }
+      return teamStore.save(task, ctx);
+    };
+    slowStore.load = (id, ctx) => teamStore.load(id, ctx);
+
+    const rmAlice = new ResultManager(slowStore, aliceCtx);
+    const aliceDrain = rmAlice.processEvent(
+      AgentEvent.statusUpdate({
+        taskId,
+        contextId,
+        status: {
+          state: TaskState.TASK_STATE_WORKING,
+          timestamp: undefined,
+          message: createMessage('agent-1', 'from drain', Role.ROLE_AGENT),
+        },
+        metadata: {},
+      })
+    );
+
+    await aliceSaveStartedPromise;
+
+    let bobEntered = false;
+    const bobFollowUp = withTaskWriteLock(bobCtx, taskId, async () => {
+      bobEntered = true;
+      const loaded = await teamStore.load(taskId, bobCtx);
+      loaded!.history = [...(loaded!.history ?? []), createMessage('bob-1', 'from bob')];
+      await teamStore.save(loaded!, bobCtx);
+    });
+
+    // Give microtasks a chance to run; bob must still be waiting on alice's lock.
+    await Promise.resolve();
+    expect(bobEntered).toBe(false);
+
+    releaseAliceSave();
+    await Promise.all([aliceDrain, bobFollowUp]);
+
+    const final = await teamStore.load(taskId, aliceCtx);
+    const ids = (final!.history ?? []).map((m) => m.messageId);
+    expect(ids).toContain('seed-1');
+    expect(ids).toContain('agent-1');
+    expect(ids).toContain('bob-1');
   });
 });

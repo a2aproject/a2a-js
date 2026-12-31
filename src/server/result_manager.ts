@@ -19,7 +19,7 @@ import { TERMINAL_STATE_LIST } from './utils.js';
 import type { PluginManager, TaskEventInfo } from '../plugins/types.js';
 
 /**
- * Per-(tenant, owner, taskId) write serializer shared across every
+ * Per-(tenant, taskId) write serializer shared across every
  * `ResultManager` instance in this process. Multiple RMs can run
  * concurrently against the same task (e.g. an AUTH_REQUIRED background
  * drain holds one while a follow-up `sendMessage` constructs a new one,
@@ -28,21 +28,22 @@ import type { PluginManager, TaskEventInfo } from '../plugins/types.js';
  * pre-sibling snapshot, merge against it, and the last writer would
  * silently overwrite the other's contribution.
  *
- * The lock key mirrors the {@link TaskStore} scoping contract so two
- * tenants (or two owners within the same tenant) reusing the same
- * `taskId` do not falsely serialize. In-process only; cross-process
+ * The lock key omits `context.user?.userName` because {@link TaskStore}
+ * implementations scope tasks through a configurable `OwnerResolver`,
+ * which can map multiple users (co-owners) to the same task. Keying on
+ * `userName` would give co-owners separate locks and let concurrent
+ * writes overwrite each other. In-process only; cross-process
  * serialization belongs in the {@link TaskStore} interface.
  */
 const taskWriteLocks = new Map<string, Promise<unknown>>();
 
 /**
- * Stable string key identifying a `(tenant, owner, taskId)` triple. The
- * NUL separator avoids collisions across boundary placements.
+ * Stable string key identifying a `(tenant, taskId)` pair. The NUL
+ * separator avoids collisions across boundary placements.
  */
 function lockKey(context: ServerCallContext, taskId: string): string {
   const tenant = context.tenant ?? '';
-  const owner = context.user?.userName ?? '';
-  return `${tenant}\x00${owner}\x00${taskId}`;
+  return `${tenant}\x00${taskId}`;
 }
 
 /**
