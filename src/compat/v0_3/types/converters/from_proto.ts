@@ -282,6 +282,7 @@ export class FromProto {
       description: artifact.description || undefined,
       parts: artifact.parts.map((p) => FromProto.part(p)),
       metadata: artifact.metadata,
+      extensions: artifact.extensions,
     };
   }
 

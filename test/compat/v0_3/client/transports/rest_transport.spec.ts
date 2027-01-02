@@ -245,11 +245,13 @@ describe('LegacyRestTransport', () => {
 
   describe('getTask', () => {
     it('emits GET /v1/tasks/:id and translates the proto-JSON Task to v1 proto', async () => {
+      const extensions = ['https://example.com/citations', 'https://example.com/sources'];
       mockFetch.mockResolvedValue(
         makeJsonResponse({
           id: 't-1',
           contextId: 'ctx-1',
           status: { state: 'TASK_STATE_COMPLETED' },
+          artifacts: [{ artifactId: 'a-1', parts: [{ text: 'answer' }], extensions }],
         })
       );
 
@@ -261,6 +263,7 @@ describe('LegacyRestTransport', () => {
       expect((init as RequestInit).method).toBe('GET');
       expect(task.id).toBe('t-1');
       expect(task.status?.state).toBe(TaskState.TASK_STATE_COMPLETED);
+      expect(task.artifacts[0]?.extensions).toEqual(extensions);
     });
 
     it('omits the historyLength query parameter when undefined', async () => {
@@ -578,7 +581,11 @@ describe('LegacyRestTransport', () => {
           artifactUpdate: {
             taskId: 't-1',
             contextId: 'ctx-1',
-            artifact: { artifactId: 'a-1', parts: [] },
+            artifact: {
+              artifactId: 'a-1',
+              parts: [{ text: 'answer' }],
+              extensions: ['https://example.com/citations'],
+            },
           },
         },
         {
@@ -599,7 +606,10 @@ describe('LegacyRestTransport', () => {
       expect(received).toHaveLength(4);
       expect(received[0]!.payload?.$case).toBe('task');
       expect(received[1]!.payload?.$case).toBe('statusUpdate');
-      expect(received[2]!.payload?.$case).toBe('artifactUpdate');
+      expect(received[2]!.payload).toMatchObject({
+        $case: 'artifactUpdate',
+        value: { artifact: { extensions: ['https://example.com/citations'] } },
+      });
       expect(received[3]!.payload?.$case).toBe('message');
 
       const [url, init] = mockFetch.mock.calls[0]!;
