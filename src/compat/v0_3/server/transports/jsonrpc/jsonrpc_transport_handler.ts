@@ -4,6 +4,7 @@
  * translates the response back to the v0.3 JSON-RPC envelope.
  */
 import type { ServerCallContext } from '../../../../../server/context.js';
+import { TaskNotFoundError } from '../../../../../errors/index.js';
 import type { A2ARequestHandler } from '../../../../../server/request_handler/a2a_request_handler.js';
 import { toCompatAgentCard } from '../../../translate/agent_card.js';
 import { toCompatErrorBody } from '../../../translate/errors.js';
@@ -24,7 +25,12 @@ import {
 } from '../../../translate/requests.js';
 import { toCompatTask } from '../../../translate/tasks.js';
 import type * as legacy from '../../../types/types.js';
-import type { Message as V1Message, Task as V1Task } from '../../../../../types/pb/a2a.js';
+import type {
+  GetTaskPushNotificationConfigRequest as V1GetTaskPushNotificationConfigRequest,
+  Message as V1Message,
+  Task as V1Task,
+  TaskPushNotificationConfig as V1TaskPushNotificationConfig,
+} from '../../../../../types/pb/a2a.js';
 import { A2AError } from '../../error.js';
 
 type LegacyA2ARequest = {
@@ -167,7 +173,7 @@ export class LegacyJsonRpcTransportHandler {
           break;
         case 'tasks/pushNotificationConfig/get':
           result = toCompatTaskPushNotificationConfig(
-            await this.requestHandler.getTaskPushNotificationConfig(
+            await this.getTaskPushNotificationConfig(
               toCoreGetTaskPushNotificationConfigRequest(
                 rpcRequest as legacy.GetTaskPushNotificationConfigRequest
               ),
@@ -223,6 +229,31 @@ export class LegacyJsonRpcTransportHandler {
         error: LegacyJsonRpcTransportHandler.mapToLegacyJSONRPCError(error),
       };
     }
+  }
+
+  /**
+   * v0.3 allows a get by task id alone, while v1.0 requires a config id. Without
+   * one, prefer the config stored under the task id (the v0.3 default id),
+   * otherwise take the first.
+   */
+  private async getTaskPushNotificationConfig(
+    request: V1GetTaskPushNotificationConfigRequest,
+    context: ServerCallContext
+  ): Promise<V1TaskPushNotificationConfig> {
+    if (request.id) {
+      return this.requestHandler.getTaskPushNotificationConfig(request, context);
+    }
+
+    const { tenant, taskId } = request;
+    const { configs } = await this.requestHandler.listTaskPushNotificationConfigs(
+      { tenant, taskId, pageSize: 0, pageToken: '' },
+      context
+    );
+    const config = configs.find((c) => c.id === taskId) ?? configs[0];
+    if (!config) {
+      throw new TaskNotFoundError(`Push notification config not found for task ${taskId}.`);
+    }
+    return config;
   }
 
   private isRequestValid(rpcRequest: LegacyA2ARequest): boolean {

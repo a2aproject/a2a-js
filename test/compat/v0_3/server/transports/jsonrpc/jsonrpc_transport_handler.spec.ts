@@ -3,6 +3,8 @@ import { describe, it, beforeEach, afterEach, expect, vi, type Mock } from 'vite
 import { LegacyJsonRpcTransportHandler } from '../../../../../../src/compat/v0_3/server/transports/jsonrpc/jsonrpc_transport_handler.js';
 import { A2AError as LegacyA2AError } from '../../../../../../src/compat/v0_3/server/error.js';
 import { A2ARequestHandler } from '../../../../../../src/server/request_handler/a2a_request_handler.js';
+import { DefaultRequestHandler } from '../../../../../../src/server/request_handler/default_request_handler.js';
+import { InMemoryTaskStore } from '../../../../../../src/server/store.js';
 import { ServerCallContext } from '../../../../../../src/server/context.js';
 import {
   A2AError,
@@ -386,6 +388,63 @@ describe('LegacyJsonRpcTransportHandler', () => {
 
       expect(response.result.taskId).toBe('t-1');
       expect(response.result.pushNotificationConfig.id).toBe('cfg-1');
+    });
+
+    describe('without a config id', () => {
+      let handler: LegacyJsonRpcTransportHandler;
+
+      const call = (method: string, params: unknown) =>
+        handler.handle({ jsonrpc: '2.0', method, id: 1, params }, defaultContext);
+
+      const setConfig = async (id?: string) => {
+        const response = (await call('tasks/pushNotificationConfig/set', {
+          taskId: 't-1',
+          pushNotificationConfig: { id, url: 'https://callback.example.com' },
+        })) as legacy.SetTaskPushNotificationConfigSuccessResponse;
+        return response.result.pushNotificationConfig.id;
+      };
+
+      beforeEach(async () => {
+        const taskStore = new InMemoryTaskStore();
+        await taskStore.save(sampleV1Task(), defaultContext);
+        handler = new LegacyJsonRpcTransportHandler(
+          new DefaultRequestHandler(
+            {
+              ...streamingAgentCard,
+              capabilities: { ...streamingAgentCard.capabilities!, pushNotifications: true },
+            },
+            taskStore,
+            { execute: vi.fn(), cancelTask: vi.fn() }
+          )
+        );
+      });
+
+      it.each([
+        { name: 'created without an id', ids: [undefined], expected: 0 },
+        { name: 'created with its own id', ids: ['cfg-1'], expected: 0 },
+        { name: 'stored under the task id', ids: ['cfg-1', 't-1'], expected: 1 },
+      ])('returns the config $name', async ({ ids, expected }) => {
+        const storedIds: (string | undefined)[] = [];
+        for (const id of ids) {
+          storedIds.push(await setConfig(id));
+        }
+
+        const response = (await call('tasks/pushNotificationConfig/get', {
+          id: 't-1',
+        })) as legacy.GetTaskPushNotificationConfigSuccessResponse;
+
+        expect(response).not.toHaveProperty('error');
+        expect(response.result.taskId).toBe('t-1');
+        expect(response.result.pushNotificationConfig.id).toBe(storedIds[expected]);
+      });
+
+      it('returns TaskNotFound when the task has no config', async () => {
+        const response = await call('tasks/pushNotificationConfig/get', { id: 't-1' });
+
+        expect(response).toMatchObject({
+          error: { code: -32001, message: 'Push notification config not found for task t-1.' },
+        });
+      });
     });
   });
 
